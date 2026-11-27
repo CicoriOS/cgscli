@@ -2,7 +2,7 @@
 // busy/takeover rules, and the post-authentication routing of the controller's messages to the session host. This file
 // owns ordering (calls into a session are serialized; events are applied before their outgoing bytes are forwarded),
 // bounds on unauthenticated work, and which session may reach the host.
-import type { Host } from "../host/index.ts";
+import type { Host, Who } from "../host/index.ts";
 import { DeviceSession, type AuthorizedBrowser, type DeviceCredentials, type WireEvent, type WireMessage } from "../wire/index.ts";
 
 /** Sessions that have not authenticated yet. Opens beyond this are hung up at once. */
@@ -231,7 +231,7 @@ export class Sessions {
     if (s.phase !== "control") return;
     switch (message.k) {
       case "req":
-        void this.#o.host.request({ method: message.method, path: message.path, body: message.body }).then((res) =>
+        void this.#o.host.request({ method: message.method, path: message.path, body: message.body }, this.#who(s)).then((res) =>
           // The bridge answered in JSON, where a key holding undefined does not exist; the wire accepts only that.
           this.#send(s, { k: "res", id: message.id, status: res.status, body: JSON.parse(JSON.stringify(res.body ?? null)) }),
         );
@@ -239,20 +239,25 @@ export class Sessions {
       case "open": {
         const key = this.#key(s, message.cid);
         s.cids.add(message.cid);
-        this.#o.host.open(key, message.path, {
-          onOpen: () => void this.#send(s, { k: "ready", cid: message.cid }),
-          onFrame: (_k, text) => void this.#send(s, { k: "frame", cid: message.cid, text }),
-          onClose: (_k, reason) => {
-            s.cids.delete(message.cid);
-            void this.#send(s, { k: "close", cid: message.cid, reason });
+        this.#o.host.open(
+          key,
+          message.path,
+          {
+            onOpen: () => void this.#send(s, { k: "ready", cid: message.cid }),
+            onFrame: (_k, text) => void this.#send(s, { k: "frame", cid: message.cid, text }),
+            onClose: (_k, reason) => {
+              s.cids.delete(message.cid);
+              void this.#send(s, { k: "close", cid: message.cid, reason });
+            },
+            onTakenOver: (_k, by) => {
+              s.cids.delete(message.cid);
+              this.#release(s);
+              s.phase = "readonly";
+              void this.#send(s, { k: "taken_over", by });
+            },
           },
-          onTakenOver: (_k, by) => {
-            s.cids.delete(message.cid);
-            this.#release(s);
-            s.phase = "readonly";
-            void this.#send(s, { k: "taken_over", by });
-          },
-        });
+          this.#who(s),
+        );
         return;
       }
       case "frame":
@@ -266,8 +271,17 @@ export class Sessions {
     }
   }
 
+  /** This browser as the host sees it (ADR 0047): one remote client per relay session. */
+  #who(s: Session): Who {
+    return { kind: "remote", name: s.browser?.name ?? "another browser", key: s.sid };
+  }
+
+  /**
+   * The host stream key of a browser's child. Remote keys are `remote:<sid>:<cid>`: the local channel keys its streams
+   * `local:<uuid>:<cid>`, so neither can name the other's stream however a relay session id is chosen.
+   */
   #key(s: Session, cid: string): string {
-    return `${s.sid}:${cid}`;
+    return `remote:${s.sid}:${cid}`;
   }
 
   /** Drops what `s` holds on the host. Running tasks keep running; only the routing ends. */

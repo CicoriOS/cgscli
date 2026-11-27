@@ -13,6 +13,14 @@ export { createStore } from "./store.ts";
 
 export type Ring = "idle" | "work" | "think";
 
+/** Who may write a conversation now (ADR 0047). A terminal holds one too, without a stream of ours. */
+export interface Controller {
+  kind: "desktop" | "remote" | "terminal";
+  name: string;
+  /** Set in a listing: this controller is the one asking (its stream's `who.key`), so the page hides its "someone else" mark. */
+  mine?: boolean;
+}
+
 /** What GET /api/children lists for one omp process. */
 export interface ChildStatus {
   id: string;
@@ -23,6 +31,15 @@ export interface ChildStatus {
   ring: Ring;
   level: string;
   unseen: boolean;
+  /** The client controlling this conversation; absent while nobody does. */
+  controller?: Controller;
+}
+
+/** Who asks the host, for the per-conversation control of ADR 0047. `key` tells two connections of one kind apart. */
+export interface Who {
+  kind: "desktop" | "remote";
+  name: string;
+  key: string;
 }
 
 export interface HostOptions {
@@ -36,6 +53,8 @@ export interface HostOptions {
   env?: Record<string, string | undefined>;
   childLimit?: number;
   idleMs?: number;
+  /** How long a child the desktop opened stays after its last stream left, idle and unwatched (ADR 0047); default 5 s. */
+  desktopReleaseMs?: number;
   attachGraceMs?: number;
   reapIntervalMs?: number;
   rpcTimeoutMs?: number;
@@ -59,9 +78,9 @@ export interface SocketHandlers {
 }
 
 export interface Host {
-  request(req: { method: string; path: string; body?: unknown }): Promise<HostResponse>;
+  request(req: { method: string; path: string; body?: unknown }, who?: Who): Promise<HostResponse>;
   /** Attaches stream `cid` to a child: `/ws?child=<id>`, or the child named by `cid` itself when the path has no `child`. */
-  open(cid: string, wsPath: string, handlers: SocketHandlers): void;
+  open(cid: string, wsPath: string, handlers: SocketHandlers, who?: Who): void;
   frame(cid: string, text: string): void;
   /** Detaches stream `cid`; the caller is closing it, so `onClose` is not called. */
   close(cid: string): void;
@@ -81,6 +100,7 @@ type Frame = {
   sessionSettled?: boolean;
   resolved?: string;
   toolName?: string;
+  toolCallId?: string;
   html?: unknown;
   message?: { role?: string; content?: unknown } | string | null;
   assistantMessageEvent?: { type?: string; partial?: { role?: string; content?: unknown } };
@@ -91,6 +111,7 @@ interface Socket {
   cid: string;
   child: Child;
   handlers: SocketHandlers;
+  who?: Who;
   snapshotId?: string;
 }
 
@@ -100,10 +121,18 @@ interface Child {
   sockets: Map<string, Socket>;
   dialogs: Map<string, Frame>;
   partial?: Frame;
+  /** Newest streaming preview per running tool (`tool_execution_update` / `tool_stream_update`). */
+  toolUpdates: Map<string, Frame>;
   queue?: Frame;
   admission: Set<string>;
   ready: boolean;
   stopping: boolean;
+  /** The stream allowed to write, if any (ADR 0047); everyone else watches. */
+  controller?: { cid: string; kind: Controller["kind"]; name: string; key?: string };
+  /** A desktop opened this child: it is released shortly after the desktop leaves (ADR 0047). */
+  desktop: boolean;
+  /** The pending release of a desktop child (see scheduleRelease). */
+  releaseTimer?: ReturnType<typeof setTimeout>;
   idleSince: number;
   requestedPath?: string;
   rebinding?: Promise<void>;
@@ -124,12 +153,36 @@ class ApiError extends Error {
 }
 
 const MAX_PARTIAL_CHARS = 1024 * 1024;
+/** A running tool's preview, and how many may be held at once: a page that reloads gets its output so far, bounded. */
+const MAX_TOOL_UPDATE_CHARS = 128 * 1024;
+const MAX_TOOL_UPDATES = 32;
 const TITLE_CHARS = 80;
 /** Methods of `extension_ui_request` a page answers with a dialog. */
 const DIALOG_METHODS: Record<string, true> = { form: true, select: true, confirm: true, input: true, editor: true };
 /** Settings a page-facing child runs with, as a `--config` overlay: the page has no Nerd Font, so a generated title's icon is an emoji. */
 const PAGE_SETTINGS = "title:\n  icons: emoji\n";
 const SESSION_SELECTION: Record<string, true> = { new_session: true, switch_session: true, open_session: true, branch: true };
+
+/**
+ * omp commands a viewer may send while it does not control the conversation (ADR 0047). The page keeps the same list in
+ * `src/core/frames.ts`; neither repo can import the other, so each has a copy and a test compares them.
+ */
+export const READ_ONLY_FRAMES: Record<string, true> = {
+  get_state: true,
+  get_entries: true,
+  get_messages: true,
+  get_session_stats: true,
+  get_subagents: true,
+  get_subagent_messages: true,
+  // Changes only which frames omp forwards to this stream, not the session.
+  set_subagent_subscription: true,
+  get_model_picker: true,
+  get_available_thinking_levels: true,
+  get_btw_history: true,
+};
+
+/** The error a dropped frame gets back, so a pending call in the page does not wait for its timeout. */
+const CONTROL_DENIED = "This conversation is controlled by another client";
 
 function textOf(content: unknown): string {
   if (typeof content === "string") return content;
@@ -164,6 +217,7 @@ const fileKey = (file: string): string => {
 export function createHost(opts: HostOptions): Host {
   const childLimit = opts.childLimit ?? 8;
   const idleMs = opts.idleMs ?? 15 * 60_000;
+  const desktopReleaseMs = opts.desktopReleaseMs ?? 5_000;
   const attachGraceMs = opts.attachGraceMs ?? 5_000;
   const reapIntervalMs = opts.reapIntervalMs ?? 60_000;
   const rpcTimeoutMs = opts.rpcTimeoutMs ?? 30_000;
@@ -180,6 +234,41 @@ export function createHost(opts: HostOptions): Host {
 
   const isIdle = (child: Child): boolean =>
     child.ready && !child.stopping && child.sockets.size === 0 && child.status.ring === "idle" && child.admission.size === 0 && child.dialogs.size === 0;
+
+  /**
+   * ADR 0047: one stream per conversation may write, the rest watch. `controller` lives on the child (so it survives a
+   * reconnect of the viewer and is listed with the child); `you` says whether the receiving stream may write.
+   */
+  function publishControl(child: Child, only?: Socket): void {
+    const holder = child.controller;
+    child.status.controller = holder ? { kind: holder.kind, name: holder.name } : undefined;
+    for (const socket of only ? [only] : [...child.sockets.values()]) {
+      const controller = holder ? { kind: holder.kind, name: holder.name } : null;
+      socket.handlers.onFrame(socket.cid, JSON.stringify({ type: "cgs_control", childId: child.status.id, controller, you: !holder || holder.cid === socket.cid }));
+    }
+  }
+
+  function claim(child: Child, socket: Socket): void {
+    if (child.controller?.cid === socket.cid) return;
+    child.controller = { cid: socket.cid, kind: socket.who?.kind ?? "remote", name: socket.who?.name || "another client", key: socket.who?.key };
+    publishControl(child);
+  }
+
+  /** The child as one client sees it: `mine` marks the controller that client itself holds (ADR 0047). */
+  function statusFor(child: Child, who?: Who): ChildStatus {
+    const c = child.controller;
+    return { ...child.status, controller: c ? { kind: c.kind, name: c.name, mine: !!who && c.key !== undefined && c.key === who.key } : undefined };
+  }
+
+  /** Releases a desktop-opened child shortly after its last stream left while it is idle (ADR 0047 §4). */
+  function scheduleRelease(child: Child): void {
+    if (!child.desktop || child.releaseTimer || !isIdle(child)) return;
+    child.releaseTimer = setTimeout(() => {
+      child.releaseTimer = undefined;
+      if (child.desktop && isIdle(child)) stop(child);
+    }, desktopReleaseMs);
+    child.releaseTimer.unref?.();
+  }
 
   function write(child: Child, frame: unknown): void {
     child.proc.stdin.write(`${JSON.stringify(frame)}\n`);
@@ -271,6 +360,20 @@ export function createHost(opts: HostOptions): Host {
     } else if (f.type === "agent_end" || (f.type === "message_end" && child.partial?.messageId === f.messageId)) {
       child.partial = undefined;
     }
+    // A page that reloads (or a second viewer) draws a running tool from its newest preview until live frames resume.
+    if ((f.type === "tool_execution_update" || f.type === "tool_stream_update") && f.toolCallId) {
+      child.toolUpdates.delete(f.toolCallId);
+      if (line.length <= MAX_TOOL_UPDATE_CHARS) child.toolUpdates.set(f.toolCallId, f);
+      while (child.toolUpdates.size > MAX_TOOL_UPDATES) {
+        const oldest = child.toolUpdates.keys().next().value;
+        if (oldest === undefined) break;
+        child.toolUpdates.delete(oldest);
+      }
+    } else if (f.type === "tool_execution_end" && f.toolCallId) {
+      child.toolUpdates.delete(f.toolCallId);
+    } else if (f.type === "agent_end" || f.type === "session_settled") {
+      child.toolUpdates.clear();
+    }
     if (f.type === "extension_ui_request") {
       if (f.method === "cancel" && f.targetId) child.dialogs.delete(f.targetId);
       else if (f.id && isDialog(f)) child.dialogs.set(f.id, f);
@@ -309,21 +412,25 @@ export function createHost(opts: HostOptions): Host {
         if (f.success) {
           socket.handlers.onFrame(
             socket.cid,
-            JSON.stringify({ type: "bridge_snapshot", ring: s.ring, level: s.level, partial: child.partial, dialogs: [...child.dialogs.values()], queue: child.queue }),
+            JSON.stringify({ type: "bridge_snapshot", ring: s.ring, level: s.level, partial: child.partial, toolUpdates: [...child.toolUpdates.values()], dialogs: [...child.dialogs.values()], queue: child.queue }),
           );
         }
       }
       socket.handlers.onFrame(socket.cid, line);
     }
+    // A desktop child that just went quiet and lost its last stream starts its release countdown here.
+    scheduleRelease(child);
   }
 
   function stop(child: Child): void {
     if (child.stopping) return;
     child.stopping = true;
+    clearTimeout(child.releaseTimer);
+    child.releaseTimer = undefined;
     child.proc.kill();
   }
 
-  function spawn(cwd: string, requestedPath?: string): Child {
+  function spawn(cwd: string, requestedPath: string | undefined, desktop: boolean): Child {
     const proc = Bun.spawn(opts.command, {
       cwd,
       // The page shows omp's generated titles: opt in to generating them (PI_RPC_TITLE) and to the event that announces one (PI_RPC_EMIT_TITLE).
@@ -344,9 +451,11 @@ export function createHost(opts: HostOptions): Host {
       requestedPath,
       ready: false,
       stopping: false,
+      desktop,
       idleSince: Date.now(),
       sockets: new Map(),
       dialogs: new Map(),
+      toolUpdates: new Map(),
       admission: new Set(),
       pending: new Map(),
       status: { id: crypto.randomUUID(), cwd, ring: "idle", level: "high", updatedAt: Date.now(), unseen: false },
@@ -391,7 +500,7 @@ export function createHost(opts: HostOptions): Host {
     return child;
   }
 
-  async function startChild(cwd: string, sessionPath?: string): Promise<ChildStatus> {
+  async function startChild(cwd: string, sessionPath: string | undefined, who?: Who): Promise<ChildStatus> {
     if (exiting) throw new ApiError("The host is shutting down", 503);
     if (children.size >= childLimit) {
       const now = Date.now();
@@ -403,11 +512,11 @@ export function createHost(opts: HostOptions): Host {
       await oldest.proc.exited;
       children.delete(oldest.status.id);
       // A concurrent request may have claimed the slot while we waited.
-      return startChild(cwd, sessionPath);
+      return startChild(cwd, sessionPath, who);
     }
     // Remembered workspaces may be on ephemeral storage.
     fs.mkdirSync(cwd, { recursive: true });
-    const child = spawn(cwd, sessionPath);
+    const child = spawn(cwd, sessionPath, who?.kind === "desktop");
     try {
       // Before anything else: under protocol v1 a response over 1 MiB (a long session's entries) fails with "RPC response exceeded the transport limit".
       await rpc(child, "negotiate_protocol", { protocolVersion: 2 });
@@ -416,28 +525,30 @@ export function createHost(opts: HostOptions): Host {
       await child.binding;
       child.ready = true;
       child.idleSince = Date.now();
-      return child.status;
+      return statusFor(child, who);
     } catch (e) {
       stop(child);
       throw e;
     }
   }
 
-  async function openChild(cwd: string, file?: string): Promise<ChildStatus> {
-    if (!file) return startChild(cwd);
+  async function openChild(cwd: string, file: string | undefined, who?: Who): Promise<ChildStatus> {
+    if (!file) return startChild(cwd, undefined, who);
     const sessionPath = fileKey(file);
     const rebinding = [...children.values()].flatMap((c) => (c.rebinding ? [c.rebinding] : []));
     if (rebinding.length) await Promise.all(rebinding);
     const existing = [...children.values()].find((c) => (c.status.sessionPath ?? c.requestedPath) === sessionPath && c.ready);
     if (existing && !existing.stopping) {
+      // A desktop opening an existing conversation takes over its lifecycle: released shortly after it leaves (ADR 0047).
+      if (who?.kind === "desktop") existing.desktop = true;
       existing.idleSince = Date.now();
-      return existing.status;
+      return statusFor(existing, who);
     }
     const pending = opening.get(sessionPath);
     if (pending) return pending;
     const task = (async () => {
       if (existing) await existing.proc.exited;
-      return startChild(cwd, sessionPath);
+      return startChild(cwd, sessionPath, who);
     })();
     opening.set(sessionPath, task);
     try {
@@ -447,16 +558,28 @@ export function createHost(opts: HostOptions): Host {
     }
   }
 
-  async function route(req: { method: string; path: string; body?: unknown }): Promise<HostResponse> {
+  async function route(req: { method: string; path: string; body?: unknown }, who?: Who): Promise<HostResponse> {
     const url = new URL(req.path, "http://host.invalid");
     const pathname = url.pathname;
     if (req.method === "GET") {
       if (pathname === "/api/info") return { status: 200, body: { cwd: defaultCwd, agentDir: opts.agentDir, device: opts.device } };
-      if (pathname === "/api/children") return { status: 200, body: { children: [...children.values()].filter((c) => c.ready && !c.stopping).map((c) => c.status) } };
+      if (pathname === "/api/children") return { status: 200, body: { children: [...children.values()].filter((c) => c.ready && !c.stopping).map((c) => statusFor(c, who)) } };
       if (pathname === "/api/sessions") return { status: 200, body: await store.sessions() };
       if (pathname === "/api/complete") return { status: 200, body: await store.complete(url.searchParams.get("path") ?? "/") };
     }
     if (req.method !== "POST") return { status: 404, body: { error: "not found" } };
+    const control = /^\/api\/children\/([^/]+)\/control$/.exec(pathname);
+    if (control) {
+      const take = (typeof req.body === "object" && req.body !== null ? req.body : null) as { take?: unknown } | null;
+      if (take?.take !== true) return { status: 400, body: { error: "take must be true" } };
+      const child = children.get(decodeURIComponent(control[1]!));
+      if (!child?.ready || child.stopping) return { status: 404, body: { error: "not found" } };
+      // The caller takes over through a stream it already watches: a client that is not attached cannot drive the child.
+      const socket = who && [...child.sockets.values()].find((s) => s.who?.key === who.key);
+      if (!socket) return { status: 409, body: { error: "not_attached" } };
+      claim(child, socket);
+      return { status: 200, body: { controller: statusFor(child, who).controller ?? null } };
+    }
     const body = (typeof req.body === "object" ? req.body : null) as { cwd?: unknown; sessionPath?: unknown } | null;
     if (typeof body?.cwd !== "string" || !path.isAbsolute(body.cwd)) return { status: 400, body: { error: "cwd must be an absolute path" } };
     const cwd = path.resolve(body.cwd);
@@ -467,7 +590,7 @@ export function createHost(opts: HostOptions): Host {
     if (pathname === "/api/children") {
       const file = body.sessionPath;
       if (file !== undefined && (typeof file !== "string" || !path.isAbsolute(file))) return { status: 400, body: { error: "sessionPath must be an absolute path" } };
-      return { status: file ? 200 : 201, body: await openChild(cwd, file) };
+      return { status: file ? 200 : 201, body: await openChild(cwd, file, who) };
     }
     return { status: 404, body: { error: "not found" } };
   }
@@ -479,26 +602,29 @@ export function createHost(opts: HostOptions): Host {
   reaper.unref();
 
   return {
-    async request(req) {
+    async request(req, who) {
       try {
-        return await route(req);
+        return await route(req, who);
       } catch (e) {
         return { status: e instanceof ApiError ? e.status : 500, body: { error: e instanceof Error ? e.message : String(e) } };
       }
     },
 
-    open(cid, wsPath, handlers) {
+    open(cid, wsPath, handlers, who) {
       const childId = new URL(wsPath, "http://host.invalid").searchParams.get("child") ?? cid;
       const child = children.get(childId);
       if (!child?.ready || child.stopping || sockets.has(cid)) {
         handlers.onClose(cid, UNKNOWN_CHILD_REASON);
         return;
       }
-      const socket: Socket = { cid, child, handlers };
+      const socket: Socket = { cid, child, handlers, who };
       sockets.set(cid, socket);
       child.sockets.set(cid, socket);
       child.status.unseen = false;
       handlers.onOpen(cid);
+      // Rule 1: the first stream of a conversation controls it. Every stream learns the state once its open completed.
+      if (child.controller) publishControl(child);
+      else claim(child, socket);
     },
 
     frame(cid, text) {
@@ -512,6 +638,18 @@ export function createHost(opts: HostOptions): Host {
         return;
       }
       if (typeof f?.type !== "string") return;
+      // ADR 0047: a viewer may read and nothing else. The frame never reaches omp; the page gets a refusal for its
+      // request id (so a pending call does not hang) and the current control state.
+      if (!Object.hasOwn(READ_ONLY_FRAMES, f.type)) {
+        const holder = child.controller;
+        if (holder && holder.cid !== cid) {
+          if (typeof f.id === "string") socket.handlers.onFrame(cid, JSON.stringify({ type: "response", command: f.type, id: f.id, success: false, error: CONTROL_DENIED }));
+          publishControl(child, socket);
+          return;
+        }
+        // Rule 3: nobody controls the conversation, so this write claims it.
+        if (!holder) claim(child, socket);
+      }
       // Session selection is a host operation. Fork is a deliberate RPC transition to a new file.
       if (SESSION_SELECTION[f.type]) {
         socket.handlers.onFrame(cid, JSON.stringify({ type: "response", command: f.type, id: f.id, success: false, error: "Use /api/children to open a session" }));
@@ -536,6 +674,12 @@ export function createHost(opts: HostOptions): Host {
       if (!socket) return;
       sockets.delete(cid);
       if (socket.child.sockets.delete(cid) && socket.child.sockets.size === 0) socket.child.idleSince = Date.now();
+      // Rule 4: the conversation is free again. The streams that stay keep watching and may claim it by writing.
+      if (socket.child.controller?.cid === cid) {
+        socket.child.controller = undefined;
+        publishControl(socket.child);
+      }
+      scheduleRelease(socket.child);
     },
 
     async shutdown() {

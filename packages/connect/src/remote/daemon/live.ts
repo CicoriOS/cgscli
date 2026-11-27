@@ -16,6 +16,14 @@ export const REMOTE_ATTACHED_LINE = '{"type":"remote_attached"}';
 export const REMOTE_DETACHED_LINE = '{"type":"remote_detached"}';
 export const LIVE_READY_LINE = '{"type":"live_ready"}';
 export const LIVE_BUSY_LINE = '{"type":"live_busy"}';
+/** A desktop opens this TUI's session: it prints `by` and exits (ADR 0047 section 4). Built by `yieldLine`. */
+export const YIELD_PREFIX = '{"type":"yield"';
+/** The `yield` control line for `by`; `JSON.stringify` keeps a device name with quotes from breaking the line. */
+export function yieldLine(by: string): string {
+  return JSON.stringify({ type: "yield", by });
+}
+/** How long `yield` waits for the TUI's tunnel to close; the host then reports `terminal_did_not_exit`. */
+export const YIELD_TIMEOUT_MS = 5000;
 export const RPC_INPUT_PREFIX = ">";
 /** The id of the `negotiate_protocol` request the registry sends a TUI itself; its response never reaches a browser. */
 export const LIVE_NEGOTIATE_ID = "cgs-live-protocol-v2";
@@ -44,7 +52,12 @@ interface LiveEntry {
   tunnel: LiveTunnel;
   hello?: LiveHello;
   socket?: LiveSocket;
+  /** Resolves pending `yield` calls when the tunnel closes; the argument reports the close. */
+  readonly exitWaiters: Set<(closed: boolean) => void>;
 }
+
+/** A listed TUI: the TUI itself controls its conversation (ADR 0047). */
+export type LiveStatus = ChildStatus & { controller: { kind: "terminal"; name: string } };
 
 /** One browser stream on a TUI. `negotiated` turns true when the TUI answered the protocol request; browser frames wait for it. */
 interface LiveSocket {
@@ -70,22 +83,25 @@ function parseHello(parsed: unknown): LiveHello | undefined {
 
 export class LiveRegistry {
   readonly #by: () => string;
+  readonly #yieldTimeoutMs: number;
   readonly #entries = new Map<string, LiveEntry>();
   /** The entry each open browser stream routes to, by host key. */
   readonly #keys = new Map<string, LiveEntry>();
 
-  /** `by` names this device's terminal to the browser when a TUI takes the session over. */
-  constructor(by: () => string) {
+  /** `by` names this device's terminal to the browser when a TUI takes the session over, and to a desktop that yields it. */
+  constructor(by: () => string, options: { yieldTimeoutMs?: number } = {}) {
     this.#by = by;
+    this.#yieldTimeoutMs = options.yieldTimeoutMs ?? YIELD_TIMEOUT_MS;
   }
 
   /** The registered terminals that said hello, shaped as the host's ChildStatus so the PWA lists them alike. */
-  list(): ChildStatus[] {
-    const out: ChildStatus[] = [];
+  list(): LiveStatus[] {
+    const out: LiveStatus[] = [];
+    const name = this.#by();
     for (const entry of this.#entries.values()) {
       const h = entry.hello;
       if (!h) continue;
-      out.push({ id: LIVE_PREFIX + entry.id, cwd: h.cwd, sessionPath: h.sessionPath, title: h.title, updatedAt: h.updatedAt, ring: h.ring, level: h.level, unseen: h.unseen });
+      out.push({ id: LIVE_PREFIX + entry.id, cwd: h.cwd, sessionPath: h.sessionPath, title: h.title, updatedAt: h.updatedAt, ring: h.ring, level: h.level, unseen: h.unseen, controller: { kind: "terminal", name } });
     }
     return out;
   }
@@ -95,16 +111,16 @@ export class LiveRegistry {
     return this.list().find((c) => c.sessionPath === sessionPath);
   }
 
-  /** A TUI attached on `channel`. Refused unless remote access is on: a TUI registers only while it is enabled. */
-  attach(channel: string, tunnel: LiveTunnel, enabled: boolean): void {
+  /** A TUI attached on `channel`. Registration does not depend on remote access: only a browser needs the switch (ADR 0047). */
+  attach(channel: string, tunnel: LiveTunnel): void {
     const id = channel.startsWith(LIVE_PREFIX) ? channel.slice(LIVE_PREFIX.length) : "";
-    if (!enabled || !id) {
+    if (!id) {
       tunnel.close();
       return;
     }
     const previous = this.#entries.get(id);
     if (previous) this.#end(previous, DETACHED_REASON);
-    const entry: LiveEntry = { id, tunnel };
+    const entry: LiveEntry = { id, tunnel, exitWaiters: new Set() };
     this.#entries.set(id, entry);
     const decoder = new TextDecoder();
     let rest = "";
@@ -120,6 +136,30 @@ export class LiveRegistry {
       },
       () => this.#end(entry, DETACHED_REASON),
     );
+  }
+
+  /**
+   * A desktop opens the session this TUI runs (ADR 0047 section 4): the TUI prints `by` and exits, and this resolves
+   * true once its tunnel closed. False at once when no registered terminal runs `sessionPath`, false after the
+   * timeout when the TUI did not exit.
+   */
+  yield(sessionPath: string, by: string): Promise<boolean> {
+    const entry = [...this.#entries.values()].find((e) => e.hello?.sessionPath === sessionPath);
+    if (!entry) return Promise.resolve(false);
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    const finish = (closed: boolean): void => {
+      clearTimeout(timer);
+      entry.exitWaiters.delete(finish);
+      resolve(closed);
+    };
+    const timer = setTimeout(() => finish(false), this.#yieldTimeoutMs);
+    entry.exitWaiters.add(finish);
+    try {
+      entry.tunnel.send(`${yieldLine(by)}\n`);
+    } catch {
+      finish(false);
+    }
+    return promise;
   }
 
   /** Attaches a browser stream to the live session named by `?child=live:<id>`. False when the path names no live session. */
@@ -162,7 +202,7 @@ export class LiveRegistry {
     return true;
   }
 
-  /** Ends every registration: remote access went off. */
+  /** Ends every registration: the unit is stopping (turning remote access off keeps them, ADR 0047). */
   closeAll(): void {
     for (const entry of [...this.#entries.values()]) this.#end(entry, DETACHED_REASON);
   }
@@ -238,13 +278,14 @@ export class LiveRegistry {
     else socket.handlers.onClose(socket.key, "taken_over");
   }
 
-  /** The TUI went away: every browser stream on it closes. */
+  /** The TUI went away: every browser stream on it closes, and a waiting `yield` learns it. */
   #end(entry: LiveEntry, reason: string): void {
     if (this.#entries.get(entry.id) !== entry) return;
     this.#entries.delete(entry.id);
     const socket = this.#removeSocket(entry);
     socket?.handlers.onClose(socket.key, reason);
     entry.tunnel.close();
+    for (const finish of [...entry.exitWaiters]) finish(true);
   }
 
   #removeSocket(entry: LiveEntry): LiveEntry["socket"] {

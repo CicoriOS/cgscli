@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { Host, SocketHandlers } from "../../../src/remote/host/index.ts";
 import type { RelayAccount, RelayCallbacks } from "../../../src/remote/daemon/relay.ts";
-import { RemoteUnit, type Configure, type Link, type UnitDeps } from "../../../src/remote/daemon/unit.ts";
+import { RemoteUnit, type Configure, type Link, type UnitDeps, type Who } from "../../../src/remote/daemon/unit.ts";
 import { BrowserSession, createPasswordVerifier, type BrowserStore, type PasswordVerifier, type SavedBrowser, type Step, type WireMessage } from "../../../src/remote/wire/index.ts";
 
 const PASSWORD = "correct horse battery staple";
@@ -48,16 +48,19 @@ class FakeLink implements Link {
 }
 
 class FakeHost implements Host {
-  requests: { method: string; path: string }[] = [];
+  requests: { method: string; path: string; who?: Who }[] = [];
   streams = new Map<string, SocketHandlers>();
-  async request(req: { method: string; path: string }) {
-    this.requests.push(req);
+  /** The stream keys the unit opened, with the client they belong to (ADR 0047). */
+  whos = new Map<string, Who | undefined>();
+  async request(req: { method: string; path: string }, who?: Who) {
+    this.requests.push({ ...req, who });
     if (req.path === "/api/children" && req.method === "GET") return { status: 200, body: { children: [] } };
     // Like the real host: optional fields are present as undefined, which JSON would drop.
     return { status: 200, body: { echo: req.path, title: undefined } };
   }
-  open(cid: string, _path: string, handlers: SocketHandlers) {
+  open(cid: string, _path: string, handlers: SocketHandlers, who?: Who) {
     this.streams.set(cid, handlers);
+    this.whos.set(cid, who);
     handlers.onOpen(cid);
   }
   frame(cid: string, text: string) {
@@ -107,6 +110,9 @@ async function world(file?: string): Promise<World> {
     },
     createVerifier: async () => verifier,
     now: () => clock.now,
+    // The account poller starts with configure; tests must not reach relay.example.
+    fetch: async () => Response.json({ success: false }, { status: 500 }),
+    timers: { setInterval: () => 1, clearInterval: () => {} },
   };
   const unit = new RemoteUnit(deps);
   await unit.init();
@@ -221,7 +227,8 @@ test("a live terminal uses its lease and the wire revokes the browser, not the r
   await page.say({ k: "frame", cid: "c1", text: '{"type":"abort"}' });
   expect(writes.length).toBe(count);
   await w.unit.disable();
-  expect(closed).toBe(true);
+  // The live registration is local; only remote exposure follows the switch (ADR 0047 section 6).
+  expect(closed).toBe(false);
 });
 
 describe("a live terminal's large responses", () => {
@@ -433,12 +440,27 @@ describe("one controller at a time", () => {
     const first = new Browser(w.links[0]!, "s1", new MemoryStore(), "Laptop", PASSWORD);
     await first.connect();
     await first.say({ k: "open", cid: "c1", path: "/ws?child=a" });
-    expect([...w.host.streams.keys()]).toEqual(["s1:c1"]);
+    expect([...w.host.streams.keys()]).toEqual(["remote:s1:c1"]);
 
     const second = new Browser(w.links[0]!, "s2", new MemoryStore(), "Phone", PASSWORD);
     await second.connect();
     await second.say({ k: "takeover" });
     expect([...w.host.streams.keys()]).toEqual([]);
+  });
+
+  test("a remote call names the browser and its relay session, so control is per conversation even across browsers", async () => {
+    const w = await enabledWorld();
+    const first = new Browser(w.links[0]!, "s1", new MemoryStore(), "Laptop", PASSWORD);
+    await first.connect();
+    await first.say({ k: "req", id: "list", method: "GET", path: "/api/children" });
+    expect(w.host.requests.at(-1)).toMatchObject({ method: "GET", path: "/api/children", who: { kind: "remote", name: "Laptop", key: "s1" } });
+
+    await first.say({ k: "open", cid: "c1", path: "/ws?child=a" });
+    expect(w.host.whos.get("remote:s1:c1")).toEqual({ kind: "remote", name: "Laptop", key: "s1" });
+
+    // Taking control of one conversation is a host request too, with the same `who`.
+    await first.say({ k: "req", id: "take", method: "POST", path: "/api/children/a/control", body: { take: true } });
+    expect(w.host.requests.at(-1)).toMatchObject({ method: "POST", path: "/api/children/a/control", who: { kind: "remote", name: "Laptop", key: "s1" } });
   });
 
   test("when the controller leaves, the next browser to connect gets control", async () => {

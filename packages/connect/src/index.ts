@@ -1,4 +1,7 @@
 export * from "./contracts.ts";
+export * from "./account.ts";
+export * from "./defaults.ts";
+export * from "./login.ts";
 export * from "./agent-config.ts";
 export * from "./profile.ts";
 export * from "./pty.ts";

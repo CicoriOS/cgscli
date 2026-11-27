@@ -3,6 +3,7 @@
 //   "quick"  acknowledges, then settles at once
 //   "later"  settles 30 ms after it starts
 //   "hold"   stays busy (with a partial assistant message and a queue update) until `finish`
+//   "stream" stays busy on a tool that streams two previews until `finish` ends the call
 // Other commands: get_state, switch_session (refuses paths containing "refuse"), get_entries (fails for
 // since "bad"), set_thinking_level, ask (raises a confirm dialog), extension_ui_response (no reply, as omp),
 // negotiate_protocol (switches later output to protocol v2), get_big (a response of `chars` two-byte characters: under v2
@@ -83,6 +84,13 @@ function handle(cmd: Cmd): void {
         setTimeout(() => settle(turn), 30);
         return;
       }
+      if (turn.text === "stream") {
+        // A running tool that streams previews; `finish` ends it.
+        write({ type: "tool_execution_start", toolCallId: "call-1", toolName: "bash", args: { command: "make" } });
+        write({ type: "tool_execution_update", toolCallId: "call-1", toolName: "bash", partialResult: { content: [{ type: "text", text: "step 1" }] } });
+        write({ type: "tool_execution_update", toolCallId: "call-1", toolName: "bash", partialResult: { content: [{ type: "text", text: "step 2" }] } });
+        return;
+      }
       write({
         type: "message_start",
         messageId: `m-${turn.id}`,
@@ -92,6 +100,7 @@ function handle(cmd: Cmd): void {
     }
     case "finish":
       if (!active) return fail(cmd, "nothing to finish");
+      if (active.text === "stream") write({ type: "tool_execution_end", toolCallId: "call-1", toolName: "bash", result: { content: [{ type: "text", text: "done" }] } });
       settle(active);
       return ok(cmd);
     case "ask":

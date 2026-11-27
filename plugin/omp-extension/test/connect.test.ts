@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, expect, test } from "bun:test";
-import { createConnect, inheritedArgs, remoteStateFile, selfCommand, type UnitPort, type UnitStatus } from "../connect.ts";
+import { afterEach, expect, test, vi } from "bun:test";
+import { createConnect, inheritedArgs, remoteStateFile, selfCommand, YIELD_NOTICE_MS, type UnitPort, type UnitStatus } from "../connect.ts";
 import { writeAccount } from "../account.ts";
 
 const dirs: string[] = [];
@@ -148,7 +148,7 @@ test("without a login there is nothing to configure", async () => {
   expect(u.notes[0]).toContain("/login");
 });
 
-test("resume starts the unit only when the device switch was left on", async () => {
+test("without a terminal, resume serves remote access only while the device switch is on", async () => {
   const dir = agentDir();
   let opened = 0;
   const unit = fakeUnit(status());
@@ -163,6 +163,27 @@ test("resume starts the unit only when the device switch was left on", async () 
   expect(unit.methods()).toEqual(["configure", "configure"]);
 });
 
+test("a terminal registers with the unit while remote access is off (ADR 0047)", async () => {
+  const dir = agentDir();
+  let opened = 0;
+  const unit = fakeUnit(status());
+  const lines: string[] = [];
+  const started = Promise.withResolvers<void>();
+  unit.port.attach = async () => ({
+    start() { started.resolve(); },
+    send(data) { lines.push(data.trimEnd()); return true; },
+    close() {},
+  });
+  const c = createConnect({ agentDir: dir, openUnit: async () => { opened++; return unit.port; }, env: {} });
+  await c.resume();
+  expect(opened).toBe(0); // no terminal yet, switch off: nothing to serve
+  c.tuiAttach({ session: () => ({ cwd: "/test" }), attach: () => ({ receive() {}, close() {} }) }, { ui: { notify() {} } });
+  await started.promise;
+  expect(opened).toBe(1);
+  expect(JSON.parse(lines[0]!)).toMatchObject({ type: "live_hello", cwd: "/test" });
+  expect(unit.methods()).toEqual(["configure"]);
+});
+
 test("sessions inherit the extension and overlay flags of this process", () => {
   expect(inheritedArgs(["cgs", "--config", "/o.yml", "-e", "/x/index.ts", "--model", "m", "hello"])).toEqual(["--config", "/o.yml", "-e", "/x/index.ts"]);
 });
@@ -173,17 +194,18 @@ test("selfCommand launches bun installs with their entry script and compiled bin
   expect(selfCommand("C:\\cgs.exe", "B:\\~BUN\\root\\cgs.exe")).toEqual(["C:\\cgs.exe"]);
 });
 
-test("a leased TUI is listed without standing by until a browser attaches", async () => {
+test("a TUI registers without standing by, and stands by only when a browser attaches", async () => {
   const unit = fakeUnit(status({ hasPassword: true }));
   const c = createConnect({ agentDir: agentDir(), openUnit: async () => unit.port, env: {} });
   const lines: string[] = [];
   const received: unknown[] = [];
+  const started = Promise.withResolvers<void>();
   let read!: (chunk: Uint8Array) => void;
   let closed = 0;
   let attached = 0;
   let sessionPath: string | undefined;
   unit.port.attach = async () => ({
-    start(onData) { read = onData; },
+    start(onData) { read = onData; started.resolve(); },
     send(data) { lines.push(data.trimEnd()); return true; },
     close() {},
   });
@@ -194,10 +216,9 @@ test("a leased TUI is listed without standing by until a browser attaches", asyn
       send('{"type":"ready"}');
       return { receive(frame) { received.push(frame); }, close() { closed++; } };
     },
-  });
-  expect(lines).toEqual([]);
-  await c.run("on", ui([]).ctx);
-  expect(JSON.parse(lines[0]!)).toMatchObject({ type: "live_hello", cwd: "/test" });
+  }, { ui: { notify() {} } });
+  await started.promise;
+  expect(JSON.parse(lines[0]!)).toMatchObject({ type: "live_hello", cwd: "/test" }); // registered while the switch is off
   expect(attached).toBe(0);
   sessionPath = "/sessions/a.jsonl";
   c.refreshHello();
@@ -209,4 +230,35 @@ test("a leased TUI is listed without standing by until a browser attaches", asyn
   expect(closed).toBe(1);
   c.stopTui();
   expect(closed).toBe(1);
+});
+
+test("a yield line announces CGS Desktop, then closes the TUI through omp's shutdown", async () => {
+  vi.useFakeTimers();
+  try {
+    const unit = fakeUnit(status());
+    const notes: string[] = [];
+    let aborted = 0;
+    let shut = 0;
+    const started = Promise.withResolvers<void>();
+    let read!: (chunk: Uint8Array) => void;
+    unit.port.attach = async () => ({
+      start(onData) { read = onData; started.resolve(); },
+      send() { return true; },
+      close() {},
+    });
+    const c = createConnect({ agentDir: agentDir(), openUnit: async () => unit.port, env: {} });
+    c.tuiAttach(
+      { session: () => ({ cwd: "/test", sessionPath: "/sessions/a.jsonl" }), attach: () => ({ receive() {}, close() {} }) },
+      { ui: { notify: (m) => void notes.push(m) }, abort: () => void aborted++, shutdown: () => void shut++ },
+    );
+    await started.promise;
+    read(new TextEncoder().encode('{"type":"yield","by":"CGS Desktop"}\n'));
+    expect(notes).toEqual(["Taken over by CGS Desktop."]);
+    expect(aborted).toBe(0); // the notice gets time to render first
+    vi.advanceTimersByTime(YIELD_NOTICE_MS);
+    expect(aborted).toBe(1);
+    expect(shut).toBe(1);
+  } finally {
+    vi.useRealTimers();
+  }
 });

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createHost, type Host, type HostOptions } from "../index.ts";
+import { createHost, type Host, type HostOptions, type Who } from "../index.ts";
 
 export type Frame = Record<string, any>;
 
@@ -15,6 +15,7 @@ export interface ChildStatus {
   ring: "idle" | "work" | "think";
   level: string;
   unseen: boolean;
+  controller?: { kind: "desktop" | "remote" | "terminal"; name: string; mine?: boolean };
 }
 
 export const FAKE_OMP = path.join(import.meta.dir, "fixtures", "fake-omp.ts");
@@ -98,6 +99,10 @@ export async function teardown(sb: Sandbox): Promise<void> {
 export const get = (host: Host, p: string) => host.request({ method: "GET", path: p });
 export const post = (host: Host, p: string, body?: unknown) => host.request({ method: "POST", path: p, body });
 export const openChild = (host: Host, cwd: string, sessionPath?: string) => post(host, "/api/children", { cwd, sessionPath });
+/** `POST /api/children` as one client of ADR 0047 (a desktop child is released after its owner leaves). */
+export const openChildAs = (host: Host, who: Who, cwd: string, sessionPath?: string) => host.request({ method: "POST", path: "/api/children", body: { cwd, sessionPath } }, who);
+/** `POST /api/children/<id>/control {take:true}` as `who`. */
+export const takeControl = (host: Host, who: Who, id: string) => host.request({ method: "POST", path: `/api/children/${id}/control`, body: { take: true } }, who);
 
 function isChild(value: unknown): value is ChildStatus {
   return typeof value === "object" && value !== null && "id" in value && typeof value.id === "string";
@@ -121,6 +126,18 @@ export async function listChildren(host: Host): Promise<ChildStatus[]> {
   return children;
 }
 
+/** GET /api/children as one client: `controller.mine` says whether that client holds control. */
+export async function listChildrenAs(host: Host, who: Who): Promise<ChildStatus[]> {
+  const res = await host.request({ method: "GET", path: "/api/children" }, who);
+  const body: unknown = res.body;
+  if (typeof body !== "object" || body === null || !("children" in body) || !Array.isArray(body.children)) {
+    throw new Error(`not a children body: ${JSON.stringify(body)}`);
+  }
+  const children: unknown[] = body.children;
+  if (!children.every(isChild)) throw new Error(`bad child in children body: ${JSON.stringify(children)}`);
+  return children;
+}
+
 /** The ids listed by GET /api/children. */
 export async function childIds(host: Host): Promise<string[]> {
   return (await listChildren(host)).map((child) => child.id);
@@ -133,21 +150,32 @@ export interface Link {
   reason?: string;
 }
 
-export function attach(host: Host, cid: string): Link {
+/** One socket on `childId`, which may have several (the child id need not be the stream key). */
+export function attachTo(host: Host, cid: string, childId: string, who?: Who): Link {
   const link: Link = { frames: [], state: "connecting" };
-  host.open(cid, WS_PATH, {
-    onOpen: () => {
-      link.state = "open";
+  host.open(
+    cid,
+    `${WS_PATH}?child=${encodeURIComponent(childId)}`,
+    {
+      onOpen: () => {
+        link.state = "open";
+      },
+      onFrame: (_cid: string, text: string) => {
+        link.frames.push(text);
+      },
+      onClose: (_cid: string, reason: string) => {
+        link.state = "closed";
+        link.reason = reason;
+      },
     },
-    onFrame: (_cid: string, text: string) => {
-      link.frames.push(text);
-    },
-    onClose: (_cid: string, reason: string) => {
-      link.state = "closed";
-      link.reason = reason;
-    },
-  });
+    who,
+  );
   return link;
+}
+
+/** Attaches a stream whose key is the child id (the page's usual one stream per child). */
+export function attach(host: Host, cid: string, who?: Who): Link {
+  return attachTo(host, cid, cid, who);
 }
 
 function isFrame(value: unknown): value is Frame {

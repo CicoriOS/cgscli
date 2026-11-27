@@ -93,3 +93,6 @@ export class RemoteStateFile {
     await fs.rename(tmp, this.file);
   }
 }
+
+/** The unit's state file: next to the account in the agent dir, so `cgs` and the desktop share one remote switch. */
+export const remoteStateFile = (agentDir: string) => path.join(agentDir, "cgs", "remote.json");

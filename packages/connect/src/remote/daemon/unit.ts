@@ -1,10 +1,11 @@
 // One device's remote access inside the omp daemon (ADR 0025, 0036): the persistent switch and credentials, the outbound
 // relay link, the sessions behind it and the session host. Everything is injected so it runs and tests without omp.
 // The omp-facing shell is module.ts.
-import { createHost, type ChildStatus, type Host, type HostOptions } from "../host/index.ts";
+import { createHost, type ChildStatus, type Host, type HostOptions, type HostResponse, type SocketHandlers, type Who } from "../host/index.ts";
 import { DeviceRelay, remoteApi, type RelayAccount, type RelayCallbacks } from "./relay.ts";
 import { Sessions, type SessionsStatus } from "./sessions.ts";
-import { LiveRegistry, type LiveTunnel } from "./live.ts";
+import { LIVE_PREFIX, LiveRegistry, type LiveTunnel } from "./live.ts";
+import { AccountPoller, type AccountFetch, type AccountSnapshot, type AccountTimers } from "./account.ts";
 import { RemoteStateFile, type RemoteState } from "./store.ts";
 import {
   addBrowser,
@@ -18,6 +19,9 @@ import {
 } from "../wire/index.ts";
 import { lockDurationMs } from "./store.ts";
 
+/** The daemon-facing shell passes the same `who` the host defines (ADR 0047). */
+export type { Who } from "../host/index.ts";
+
 /** What the omp process knows and the daemon must not guess: the account, the device and how to launch a session. */
 export interface Configure {
   baseUrl: string;
@@ -29,6 +33,20 @@ export interface Configure {
   env: Record<string, string>;
   /** Proxy for the relay WebSocket, when the network needs one. */
   proxy?: string;
+}
+
+/** The parts of the live-terminal registry the unit uses. Tests inject a stub; `LiveRegistry` implements it. */
+export interface LiveSessions {
+  /** A TUI on `channel` (`live:<id>`). */
+  attach(channel: string, tunnel: LiveTunnel): void;
+  list(): ChildStatus[];
+  findBySession(sessionPath: string): ChildStatus | undefined;
+  /** Asks the terminal running `sessionPath` to exit (ADR 0047 section 4); false when no terminal runs it. */
+  yield(sessionPath: string, by: string): Promise<boolean>;
+  open(key: string, path: string, handlers: SocketHandlers): boolean;
+  frame(key: string, text: string): boolean;
+  close(key: string): boolean;
+  closeAll(): void;
 }
 
 export interface Link {
@@ -47,6 +65,15 @@ export interface UnitDeps {
   api(account: RelayAccount, enabled?: boolean): Promise<{ allowed: boolean; enabled: boolean }>;
   createVerifier(password: string): Promise<PasswordVerifier>;
   now(): number;
+  /** How long a TUI gets to exit when a desktop opens its session; default 5 s. */
+  yieldTimeoutMs?: number;
+  /** The live-terminal registry; tests inject a stub. */
+  live?(): LiveSessions;
+  /** Account polling; tests inject a fake transport, clock and timers. */
+  fetch?: AccountFetch;
+  timers?: AccountTimers;
+  tierIntervalMs?: number;
+  usageIntervalMs?: number;
 }
 
 export function defaultDeps(file: string): UnitDeps {
@@ -57,12 +84,22 @@ export function defaultDeps(file: string): UnitDeps {
     api: remoteApi,
     createVerifier: createPasswordVerifier,
     now: Date.now,
+    yieldTimeoutMs: 5_000,
   };
 }
 
 /** Close codes that end the link for good: the account, the device or the entitlement is gone. */
 const FATAL_CLOSE: Record<number, true> = { 4401: true, 4403: true, 4404: true };
 const CLOSE_NOT_ENABLED = 4409;
+/** Desktop channel of this machine (local-channel.md section 3): `local:<uuid>`. */
+export const LOCAL_PREFIX = "local:";
+/** A desktop stream on a live terminal closes with this reason: it must open the session by its file (ADR 0047). */
+const USE_SESSION_PATH = "use_session_path";
+/** What the TUI prints when the desktop takes its session over (ADR 0047 section 4). */
+const YIELD_BY = "CGS Desktop";
+const TIMED_OUT = Symbol("yield timed out");
+/** Electron main scopes one window's messages with `w<webContents id>.<document generation>:` on its cids and request ids. */
+const WINDOW_TOKEN = /^(w\d+\.\d+):/;
 
 export interface UnitStatus {
   configured: boolean;
@@ -86,10 +123,14 @@ export class RemoteUnit {
   #refused: number | null = null;
   #state: RemoteState | null = null;
   readonly #sessions: Sessions;
-  readonly #live = new LiveRegistry(() => this.#cfg?.deviceName ?? "this computer");
+  readonly #live: LiveSessions;
+  /** The desktop channels of this unit: their streams live and die with them. */
+  readonly #locals = new Set<LocalChannel>();
+  #accountPoller: AccountPoller | null = null;
 
   constructor(deps: UnitDeps) {
     this.#deps = deps;
+    this.#live = deps.live?.() ?? new LiveRegistry(() => this.#cfg?.deviceName ?? "this computer");
     this.#file = new RemoteStateFile(deps.file);
     this.#sessions = new Sessions({
       credentials: () => this.#current().credentials,
@@ -119,8 +160,11 @@ export class RemoteUnit {
     if (changed) {
       this.#refused = null;
       this.#stopLink();
+      // New credentials: the old poller's last value and revoked flag belong to the old account.
+      this.#stopAccount();
     }
     await this.#syncLink();
+    this.#startAccount();
     return this.status();
   }
 
@@ -214,13 +258,42 @@ export class RemoteUnit {
     return this.#sessions.status().authenticated > 0;
   }
 
-  /** A TUI on this device stands by as a live session (ADR 0027). Refused unless remote access is on. */
+  /** The account the desktop shows; null when signed out (local-channel.md section 7). */
+  account(): AccountSnapshot | null {
+    return this.#accountPoller?.snapshot() ?? null;
+  }
+
+  /** Signing out: stop polling and the children started with the old credential; the host is recreated on next use. */
+  async unconfigure(): Promise<void> {
+    this.#cfg = null;
+    this.#refused = null;
+    this.#stopLink();
+    this.#stopAccount();
+    await this.#host?.shutdown();
+    this.#host = null;
+    this.#broadcastAccount(null);
+  }
+
+  /**
+   * A daemon tunnel to this unit: `live:` registers a TUI (ADR 0027), `local:` is a desktop client on this machine
+   * (ADR 0046). A local channel needs only `configure`; the remote switch does not gate it.
+   */
+  attach(tunnel: LiveTunnel, channel: string | undefined): void {
+    if (channel?.startsWith(LOCAL_PREFIX)) this.#attachLocal(tunnel, channel.slice(LOCAL_PREFIX.length));
+    else this.#live.attach(channel ?? "", tunnel);
+  }
+
+  /** A TUI on this device stands by as a live session (ADR 0027). Registration no longer depends on the remote switch. */
   attachLive(tunnel: LiveTunnel, channel: string | undefined): void {
-    this.#live.attach(channel ?? "", tunnel, this.#state?.enabled === true);
+    this.#live.attach(channel ?? "", tunnel);
   }
 
   async stop(): Promise<void> {
     this.#stopLink();
+    this.#stopAccount();
+    for (const channel of [...this.#locals]) channel.shutdown();
+    // The registration is local (ADR 0047 section 6), so only the unit stopping ends it.
+    this.#live.closeAll();
     await this.#host?.shutdown();
     this.#host = null;
   }
@@ -245,16 +318,26 @@ export class RemoteUnit {
       return this.#host;
     };
     return {
-      request: async (req) => {
+      request: async (req, who) => {
         const url = new URL(req.path, "http://host.invalid");
-        if (url.pathname === "/api/children" && req.method === "POST") {
-          // A session file a live terminal already runs is that terminal: the browser joins it, no second child spawns.
+        if (req.method === "GET" && url.pathname === "/api/account") return this.#accountResponse();
+        if (req.method === "POST" && url.pathname === "/api/children") {
           const body: unknown = req.body;
           const file = typeof body === "object" && body !== null && "sessionPath" in body ? body.sessionPath : undefined;
-          const live = typeof file === "string" ? this.#live.findBySession(file) : undefined;
-          if (live) return { status: 200, body: live };
+          const sessionPath = typeof file === "string" ? file : undefined;
+          const live = sessionPath !== undefined ? this.#live.findBySession(sessionPath) : undefined;
+          if (live && sessionPath !== undefined && who?.kind === "desktop") {
+            // The desktop does not join a terminal's standby (ADR 0047 section 4): the terminal yields and exits first.
+            const busy = live.ring === "work" || live.ring === "think";
+            const forced = typeof body === "object" && body !== null && "yield" in body && body.yield === true;
+            if (busy && !forced) return { status: 409, body: { error: "terminal_busy", ring: live.ring, title: live.title } };
+            if (!(await this.#yieldToDesktop(sessionPath))) return { status: 504, body: { error: "terminal_did_not_exit" } };
+          } else if (live) {
+            // A session file a live terminal already runs is that terminal: the browser joins it, no second child spawns.
+            return { status: 200, body: live };
+          }
         }
-        const res = await ensure().request(req);
+        const res = await ensure().request(req, who);
         if (req.method !== "GET" || url.pathname !== "/api/children") return res;
         const body: unknown = res.body;
         if (typeof body !== "object" || body === null || !("children" in body) || !Array.isArray(body.children)) return res;
@@ -263,8 +346,13 @@ export class RemoteUnit {
         const children = (body.children as ChildStatus[]).filter((c) => c.sessionPath === undefined || !liveFiles.has(c.sessionPath));
         return { ...res, body: { ...body, children: [...children, ...live] } };
       },
-      open: (cid, path, handlers) => {
-        if (!this.#live.open(cid, path, handlers)) ensure().open(cid, path, handlers);
+      open: (cid, path, handlers, who) => {
+        if (who?.kind === "desktop" && liveChild(path) !== undefined) {
+          // A desktop never joins a live terminal: it opens the session by its file so the terminal yields (ADR 0047).
+          handlers.onClose(cid, USE_SESSION_PATH);
+          return;
+        }
+        if (!this.#live.open(cid, path, handlers)) ensure().open(cid, path, handlers, who);
       },
       frame: (cid, text) => {
         if (!this.#live.frame(cid, text)) ensure().frame(cid, text);
@@ -274,6 +362,72 @@ export class RemoteUnit {
       },
       shutdown: async () => this.#host?.shutdown(),
     };
+  }
+
+  #accountResponse(): HostResponse {
+    const account = this.account();
+    return account ? { status: 200, body: account } : { status: 404, body: { error: "not_signed_in" } };
+  }
+
+  /** Waits for the terminal running `sessionPath` to exit; false on timeout (ADR 0047 section 4: at most 5 s). */
+  async #yieldToDesktop(sessionPath: string): Promise<boolean> {
+    const timedOut = Promise.withResolvers<typeof TIMED_OUT>();
+    const timer = setTimeout(() => timedOut.resolve(TIMED_OUT), this.#deps.yieldTimeoutMs ?? 5_000);
+    timer.unref?.();
+    try {
+      const yielded = await Promise.race([this.#live.yield(sessionPath, YIELD_BY), timedOut.promise]);
+      if (yielded === TIMED_OUT) return false;
+      // false also means "no terminal runs it any more": then nothing holds the session and the child may spawn. A
+      // registered terminal that did not exit is the timeout case the caller answers with 504.
+      return yielded || this.#live.findBySession(sessionPath) === undefined;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  #attachLocal(tunnel: LiveTunnel, id: string): void {
+    if (!id) {
+      tunnel.close();
+      return;
+    }
+    const key = `${LOCAL_PREFIX}${id}`;
+    const channel = new LocalChannel(key, tunnel, {
+      configured: () => this.#cfg !== null,
+      who: (token) => ({ kind: "desktop", name: this.#cfg?.deviceName ?? "this computer", key: token ? `${key}:${token}` : key }),
+      host: () => this.#lazyHost(),
+      closed: (closed) => {
+        this.#locals.delete(closed);
+      },
+    });
+    this.#locals.add(channel);
+    channel.start();
+  }
+
+  #startAccount(): void {
+    if (!this.#cfg || this.#accountPoller) return;
+    const poller: AccountPoller = new AccountPoller({
+      credentials: () => (this.#cfg ? { baseUrl: this.#cfg.baseUrl, clientSecret: this.#cfg.clientSecret } : null),
+      now: this.#deps.now,
+      ...(this.#deps.fetch ? { fetch: this.#deps.fetch } : {}),
+      ...(this.#deps.timers ? { timers: this.#deps.timers } : {}),
+      ...(this.#deps.tierIntervalMs !== undefined ? { tierIntervalMs: this.#deps.tierIntervalMs } : {}),
+      ...(this.#deps.usageIntervalMs !== undefined ? { usageIntervalMs: this.#deps.usageIntervalMs } : {}),
+      // A poller replaced by a new login may still have a request in flight: only the current one pushes.
+      onChange: (snapshot) => {
+        if (this.#accountPoller === poller) this.#broadcastAccount(snapshot);
+      },
+    });
+    this.#accountPoller = poller;
+    poller.start();
+  }
+
+  #stopAccount(): void {
+    this.#accountPoller?.stop();
+    this.#accountPoller = null;
+  }
+
+  #broadcastAccount(snapshot: AccountSnapshot | null): void {
+    for (const channel of this.#locals) channel.event("account", snapshot);
   }
 
   async #syncLink(): Promise<void> {
@@ -302,7 +456,6 @@ export class RemoteUnit {
     const link = this.#link;
     this.#link = null;
     this.#sessions.closeAll();
-    this.#live.closeAll();
     link?.stop();
   }
 
@@ -340,3 +493,186 @@ export class RemoteUnit {
   }
 }
 
+
+/** What a local channel asks of its unit. Per channel, so `who()` names this one connection. */
+interface LocalPorts {
+  configured(): boolean;
+  /** `token` is the desktop window's prefix: each window is a distinct client to the host's control (ADR 0047). */
+  who(token?: string): Who;
+  host(): Host;
+  closed(channel: LocalChannel): void;
+}
+
+/** The window a prefixed cid or request id belongs to, if it carries one. */
+function windowToken(id: string): string | undefined {
+  return WINDOW_TOKEN.exec(id)?.[1];
+}
+
+/** `/ws?child=live:<id>` as a live child id, if the path names one. */
+function liveChild(path: string): string | undefined {
+  const child = new URL(path, "http://host.invalid").searchParams.get("child");
+  return child !== null && child.startsWith(LIVE_PREFIX) ? child : undefined;
+}
+
+/** Host bodies travel as JSON (the same rule the relay path applies: undefined fields do not exist). */
+function jsonBody(body: unknown): unknown {
+  return JSON.parse(JSON.stringify(body ?? null));
+}
+
+/**
+ * One desktop client of this machine on a `local:<uuid>` tunnel (ADR 0046): `MuxMessage`s in and out, routed to the same
+ * host as the relay sessions. Its streams carry keys `local:<uuid>:<cid>`, so two desktops may open the same child.
+ */
+class LocalChannel {
+  readonly key: string;
+  readonly #tunnel: LiveTunnel;
+  readonly #port: LocalPorts;
+  /** Host stream keys of this channel's open streams, by the client's cid. */
+  readonly #keys = new Map<string, string>();
+  #queue: Promise<void> = Promise.resolve();
+  #ended = false;
+
+  constructor(key: string, tunnel: LiveTunnel, port: LocalPorts) {
+    this.key = key;
+    this.#tunnel = tunnel;
+    this.#port = port;
+  }
+
+  /** Splits the tunnel's bytes into lines; a message acts before the next one (open before frame). */
+  start(): void {
+    const decoder = new TextDecoder();
+    let rest = "";
+    this.#tunnel.start(
+      (chunk) => {
+        rest += decoder.decode(chunk, { stream: true });
+        for (let i = rest.indexOf("\n"); i >= 0; i = rest.indexOf("\n")) {
+          const line = rest.slice(0, i);
+          rest = rest.slice(i + 1);
+          if (!line.trim() || this.#ended) continue;
+          // One malformed or failing message must not stop the channel: the next line still acts.
+          this.#queue = this.#queue.then(() => this.#line(line)).catch(() => {});
+        }
+      },
+      () => this.#end(),
+    );
+  }
+
+  /** A unit event for this desktop (`account`, `children`). */
+  event(name: string, data: unknown): void {
+    this.send({ type: "event", name, data });
+  }
+
+  /** The unit is going away: close every stream this channel opened, then the tunnel itself. */
+  shutdown(): void {
+    this.#end();
+    this.#tunnel.close();
+  }
+
+  send(message: object): void {
+    if (this.#ended) return;
+    this.#tunnel.send(`${JSON.stringify(message)}\n`);
+  }
+
+  async #line(line: string): Promise<void> {
+    let message: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(line);
+      if (!parsed || typeof parsed !== "object") return;
+      message = parsed as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    switch (message.type) {
+      case "req":
+        return this.#request(message);
+      case "open":
+        return this.#open(message);
+      case "frame":
+        return this.#frame(message);
+      case "close":
+        return this.#close(message);
+      default:
+        // res/ready/frame/close are device -> client; a client sends only req/open/frame/close.
+        return;
+    }
+  }
+
+  async #request(message: Record<string, unknown>): Promise<void> {
+    const id = typeof message.id === "string" ? message.id : "";
+    if (!id || typeof message.path !== "string") return;
+    // The mux's `req` carries no method: a body means the mutation routes (RelayMux's own convention).
+    const method = typeof message.method === "string" ? message.method : message.body === undefined ? "GET" : "POST";
+    // The account query answers 404 even before configure (local-channel.md section 7); everything else needs an account.
+    const accountQuery = method === "GET" && new URL(message.path, "http://host.invalid").pathname === "/api/account";
+    if (!accountQuery && !this.#port.configured()) {
+      this.send({ type: "res", id, status: 503, body: { error: "not_configured" } });
+      return;
+    }
+    try {
+      const res = await this.#port.host().request({ method, path: message.path, ...(message.body !== undefined ? { body: message.body } : {}) }, this.#port.who(windowToken(id)));
+      this.send({ type: "res", id, status: res.status, body: jsonBody(res.body) });
+    } catch (e) {
+      this.send({ type: "res", id, status: 503, body: { error: e instanceof Error ? e.message : "host_error" } });
+    }
+  }
+
+  #open(message: Record<string, unknown>): void {
+    const cid = typeof message.cid === "string" ? message.cid : "";
+    if (!cid || typeof message.path !== "string") return;
+    this.#closeCid(cid);
+    if (!this.#port.configured()) {
+      this.send({ type: "close", cid, reason: "not_configured" });
+      return;
+    }
+    const key = `${this.key}:${cid}`;
+    this.#keys.set(cid, key);
+    this.#port.host().open(
+      key,
+      message.path,
+      {
+        onOpen: () => this.send({ type: "ready", cid }),
+        onFrame: (_key, text) => this.send({ type: "frame", cid, text }),
+        onClose: (_key, reason) => {
+          if (this.#keys.get(cid) === key) this.#keys.delete(cid);
+          this.send({ type: "close", cid, reason });
+        },
+        onTakenOver: (_key, by) => {
+          if (this.#keys.get(cid) === key) this.#keys.delete(cid);
+          this.send({ type: "close", cid, reason: `taken_over:${by}` });
+        },
+      },
+      this.#port.who(windowToken(cid)),
+    );
+  }
+
+  #frame(message: Record<string, unknown>): void {
+    const cid = typeof message.cid === "string" ? message.cid : "";
+    const key = this.#keys.get(cid);
+    if (!key || typeof message.text !== "string") return;
+    this.#port.host().frame(key, message.text);
+  }
+
+  #close(message: Record<string, unknown>): void {
+    if (typeof message.cid === "string") this.#closeCid(message.cid);
+  }
+
+  #closeCid(cid: string): void {
+    const key = this.#keys.get(cid);
+    if (!key) return;
+    this.#keys.delete(cid);
+    this.#port.host().close(key);
+  }
+
+  #end(): void {
+    if (this.#ended) return;
+    this.#ended = true;
+    const keys = [...this.#keys.values()];
+    this.#keys.clear();
+    try {
+      for (const key of keys) this.#port.host().close(key);
+    } catch {
+      // No host exists (not configured): its streams never did either.
+    }
+    this.#port.closed(this);
+  }
+}

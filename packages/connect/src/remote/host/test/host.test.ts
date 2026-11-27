@@ -322,6 +322,7 @@ describe("bridge snapshot", () => {
       ring: "work",
       level: "high",
       partial: all.find((f) => f.type === "message_start" && f.messageId === "m-p-hold"),
+      toolUpdates: [],
       dialogs: [all.find((f) => f.type === "extension_ui_request")],
       queue: all.find((f) => f.type === "queue_update"),
     });
@@ -336,6 +337,29 @@ describe("bridge snapshot", () => {
     const last = frames(link).filter((f) => f.type === "bridge_snapshot").at(-1);
     expect(last?.ring).toBe("idle");
     expect(last?.partial).toBeUndefined();
+  });
+
+  test("a snapshot carries the newest preview of each running tool and drops it when the call ends", async () => {
+    const host = makeHost(sb);
+    const { id, link } = await openAttached(host, sb.workspace("snap-tool"));
+
+    sendFrame(host, id, { type: "prompt", message: "stream", id: "p-stream" });
+    await until(() => frames(link).some((f) => f.type === "tool_execution_update" && (f.partialResult as Frame).content?.[0]?.text === "step 2"), "second tool update");
+    await call(host, id, link, { type: "get_entries", bridgeSnapshot: true });
+    const snapshot = frames(link).filter((f) => f.type === "bridge_snapshot").at(-1);
+    expect(snapshot?.toolUpdates).toEqual([
+      {
+        type: "tool_execution_update",
+        toolCallId: "call-1",
+        toolName: "bash",
+        partialResult: { content: [{ type: "text", text: "step 2" }] },
+      },
+    ]);
+
+    expect((await call(host, id, link, { type: "finish" })).success).toBe(true);
+    await until(async () => (await statusOf(host, id)).ring === "idle", "ring idle after the streamed call");
+    await call(host, id, link, { type: "get_entries", bridgeSnapshot: true });
+    expect(frames(link).filter((f) => f.type === "bridge_snapshot").at(-1)?.toolUpdates).toEqual([]);
   });
 
   test("a failed snapshot request sends no bridge_snapshot", async () => {

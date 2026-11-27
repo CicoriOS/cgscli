@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { proxyFor } from "@cgscli/connect";
-import { LIVE_BUSY_LINE, LIVE_READY_LINE, REMOTE_ATTACHED_LINE, REMOTE_DETACHED_LINE, RPC_INPUT_PREFIX, TAKEN_OVER_LINE } from "../../packages/connect/src/remote/daemon/live.ts";
+import { LIVE_BUSY_LINE, LIVE_READY_LINE, REMOTE_ATTACHED_LINE, REMOTE_DETACHED_LINE, RPC_INPUT_PREFIX, TAKEN_OVER_LINE, YIELD_PREFIX } from "../../packages/connect/src/remote/daemon/live.ts";
 import { readAccount, type Account } from "./account.ts";
 
 // `/connect`: this device's remote access (ADR 0036). The relay link, the password check and the sessions live in the
@@ -22,9 +22,17 @@ interface UiContext {
   confirm?(title: string, message: string): Promise<boolean>;
 }
 interface CommandContext { ui: UiContext }
+/** What omp hands a `tui_attach` handler: the TUI's UI and the controls that close the session cleanly (V25, ADR 0047). */
+export interface TuiContext {
+  ui: UiContext;
+  /** Stops the running turn; omp's shutdown waits for the session to be idle first. */
+  abort?(): void;
+  /** omp's own session close: disposes the session and restores the terminal before the process exits. */
+  shutdown?(): void;
+}
 export interface ConnectExtensionApi {
   registerCommand(name: string, options: { description?: string; handler(args: string, ctx: CommandContext): Promise<void> }): void;
-  on(event: "tui_attach", handler: (event: TuiAttachEvent) => void): void;
+  on(event: "tui_attach", handler: (event: TuiAttachEvent, ctx: TuiContext) => void): void;
   on(event: "session_shutdown", handler: () => void): void;
   on(event: "session_switch" | "agent_start" | "agent_end", handler: () => void): void;
 }
@@ -73,11 +81,13 @@ export interface UnitPort {
   attach(channel: string): Promise<TunnelPort>;
 }
 
-/** One live registration: the daemon tunnel stays up while remote access is on. `handle` is held only while a browser is attached. */
+/** One live registration: the daemon tunnel stays up while this TUI runs. `handle` is held only while a browser is attached. */
 interface Registration {
   tunnel: TunnelPort;
   send(line: string): void;
   handle?: TuiAttachHandle;
+  /** A desktop took the session: control lines are ignored until the TUI closes. */
+  yielding?: boolean;
 }
 
 export interface ConnectOptions {
@@ -92,6 +102,8 @@ export interface ConnectOptions {
   readAccount?: (agentDir: string) => Account | null;
   /** The API origin that currently answers: the account's logical origin may be unreachable from here (ADR 0029). Default: the account's own. */
   origin?: () => Promise<string>;
+  /** How long the takeover notice stays up before the TUI closes (test seam). Default: `YIELD_NOTICE_MS`. */
+  yieldNoticeMs?: number;
 }
 
 export const remoteStateFile = (agentDir: string) => path.join(agentDir, "cgs", "remote.json");
@@ -156,13 +168,28 @@ function stateOf(s: UnitStatus, now: number): string {
   return `${s.online ? "online" : "connecting"}${lock}`;
 }
 
+/** How long the takeover notice stays on screen before the TUI closes; the desktop waits up to 5 s (ADR 0047). */
+export const YIELD_NOTICE_MS = 250;
+
+/** The desktop named by a `yield` line; a line without a usable name still comes from CGS Desktop. */
+function yieldBy(line: string): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return "CGS Desktop";
+  }
+  const by = typeof parsed === "object" && parsed !== null && "by" in parsed ? parsed.by : undefined;
+  return typeof by === "string" && by.trim() ? by.trim() : "CGS Desktop";
+}
+
 export interface Connect {
-  /** Brings the unit up when the switch is on and the account is known; call at startup and after a login. */
+  /** Brings the unit up when the account is known; call at startup and after a login. Remote access being off does not stop the local registration. */
   resume(): Promise<void>;
   /** The /connect handler. */
   run(args: string, ctx: CommandContext): Promise<void>;
-  /** The TUI event (ADR 0027): this terminal stands by as a live session while remote access is on. */
-  tuiAttach(event: TuiAttachEvent): void;
+  /** The TUI event (ADR 0027): this terminal registers as a live session, standing by only while a browser is attached. */
+  tuiAttach(event: TuiAttachEvent, ctx: TuiContext): void;
   /** The TUI is going away: its live registration ends. */
   stopTui(): void;
   /** The session changed or a run started or ended: re-sends the live hello (ADR 0027). */
@@ -174,11 +201,14 @@ export function createConnect(o: ConnectOptions): Connect {
   const file = remoteStateFile(o.agentDir);
   const now = o.now ?? Date.now;
   const open = o.openUnit ?? openDaemonUnit;
+  const yieldNoticeMs = o.yieldNoticeMs ?? YIELD_NOTICE_MS;
   const account = () => (o.readAccount ?? readAccount)(o.agentDir);
   let unit: Promise<UnitPort> | undefined;
   /** The TUI this process runs (ADR 0027). Set while it exists, whether or not remote access is on. */
   let tui: TuiAttachEvent | undefined;
-  /** The live registration with the unit. Exists only while remote access is on; detaching a browser does not end it. */
+  /** The context that closes the TUI cleanly when a desktop takes the session over (ADR 0047); set with `tui`. */
+  let tuiCtx: TuiContext | undefined;
+  /** The live registration with the unit. Exists while this TUI runs; detaching a browser does not end it. */
   let registration: Registration | undefined;
   let registering = false;
   const background = (e: unknown): void => { process.stderr.write(`cgs: remote access: ${describe(e)}\n`); };
@@ -198,10 +228,10 @@ export function createConnect(o: ConnectOptions): Connect {
     r.send(JSON.stringify({ type: "live_hello", cwd: s.cwd, sessionPath: s.sessionPath, title: s.title, ring: s.ring, level: s.level, unseen: s.unseen, updatedAt: now() }));
   }
 
-  /** Registers the TUI as a live session: one daemon tunnel, no child process. Nothing registers while remote access is off. */
+  /** Registers the TUI as a live session: one daemon tunnel, no child process. Independent of remote access (ADR 0047). */
   async function registerTui(port?: UnitPort): Promise<void> {
     const a = account();
-    if (!tui || registration || registering || !a || (!port && !switchIsOn())) return;
+    if (!tui || registration || registering || !a) return;
     registering = true;
     try {
       port ??= await ready(a);
@@ -223,7 +253,7 @@ export function createConnect(o: ConnectOptions): Connect {
           for (let i = rest.indexOf("\n"); i >= 0; i = rest.indexOf("\n")) {
             const line = rest.slice(0, i);
             rest = rest.slice(i + 1);
-            if (registration !== r) return;
+            if (registration !== r || r.yielding) continue;
             if (line === REMOTE_ATTACHED_LINE) {
               const event = tui;
               if (!event || r.handle) continue;
@@ -243,6 +273,8 @@ export function createConnect(o: ConnectOptions): Connect {
             } else if (line === REMOTE_DETACHED_LINE) {
               r.handle?.close();
               r.handle = undefined;
+            } else if (line.startsWith(YIELD_PREFIX)) {
+              handOver(r, yieldBy(line));
             } else if (r.handle && line.startsWith(RPC_INPUT_PREFIX)) {
               let frame: unknown;
               try {
@@ -262,17 +294,34 @@ export function createConnect(o: ConnectOptions): Connect {
     }
   }
 
-  // Another running TUI can enable the per-device switch. The state file is atomically replaced;
-  // watch its path (not a single inode), and never hold the terminal process open for the watch.
-  const onSwitchChange = (): void => {
-    if (!tui) return;
-    if (switchIsOn()) void registerTui().catch(background);
-    else if (registration) unregister(registration, true);
-  };
+  /**
+   * A desktop opened this session (ADR 0047 section 4). Leave standby, say so in the TUI, then close it through omp's
+   * own shutdown path, which disposes the session and restores the terminal (V25). That shutdown waits for the session
+   * to be idle, so a running turn is aborted first; the notice gets a moment to render before the screen is torn down.
+   */
+  function handOver(r: Registration, by: string): void {
+    if (r.yielding) return;
+    r.yielding = true;
+    r.handle?.close();
+    r.handle = undefined;
+    const ctx = tuiCtx;
+    const message = `Taken over by ${by}.`;
+    try {
+      if (ctx) ctx.ui.notify(message, "info");
+      else process.stderr.write(`cgs: ${message}\n`);
+    } catch {
+      process.stderr.write(`cgs: ${message}\n`);
+    }
+    if (!ctx) return;
+    setTimeout(() => {
+      ctx.abort?.();
+      ctx.shutdown?.();
+    }, yieldNoticeMs);
+  }
 
-  function tuiAttach(event: TuiAttachEvent): void {
-    if (!tui) fs.watchFile(file, { persistent: false }, onSwitchChange);
+  function tuiAttach(event: TuiAttachEvent, ctx: TuiContext): void {
     tui = event;
+    tuiCtx = ctx;
     if (registration) sendHello(registration);
     else void registerTui().catch(background);
   }
@@ -283,8 +332,8 @@ export function createConnect(o: ConnectOptions): Connect {
   }
 
   function stopTui(): void {
-    fs.unwatchFile(file, onSwitchChange);
     tui = undefined;
+    tuiCtx = undefined;
     if (registration) unregister(registration, true);
   }
 
@@ -315,8 +364,14 @@ export function createConnect(o: ConnectOptions): Connect {
     return port;
   }
 
-  function switchIsOn(): boolean {
-    try { return (JSON.parse(fs.readFileSync(file, "utf8")) as { enabled?: unknown }).enabled === true; } catch { return false; }
+  /** The per-device switch in the state file: remote exposure, not the local registration, still follows it (ADR 0047). */
+  function remoteEnabled(): boolean {
+    try {
+      const state: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+      return typeof state === "object" && state !== null && "enabled" in state && state.enabled === true;
+    } catch {
+      return false;
+    }
   }
 
   async function askPassword(ctx: CommandContext): Promise<string | null> {
@@ -395,9 +450,14 @@ export function createConnect(o: ConnectOptions): Connect {
 
   return {
     async resume() {
-      if (!switchIsOn()) return;
       const a = account();
-      if (a) await registerTui(await ready(a));
+      if (!a) return;
+      if (tui) {
+        await registerTui(await ready(a));
+        return;
+      }
+      // No terminal here (an rpc child, a print run): the switch alone keeps remote access served by this process.
+      if (remoteEnabled()) await ready(a);
     },
     async run(args, ctx) {
       const a = account();
@@ -420,7 +480,7 @@ export function registerConnectCommand(pi: ConnectExtensionApi, o: ConnectOption
     description: "remote access to this device from the CGS web console (on | off | forget | password | devices | unlock)",
     handler: (args, ctx) => connect.run(args, ctx),
   });
-  pi.on("tui_attach", (event) => connect.tuiAttach(event));
+  pi.on("tui_attach", (event, ctx) => connect.tuiAttach(event, ctx));
   pi.on("session_shutdown", () => connect.stopTui());
   pi.on("session_switch", () => connect.refreshHello());
   pi.on("agent_start", () => connect.refreshHello());

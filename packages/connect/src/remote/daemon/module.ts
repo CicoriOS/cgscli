@@ -55,7 +55,7 @@ export async function open(stateDir: string, key: string, params: unknown): Prom
     exited: exited.promise,
     pids: () => [],
     busy: () => unit.busy(),
-    attach: (tunnel, channel) => unit.attachLive(tunnel, channel),
+    attach: (tunnel, channel) => unit.attach(tunnel, channel),
     async stop(reason) {
       await unit.stop();
       exited.resolve({ reason });
@@ -80,6 +80,10 @@ export async function open(stateDir: string, key: string, params: unknown): Prom
           return unit.revokeBrowser(text(args, "id"));
         case "unlock":
           return unit.unlock();
+        case "account":
+          return unit.account();
+        case "unconfigure":
+          return unit.unconfigure();
         default:
           throw new Error(`unknown cgsconnect method ${method}`);
       }
