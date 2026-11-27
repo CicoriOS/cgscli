@@ -1,0 +1,275 @@
+From 8f05df8abd3e6b419749058c946ab00bf5034a88 Mon Sep 17 00:00:00 2001
+From: cgscli <cgscli@localhost>
+Date: Fri, 27 Nov 2026 19:19:02 +0800
+Subject: [PATCH] P19: the CGS desktop's sidecar runs as a module in the omp
+ runtime
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Reason: The desktop's sidecar needs omp's `daemonClient` to reach the shared cgsconnect unit, and that client exists only in omp's runtime (Electron's main process is plain Node). The sidecar ships with cgscli (`packages/connect/src/desktop/sidecar.ts`), so the CLI must host a module it does not bundle: `cgs __cgs_worker_module <absolute path> [args...]` imports the file by URL and awaits its exported `main(host)`, with `host = { daemonClient, argv }`. It dispatches as a worker selector (P18 gives the `__cgs_worker_` prefix), so the module runs before the command graph, creates no agent session, and works signed out; `CGS_DAEMON_DIR` keeps its daemon in cgs's own directory.
+Upstream: none (distribution-specific selector)
+Remove-when: CGS Desktop stops hosting a sidecar in the CLI runtime
+
+- cli/worker-selectors.ts: CGS_WORKER_MODULE_ARG.
+- cli.ts: dispatch the selector before the command graph, validate the absolute path and the exported `main`, load the daemon client only for this selector, await `main`, then close the shared daemon connection so the process can exit 0; a rejection or a bad invocation prints `Error: …` to stderr and exits 1.
+- test: the module receives `{ daemonClient, argv }` untouched, bad modules fail, and the real entry exits 0 with no daemon or configuration written once `main` resolves.
+---
+ packages/coding-agent/src/cli.ts              |  53 ++++++-
+ .../coding-agent/src/cli/worker-selectors.ts  |   2 +
+ .../test/cli-cgs-worker-module.test.ts        | 132 ++++++++++++++++++
+ 3 files changed, 185 insertions(+), 2 deletions(-)
+ create mode 100644 packages/coding-agent/test/cli-cgs-worker-module.test.ts
+
+diff --git a/packages/coding-agent/src/cli.ts b/packages/coding-agent/src/cli.ts
+index 3cdbb0a..22756b8 100755
+--- a/packages/coding-agent/src/cli.ts
++++ b/packages/coding-agent/src/cli.ts
+@@ -14,6 +14,8 @@ try {
+  * CLI entry point — registers all commands explicitly and delegates to the
+  * lightweight CLI runner from pi-utils.
+  */
++import * as path from "node:path";
++import { pathToFileURL } from "node:url";
+ import type * as WorkerThreads from "node:worker_threads";
+ import type { MessagePort } from "node:worker_threads";
+ import type { CliConfig, CommandMetadata } from "@oh-my-pi/pi-utils/cli";
+@@ -40,12 +42,14 @@ import { isNativeShell, runNativeShell } from "./cli/native-shell";
+ import { extractProfileFlags } from "./cli/profile-bootstrap";
+ import {
+ 	AUTO_UPDATE_WORKER_ARG,
++	CGS_WORKER_MODULE_ARG,
+ 	COMPUTER_WORKER_ARG,
+ 	PARENT_WATCHDOG_WORKER_ARG,
+ 	STATS_ACTIVITY_WORKER_ARG,
+ 	SUBAGENT_WORKER_ARG,
+ 	TRANSCRIPT_INDEX_WORKER_ARG,
+ } from "./cli/worker-selectors";
++import type { daemonClient } from "./daemon/client";
+ import { DAEMON_WORKER_ARG } from "./daemon/protocol";
+ import { MNEMOPI_EMBED_WORKER_ARG } from "./mnemopi/embed-protocol";
+ import type * as JsProcessEntry from "./eval/js/process-entry";
+@@ -231,7 +235,39 @@ const JS_EVAL_PROCESS_ARG = "__omp_worker_js_eval_process";
+ const STT_WORKER_ARG = "__omp_worker_stt";
+ const TTS_WORKER_ARG = "__omp_worker_tts";
+ 
+-async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
++/** What a hosted module's `main` receives: the process-shared daemon client and the module's own argv. */
++interface CgsWorkerHost {
++	daemonClient: typeof daemonClient;
++	argv: string[];
++}
++
++/**
++ * Host a module inside this process (P19): `cgs __cgs_worker_module <absolute path> [args...]` imports that file and
++ * awaits its exported `main(host)`. CGS Desktop's sidecar needs `daemonClient`, which exists only in this runtime
++ * (Electron's main process is plain Node); no command, agent session or model configuration is involved.
++ */
++async function runWorkerModule(args: readonly string[]): Promise<void> {
++	const file = args[0];
++	// A relative path would resolve against whoever launched the CLI, not against the module.
++	if (!file || !path.isAbsolute(file)) throw new Error(`${CGS_WORKER_MODULE_ARG} expects an absolute module path`);
++	const hosted: unknown = await import(pathToFileURL(file).href);
++	if (hosted === null || typeof hosted !== "object" || !("main" in hosted) || typeof hosted.main !== "function") {
++		throw new Error(`${file} does not export main()`);
++	}
++	// The module is external code: its entry is validated above, then held as the host contract.
++	const main = hosted.main as (host: CgsWorkerHost) => unknown;
++	// Selector boundary: only a hosted module needs the daemon client's graph.
++	const { closeDaemonClient, daemonClient } = await import("./daemon/client");
++	try {
++		await main({ daemonClient, argv: args.slice(1) });
++	} finally {
++		// Its work is done. A daemon connection would otherwise hold the event loop open (and the units it leases),
++		// so the process could never reach the exit 0 that says the sidecar finished.
++		await closeDaemonClient();
++	}
++}
++
++async function runWorkerEntrypoint(arg: string | undefined, args: readonly string[]): Promise<boolean> {
+ 	if (arg === TINY_WORKER_ARG) {
+ 		await runTinyWorker();
+ 		return true;
+@@ -344,6 +380,16 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
+ 		await startDaemonFromEnvironment();
+ 		return true;
+ 	}
++	if (arg === CGS_WORKER_MODULE_ARG) {
++		// CGS Desktop's sidecar (P19): the argv after the path belongs to the module, and no command graph loads.
++		try {
++			await runWorkerModule(args);
++		} catch (error) {
++			process.stderr.write(`Error: ${error instanceof Error ? error.message : String(error)}\n`);
++			process.exitCode = 1;
++		}
++		return true;
++	}
+ 	if (arg === AUTO_UPDATE_WORKER_ARG) {
+ 		// Selector boundary keeps the updater graph out of ordinary startup. The worker
+ 		// downloads releases, so it needs the PI_PROXY handling ordinary commands get.
+@@ -542,7 +588,10 @@ export async function runCli(argv: string[]): Promise<void> {
+ 	if (isWorker) {
+ 		// Invoke dispatch first so its inbox is installed before asynchronous
+ 		// process-name setup yields; neither dependency belongs in prepaint.
+-		const [dispatched] = await Promise.all([runWorkerEntrypoint(workerSelector), setFullProcessName()]);
++		const [dispatched] = await Promise.all([
++			runWorkerEntrypoint(workerSelector, resolvedArgv.slice(1)),
++			setFullProcessName(),
++		]);
+ 		if (!dispatched) {
+ 			process.stderr.write(`Error: unknown worker selector: ${workerSelector}\n`);
+ 			process.exitCode = 1;
+diff --git a/packages/coding-agent/src/cli/worker-selectors.ts b/packages/coding-agent/src/cli/worker-selectors.ts
+index e65a68c..aa1aa1c 100644
+--- a/packages/coding-agent/src/cli/worker-selectors.ts
++++ b/packages/coding-agent/src/cli/worker-selectors.ts
+@@ -7,6 +7,8 @@
+  */
+ /** Background self-update selector shared by the CLI dispatcher and `cli/auto-update.ts`. */
+ export const AUTO_UPDATE_WORKER_ARG = "__omp_worker_auto_update";
++/** CGS-owned selector (P19): `cgs __cgs_worker_module <absolute path> [args...]` hosts that module in the CLI process. */
++export const CGS_WORKER_MODULE_ARG = "__cgs_worker_module";
+ /** Computer-worker selector shared by the CLI dispatcher and worker launcher. */
+ export const COMPUTER_WORKER_ARG = "__omp_worker_computer";
+ /** Parent-death watchdog thread selector shared by the CLI dispatcher and `startParentWatchdog`. */
+diff --git a/packages/coding-agent/test/cli-cgs-worker-module.test.ts b/packages/coding-agent/test/cli-cgs-worker-module.test.ts
+new file mode 100644
+index 0000000..a1dcf02
+--- /dev/null
++++ b/packages/coding-agent/test/cli-cgs-worker-module.test.ts
+@@ -0,0 +1,132 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
++import * as fs from "node:fs";
++import * as os from "node:os";
++import * as path from "node:path";
++import { runCli } from "../src/cli";
++import { CGS_WORKER_MODULE_ARG } from "../src/cli/worker-selectors";
++
++// P19: the CGS desktop's sidecar runs inside this process because `daemonClient` exists only in the omp runtime.
++// The selector imports the module by absolute path, hands it the shared daemon client and its own argv, and never
++// reaches the command graph, an agent session or the user's configuration.
++
++const cliEntry = path.join(import.meta.dir, "../src/cli.ts");
++
++let root: string;
++beforeEach(() => {
++	root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-cgs-worker-module-"));
++	process.exitCode = 0;
++});
++afterEach(() => {
++	vi.restoreAllMocks();
++	process.exitCode = 0;
++	fs.rmSync(root, { recursive: true, force: true });
++});
++
++function writeModule(name: string, body: string): string {
++	const file = path.join(root, name);
++	fs.writeFileSync(file, body);
++	return file;
++}
++
++/** A module that records what `main` received, so assertions do not depend on stdout buffering. */
++function reportModule(out: string): string {
++	return `
++import * as fs from "node:fs";
++export async function main(host) {
++	fs.writeFileSync(${JSON.stringify(out)}, JSON.stringify({
++		keys: Object.keys(host).sort(),
++		daemonClient: typeof host.daemonClient,
++		argv: host.argv,
++	}));
++}`;
++}
++
++/** The real environment minus anything that would point the child at another omp profile, config root or daemon. */
++function isolatedEnv(): Record<string, string> {
++	const env: Record<string, string> = {};
++	for (const [key, value] of Object.entries(process.env)) {
++		if (value === undefined || /^(PI_|OMP_|CGS_|XDG_)/.test(key)) continue;
++		env[key] = value;
++	}
++	return env;
++}
++
++describe("cgs worker module selector", () => {
++	it("hands the module the daemon client and its own argv", async () => {
++		const out = path.join(root, "report.json");
++		const file = writeModule("report.mjs", reportModule(out));
++
++		await runCli([CGS_WORKER_MODULE_ARG, file, "--sidecar-flag", "value", "positional"]);
++
++		expect(JSON.parse(fs.readFileSync(out, "utf8"))).toEqual({
++			keys: ["argv", "daemonClient"],
++			daemonClient: "function",
++			argv: ["--sidecar-flag", "value", "positional"],
++		});
++		expect(process.exitCode).toBe(0);
++	});
++
++	it("reports a rejection on stderr and exits nonzero", async () => {
++		const file = writeModule("boom.mjs", `export async function main() { throw new Error("sidecar exploded"); }`);
++		const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
++
++		await runCli([CGS_WORKER_MODULE_ARG, file]);
++
++		expect(process.exitCode).toBe(1);
++		expect(stderr).toHaveBeenCalledWith("Error: sidecar exploded\n");
++	});
++
++	it("refuses a module that does not export main()", async () => {
++		const file = writeModule("no-main.mjs", "export const open = 1;");
++		const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
++
++		await runCli([CGS_WORKER_MODULE_ARG, file]);
++
++		expect(process.exitCode).toBe(1);
++		expect(stderr).toHaveBeenCalledWith(`Error: ${file} does not export main()\n`);
++	});
++
++	it("requires an absolute module path", async () => {
++		const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
++
++		await runCli([CGS_WORKER_MODULE_ARG, "relative.mjs"]);
++
++		expect(process.exitCode).toBe(1);
++		expect(stderr).toHaveBeenCalledWith(`Error: ${CGS_WORKER_MODULE_ARG} expects an absolute module path\n`);
++	});
++
++	// The real entry, not `runCli` in-process: only a child proves the process waits for `main` and then exits 0
++	// instead of lingering on a handle (the daemon connection, stdin), and that no configuration was touched.
++	it("exits 0 once main resolves, with no daemon and no configuration written", async () => {
++		const home = path.join(root, "home");
++		fs.mkdirSync(home);
++		const daemon = path.join(root, "daemon");
++		const marker = path.join(root, "marker.txt");
++		fs.writeFileSync(marker, "ready\n");
++		const file = writeModule(
++			"done.mjs",
++			`export async function main(host) {
++	const value = await Bun.file(${JSON.stringify(marker)}).text();
++	process.stdout.write("hosted " + host.argv.length + " " + value.trim() + "\\n");
++}`,
++		);
++
++		const proc = Bun.spawn({
++			cmd: [process.execPath, cliEntry, CGS_WORKER_MODULE_ARG, file],
++			env: { ...isolatedEnv(), HOME: home, PI_CONFIG_DIR: ".cgs", CGS_DAEMON_DIR: daemon, NO_COLOR: "1" },
++			stdin: "ignore",
++			stdout: "pipe",
++			stderr: "pipe",
++		});
++		const [code, stdout, stderr] = await Promise.all([
++			proc.exited,
++			new Response(proc.stdout).text(),
++			new Response(proc.stderr).text(),
++		]);
++
++		expect({ code, stdout, stderr }).toEqual({ code: 0, stdout: "hosted 0 ready\n", stderr: "" });
++		// No daemon and no agent session/config: only the module ran.
++		expect(fs.existsSync(daemon)).toBe(false);
++		expect(fs.existsSync(path.join(home, ".cgs", "agent"))).toBe(false);
++	}, 30_000);
++});
+-- 
+2.47.3
+
