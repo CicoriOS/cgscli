@@ -1,5 +1,6 @@
 // Connect wire v1: the same module runs on Bun (device side) and in the browser. See README.md.
 export { toBase64, fromBase64 } from "./bytes.ts";
+export { FrameAssembler, SPLIT_ABOVE_BYTES, splitFrame } from "./chunks.ts";
 export { EMOJI_TABLE, fingerprint } from "./emoji.ts";
 export { createPasswordVerifier, type PasswordVerifier } from "./pake.ts";
 export type { Channel } from "./noise.ts";

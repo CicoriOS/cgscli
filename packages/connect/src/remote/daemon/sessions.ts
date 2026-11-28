@@ -3,7 +3,7 @@
 // owns ordering (calls into a session are serialized; events are applied before their outgoing bytes are forwarded),
 // bounds on unauthenticated work, and which session may reach the host.
 import type { Host, Who } from "../host/index.ts";
-import { DeviceSession, type AuthorizedBrowser, type DeviceCredentials, type WireEvent, type WireMessage } from "../wire/index.ts";
+import { DeviceSession, splitFrame, type AuthorizedBrowser, type DeviceCredentials, type WireEvent, type WireMessage } from "../wire/index.ts";
 
 /** Sessions that have not authenticated yet. Opens beyond this are hung up at once. */
 export const MAX_PENDING = 8;
@@ -244,7 +244,10 @@ export class Sessions {
           message.path,
           {
             onOpen: () => void this.#send(s, { k: "ready", cid: message.cid }),
-            onFrame: (_k, text) => void this.#send(s, { k: "frame", cid: message.cid, text }),
+            // A reply over the wire limit (a long conversation's history) goes as chunks; one message the encoder refuses would end the session.
+            onFrame: (_k, text) => {
+              for (const piece of splitFrame(text)) void this.#send(s, { k: "frame", cid: message.cid, text: piece });
+            },
             onClose: (_k, reason) => {
               s.cids.delete(message.cid);
               void this.#send(s, { k: "close", cid: message.cid, reason });

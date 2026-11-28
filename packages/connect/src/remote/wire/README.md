@@ -21,6 +21,9 @@ type WireMessage = { k:'hello'; proto:1 } | { k:'busy'|'taken_over'; by:string }
  | { k:'open'; cid:string; path:string } | { k:'ready'; cid:string } | { k:'frame'; cid:string; text:string } | { k:'close'; cid:string; reason?:string };
 function encodeMessage(message: WireMessage, options?: {compress?:boolean}): Promise<Uint8Array[]>;
 class FrameDecoder { push(chunk: Uint8Array): Promise<WireMessage|null> }
+// A `frame` text over SPLIT_ABOVE_BYTES (2 MiB) must not be sent as one message (the wire refuses 16 MiB, and a refused message ends the session):
+function splitFrame(text: string): string[]; // [text] when small, else omp's own `rpc_chunk` lines, each a small `frame`
+class FrameAssembler { push(line: string): string | undefined } // the whole frame once complete; a line that is not a chunk passes through; throws on a bad sequence
 
 type SavedBrowser = { pin:string; privateKey:CryptoKey; publicKeyJwk:JsonWebKey; name:string };
 interface BrowserStore { load():Promise<SavedBrowser|null>; save(value:SavedBrowser):Promise<void> }
