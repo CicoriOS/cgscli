@@ -149,3 +149,38 @@ test("control endpoints: PUT/DELETE tunnel, status long-poll wakes on change", a
   expect((await status()).tunnel_configured).toBe(false);
   expect(await router.handleControl(new Request("http://x/other"))).toBeNull();
 });
+
+test("discarding a stale CDN response body does not produce an unhandled rejection", async () => {
+  // Host a wins the first Bootstrap, then goes unhealthy. Its CDN-made 503 body rejects on cancel, as an aborted upstream fetch
+  // does with its abort reason. The router drops that body when it switches to b; the rejection must be handled.
+  let aHealthy = true;
+  router = createRouter({
+    upstream: ["https://a.example.com", "https://b.example.com"],
+    roots,
+    directFetch: async (r) => {
+      const u = new URL(r.url);
+      const marker = { "X-CGS-Origin": "1" };
+      if (u.pathname === "/api/tunnel/health") return u.host === "a.example.com" && !aHealthy ? new Response("x", { status: 503 }) : new Response("ok", { headers: marker });
+      if (u.host === "a.example.com") return new Response(new ReadableStream({ cancel(reason) { return Promise.reject(reason ?? new Error("cancelled")); } }), { status: 503 });
+      return new Response("from b", { headers: marker });
+    },
+  });
+  await router.ready();
+  expect(router.upstream()).toBe("https://a.example.com");
+  aHealthy = false;
+
+  const unhandled: unknown[] = [];
+  const onUnhandled = (e: unknown) => unhandled.push(e);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    expect(await (await router.fetch(new Request("http://local/v1/ping"))).text()).toBe("from b");
+    expect(router.upstream()).toBe("https://b.example.com");
+    // One macrotask turn (not a wall-clock wait): Bun reports unhandled rejections after the microtask queue drains.
+    const turn = Promise.withResolvers<void>();
+    setImmediate(turn.resolve);
+    await turn.promise;
+    expect(unhandled).toHaveLength(0);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});

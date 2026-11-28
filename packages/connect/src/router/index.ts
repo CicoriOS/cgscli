@@ -264,7 +264,7 @@ export function createRouter(o: RouterOptions): RouterImpl {
         const before = up;
         await rebootstrap();
         if (up !== before) {
-          void resp?.body?.cancel();
+          resp?.body?.cancel().catch(() => {});
           try { resp = await sendDirect(req, buf); err = null; } catch (e) { resp = null; err = e; }
           if (resp && !cdnFailure(resp)) return resp;
         }
@@ -272,7 +272,7 @@ export function createRouter(o: RouterOptions): RouterImpl {
       if (resp && !cdnFailure(resp)) return resp;
       const reason = err ? String(err instanceof Error ? err.message : err) : `HTTP ${resp!.status} without origin marker`;
       if (req.signal.aborted || !enterRelay(reason)) { if (resp) return resp; throw err; }
-      if (resp) { if (!idempotent(req.method)) return resp; void resp.body?.cancel(); }
+      if (resp) { if (!idempotent(req.method)) return resp; resp.body?.cancel().catch(() => {}); }
       else if (sent && !idempotent(req.method)) throw err;
     }
     try { return await sendRelay(req, buf); } catch (e) {
