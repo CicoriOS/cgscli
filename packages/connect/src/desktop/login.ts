@@ -5,12 +5,12 @@
 // keeps the sidecar's stdio loop free to take `login.cancel` while the flow waits.
 import fs from "node:fs";
 import { applyCredentialEnv, applyCurrencyEnv, credentialsPath, fetchModelCapabilities, fetchModelIds, fetchPricing, readAccount, writeAccount, type Account } from "../account.ts";
-import { candidatesFrom, logicalOrigin } from "../defaults.ts";
+import { applyDefaultLayout } from "../agent-config.ts";
+import { logicalOrigin } from "../defaults.ts";
 import { completeRegister, deviceLogin, LoginError, requestRegisterCode, revokeDeviceClient, type DeviceLoginResult, type LoginErrorCode } from "../login.ts";
-import { bootstrap } from "../router/bootstrap.ts";
-import { proxyFor } from "../router/proxy.ts";
 import { CallError, type CallHandlers } from "./calls.ts";
 import type { SidecarContext } from "./context.ts";
+import { transport, upstream } from "./traffic.ts";
 
 /** Progress and outcome of one browser login (local-channel.md section 6.1). */
 export type LoginPhase = "creating" | "solving" | "waiting" | "done" | "failed";
@@ -41,28 +41,6 @@ const CONFIGURE_ATTEMPTS = 3;
 const CODE_LIKE = /^[a-z][a-z0-9_]*$/;
 
 const trimmed = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
-
-/** `(request)` fetch with the proxy variables the environment names (ADR 0029); the sidecar has no router of its own. */
-function transport(env: NodeJS.ProcessEnv, base: typeof fetch = fetch): typeof fetch {
-  return ((input: string | URL | Request, init?: RequestInit) => {
-    const request = new Request(input, init);
-    const proxy = proxyFor(new URL(request.url), env);
-    return proxy ? base(request, { proxy } as RequestInit) : base(request);
-  }) as typeof fetch;
-}
-
-/**
- * The origin login traffic uses: the single configured candidate, or the healthiest one of the build-time list
- * (ADR 0015). Bootstrap only chooses a route; the credential still records `logicalOrigin`.
- */
-async function upstream(f: typeof fetch, env: NodeJS.ProcessEnv): Promise<string> {
-  const candidates = candidatesFrom(env).map((candidate) => new URL(candidate));
-  const single = candidates[0];
-  if (!single) throw new CallError("network");
-  if (candidates.length === 1) return single.href.replace(/\/+$/, "");
-  const chosen = await bootstrap(candidates, { direct: (request) => f(request) });
-  return (chosen ?? single).href.replace(/\/+$/, "");
-}
 
 /** A login failure's stable code; `aborted` is the page's `cancelled`. */
 function codeOf(error: unknown): { code: string; message: string } {
@@ -146,6 +124,9 @@ export function createHandlers(ctx: SidecarContext, deps: LoginDeps = {}): CallH
       ...(pricing?.currency ? { currency: pricing.currency } : {}),
     };
     writeAccount(ctx.agentDir, account);
+    // The server's default model layout (orchestrator, subagents, web model), once per login like the extension does at its start.
+    // Best effort: a failure leaves config.yml as it was and the next start of an omp child (or the agents page) tries again.
+    await applyDefaultLayout({ agentDir: ctx.agentDir, baseUrl: trafficBase, clientSecret: result.clientSecret, fetch: via, ...(signal ? { signal } : {}) }).catch(() => {});
     // omp's own process environment too, as the extension does at startup; the unit's child env comes from ctx.configure().
     applyCurrencyEnv(account.currency, env);
     return account;

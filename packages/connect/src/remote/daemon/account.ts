@@ -125,6 +125,8 @@ export class AccountPoller {
   /** The last value; null when signed out or the server revoked the credential. */
   snapshot(): AccountSnapshot | null {
     if (this.#revoked || !this.#o.credentials()) return null;
+    // Nothing heard from the server yet: a card with no name and no balance would only show empty fields.
+    if (!this.#username && !this.#usage) return null;
     return {
       username: this.#username,
       tier: this.#tier,

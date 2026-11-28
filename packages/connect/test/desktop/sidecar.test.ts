@@ -143,7 +143,7 @@ function cleanEnv(dir: string): NodeJS.ProcessEnv {
 async function started(client: FakeClient, dir: string) {
   const input = new Lines();
   const output = new Output();
-  const done = main({ daemonClient: async () => client, argv: ["bun", "cgs.ts"], input, output, env: cleanEnv(dir), retryDelayMs: () => 1 });
+  const done = main({ daemonClient: async () => client, argv: ["bun", "cgs.ts"], input, output, env: cleanEnv(dir), retryDelayMs: () => 1, applyLayout: async () => "unavailable" });
   await output.until(() => output.lines.length > 0, "hello");
   return { input, output, done };
 }

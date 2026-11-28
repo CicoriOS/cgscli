@@ -144,8 +144,8 @@ test("a 401 behaves as signed out and stops the polling", async () => {
     timers,
   });
   poller.start();
-  await eventually(() => poller.snapshot() === null, "the signed-out snapshot");
-  expect(timers.intervals).toHaveLength(0);
+  await eventually(() => timers.intervals.length === 0, "the polling to stop");
+  expect(poller.snapshot()).toBeNull();
   const before = calls;
   timers.fire(TIER_INTERVAL_MS);
   await Promise.resolve();

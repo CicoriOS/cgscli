@@ -14,6 +14,7 @@ import { channelForModel } from "../providers/channels.ts";
 import { displayName } from "../providers/display-name.ts";
 import { CallError, type CallHandlers } from "./calls.ts";
 import type { SidecarContext } from "./context.ts";
+import { routedFetch } from "./traffic.ts";
 import { collectUsage, type UsageReport } from "./usage.ts";
 
 /** Levels a model can be declared with; `auto` is a mode a selector may also name, not a model capability. */
@@ -235,11 +236,14 @@ async function agentNames(agentDir: string): Promise<string[]> {
   return names;
 }
 
+/** Server requests leave through the origin that answers from here (traffic.ts), not necessarily the credential's own name. */
+const fetchRouted = routedFetch();
+
 /** The server's default layout, or null when there is no account or it cannot be fetched (nothing to restore). */
 async function fetchDefaults(account: Account | null): Promise<Layout | null> {
   if (!account) return null;
   try {
-    const res = await fetch(
+    const res = await fetchRouted(
       new Request(`${account.baseUrl.replace(/\/+$/, "")}/api/device/layout`, {
         headers: { Authorization: `Bearer ${account.clientSecret}`, Accept: "application/json" },
         signal: AbortSignal.timeout(15_000),

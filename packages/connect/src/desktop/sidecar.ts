@@ -7,10 +7,11 @@ import fs from "node:fs";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { applyCredentialEnv, applyCurrencyEnv, readAccount, type Account } from "../account.ts";
-import { resolveAgentDir } from "../agent-config.ts";
+import { applyDefaultLayout, resolveAgentDir } from "../agent-config.ts";
 import { remoteStateFile } from "../remote/daemon/store.ts";
 import { proxyFor } from "../router/proxy.ts";
 import { createCalls, errorCode, type CallHandlerFactory, type CallHandlers, type CallRegistry } from "./calls.ts";
+import { routedFetch } from "./traffic.ts";
 import { SIDECAR_PROTOCOL, type SidecarContext, type State, type TunnelPort, type UnitPort } from "./context.ts";
 
 /** The omp daemon's `cgsconnect` unit key: the same unit the terminal and the phone use (local-channel.md section 3). */
@@ -38,6 +39,8 @@ export interface SidecarHost {
   env?: NodeJS.ProcessEnv;
   /** Delay before retry `attempt` (0-based); tests shrink it. */
   retryDelayMs?: (attempt: number) => number;
+  /** Follows the server's default model layout for a signed-in account (ADR 0028). Tests replace it: the default reaches the real server. */
+  applyLayout?: (account: Account, agentDir: string, env: NodeJS.ProcessEnv) => Promise<unknown>;
 }
 
 interface OpenedUnit {
@@ -128,6 +131,7 @@ class Sidecar {
   readonly #env: NodeJS.ProcessEnv;
   readonly #agentDir: string;
   readonly #retryDelay: (attempt: number) => number;
+  readonly #applyLayout: NonNullable<SidecarHost["applyLayout"]>;
   readonly #state: State;
   #registry: CallRegistry | null = null;
   #tunnel: TunnelPort | null = null;
@@ -144,6 +148,9 @@ class Sidecar {
     this.#input = host.input ?? process.stdin;
     this.#output = host.output ?? process.stdout;
     this.#agentDir = resolveAgentDir(this.#env);
+    this.#applyLayout =
+      host.applyLayout ??
+      ((account, agentDir, env) => applyDefaultLayout({ agentDir, baseUrl: account.baseUrl, clientSecret: account.clientSecret, fetch: routedFetch(env) }));
     this.#retryDelay = host.retryDelayMs ?? ((attempt) => Math.min(RETRY_CAP_MS, RETRY_BASE_MS * 2 ** attempt));
     this.#state = { phase: "starting", protocol: SIDECAR_PROTOCOL, cli: cliVersion() };
   }
@@ -347,6 +354,9 @@ class Sidecar {
       ...(proxy ? { proxy } : {}),
     });
     this.#setState({ phase: "ready", protocol: SIDECAR_PROTOCOL, cli: this.#state.cli });
+    // An account signed in before the desktop applied the layout (or while the server could not be reached) still has none:
+    // follow the server's now, unless the user took the roles over. In the background; the first omp child reads config.yml at start.
+    void this.#applyLayout(account, this.#agentDir, this.#env).catch(() => {});
   }
 
   /** The tunnel is gone (daemon restart, broken pipe): retake the lease and the channel with backoff. */
