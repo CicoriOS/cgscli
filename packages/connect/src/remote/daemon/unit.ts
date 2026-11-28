@@ -5,6 +5,7 @@ import { createHost, type ChildStatus, type Host, type HostOptions, type HostRes
 import { DeviceRelay, remoteApi, type RelayAccount, type RelayCallbacks } from "./relay.ts";
 import { Sessions, type SessionsStatus } from "./sessions.ts";
 import { LIVE_PREFIX, LiveRegistry, type LiveTunnel } from "./live.ts";
+import { routedFetch } from "../../desktop/traffic.ts";
 import { AccountPoller, type AccountFetch, type AccountSnapshot, type AccountTimers } from "./account.ts";
 import { RemoteStateFile, type RemoteState } from "./store.ts";
 import {
@@ -85,6 +86,8 @@ export function defaultDeps(file: string): UnitDeps {
     createVerifier: createPasswordVerifier,
     now: Date.now,
     yieldTimeoutMs: 5_000,
+    // The account poll must reach the server from networks that cannot reach the credential's own origin (desktop/traffic.ts).
+    fetch: routedFetch(),
   };
 }
 

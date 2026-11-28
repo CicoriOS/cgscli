@@ -303,3 +303,14 @@ test("unconfigure stops the polling, shuts the host down and clears the snapshot
   tunnel.push({ type: "req", id: "2", path: "/api/info" });
   await eventually(() => w.count() === 2, "the recreated host");
 });
+
+test("until the server has answered there is no snapshot, so no empty card is shown", async () => {
+  const poller = new AccountPoller({
+    credentials: () => ({ baseUrl: "https://cgs.example", clientSecret: "cgc_x" }),
+    fetch: async () => new Response("down", { status: 503 }),
+    timers: new ManualTimers(),
+  });
+  poller.start();
+  for (let i = 0; i < 50; i++) await Promise.resolve();
+  expect(poller.snapshot()).toBeNull();
+});
