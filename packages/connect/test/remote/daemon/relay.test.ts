@@ -311,3 +311,18 @@ test("remoteApi rejects a malformed body and refuses insecure base URLs without 
 
   await expect(remoteApi({ baseUrl: "http://cgs.example", clientSecret: "s3cret" })).rejects.toThrow(/^relay_url_insecure$/);
 });
+
+test("remoteApi sends through the supplied transport instead of the global fetch", async () => {
+  const seen: Request[] = [];
+  const send = async (request: Request) => {
+    seen.push(request);
+    return new Response(JSON.stringify({ success: true, data: { allowed: true, enabled: true } }));
+  };
+  const state = await remoteApi({ baseUrl: "https://logical.invalid", clientSecret: "s3cret" }, true, send);
+  expect(state).toEqual({ allowed: true, enabled: true });
+  expect(seen).toHaveLength(1);
+  expect(seen[0]!.method).toBe("PUT");
+  expect(seen[0]!.url).toBe("https://logical.invalid/api/device/remote");
+  expect(seen[0]!.headers.get("authorization")).toBe("Bearer s3cret");
+  expect(await seen[0]!.json()).toEqual({ enabled: true });
+});

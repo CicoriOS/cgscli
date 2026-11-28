@@ -97,6 +97,7 @@ test("polling: tier every 30 minutes, usage every 5, both once at start", async 
   expect(http.paths.filter((p) => p === "/api/device/usage")).toHaveLength(1);
   expect(poller.snapshot()).toEqual({
     username: "alice",
+    siteUrl: "https://cgs.example",
     tier: "pro",
     balance: "¥199.99",
     subscriptions: [

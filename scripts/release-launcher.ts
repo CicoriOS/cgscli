@@ -22,5 +22,6 @@ seedDistributionDefaults(resolveAgentDir(), path.join(root, "plugin/omp-extensio
 const args = [process.execPath, path.join(root, "dist/cli.js"), ...process.argv.slice(2)];
 const execve = (process as typeof process & { execve?: (file: string, args: string[], env: NodeJS.ProcessEnv) => never }).execve;
 if (process.platform !== "win32" && execve) execve(args[0]!, args, process.env);
-const child = Bun.spawn(args, { stdin: "inherit", stdout: "inherit", stderr: "inherit" });
+// Windows: Bun.spawn does not pass on the env assigned above unless it is given explicitly (checked with Bun 1.4.4).
+const child = Bun.spawn(args, { stdin: "inherit", stdout: "inherit", stderr: "inherit", env: process.env });
 process.exit(await child.exited);
