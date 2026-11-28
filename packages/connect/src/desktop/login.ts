@@ -10,7 +10,7 @@ import { logicalOrigin } from "../defaults.ts";
 import { completeRegister, deviceLogin, LoginError, requestRegisterCode, revokeDeviceClient, type DeviceLoginResult, type LoginErrorCode } from "../login.ts";
 import { CallError, type CallHandlers } from "./calls.ts";
 import type { SidecarContext } from "./context.ts";
-import { transport, upstream } from "./traffic.ts";
+import { createTraffic, trafficFor } from "./traffic.ts";
 
 /** Progress and outcome of one browser login (local-channel.md section 6.1). */
 export type LoginPhase = "creating" | "solving" | "waiting" | "done" | "failed";
@@ -54,7 +54,10 @@ function codeOf(error: unknown): { code: string; message: string } {
 
 export function createHandlers(ctx: SidecarContext, deps: LoginDeps = {}): CallHandlers {
   const env = deps.env ?? process.env;
-  const f = transport(env, deps.fetch ?? fetch);
+  // Server requests leave through the cgsconnect Router (traffic.ts); a test's fetch stands in for its direct transport.
+  const traffic = deps.fetch ? createTraffic(env, { directFetch: (request) => (deps.fetch as typeof fetch)(request), cloudflare: { enabled: false } }) : trafficFor(env);
+  const via = traffic.fetch;
+  const f = ((input: string | URL | Request, init?: RequestInit) => via(new Request(input, init))) as typeof fetch;
   const now = deps.now ?? Date.now;
   const sleep =
     deps.sleep ??
@@ -65,17 +68,11 @@ export function createHandlers(ctx: SidecarContext, deps: LoginDeps = {}): CallH
     });
   const appVersion = deps.appVersion ?? ctx.state().cli;
   let running: { controller: AbortController } | null = null;
-  /** The chosen origin, kept briefly so a register session created on one mirror is completed on the same one. */
-  let origin: { at: number; base: string } | null = null;
 
   const emit = (event: LoginEvent): void => ctx.emit("login", event);
 
-  const trafficOrigin = async (): Promise<string> => {
-    if (origin && now() - origin.at < 5 * 60_000) return origin.base;
-    const base = await upstream(f, env);
-    origin = { at: now(), base };
-    return base;
-  };
+  /** The origin the Router chose: login page links are built from it, so they open where this network can reach (ADR 0015). */
+  const trafficOrigin = (): Promise<string> => traffic.origin();
 
   /** Reads the account back after a successful login and tells the unit how to start sessions (state -> ready). */
   async function configureUnit(): Promise<void> {
@@ -100,7 +97,6 @@ export function createHandlers(ctx: SidecarContext, deps: LoginDeps = {}): CallH
    */
   async function persistAccount(trafficBase: string, result: DeviceLoginResult, signal?: AbortSignal): Promise<Account> {
     applyCredentialEnv(result.clientSecret, env);
-    const via = (request: Request) => f(request);
     let models: string[];
     try {
       models = await fetchModelIds(via, trafficBase, result.clientSecret, signal);

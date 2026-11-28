@@ -11,7 +11,7 @@ import { applyDefaultLayout, resolveAgentDir } from "../agent-config.ts";
 import { remoteStateFile } from "../remote/daemon/store.ts";
 import { proxyFor } from "../router/proxy.ts";
 import { createCalls, errorCode, type CallHandlerFactory, type CallHandlers, type CallRegistry } from "./calls.ts";
-import { routedFetch } from "./traffic.ts";
+import { trafficFor } from "./traffic.ts";
 import { SIDECAR_PROTOCOL, type SidecarContext, type State, type TunnelPort, type UnitPort } from "./context.ts";
 
 /** The omp daemon's `cgsconnect` unit key: the same unit the terminal and the phone use (local-channel.md section 3). */
@@ -150,7 +150,7 @@ class Sidecar {
     this.#agentDir = resolveAgentDir(this.#env);
     this.#applyLayout =
       host.applyLayout ??
-      ((account, agentDir, env) => applyDefaultLayout({ agentDir, baseUrl: account.baseUrl, clientSecret: account.clientSecret, fetch: routedFetch(env) }));
+      ((account, agentDir, env) => applyDefaultLayout({ agentDir, baseUrl: account.baseUrl, clientSecret: account.clientSecret, fetch: trafficFor(env).fetch }));
     this.#retryDelay = host.retryDelayMs ?? ((attempt) => Math.min(RETRY_CAP_MS, RETRY_BASE_MS * 2 ** attempt));
     this.#state = { phase: "starting", protocol: SIDECAR_PROTOCOL, cli: cliVersion() };
   }

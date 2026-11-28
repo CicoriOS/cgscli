@@ -5,7 +5,7 @@ import { createHost, type ChildStatus, type Host, type HostOptions, type HostRes
 import { DeviceRelay, remoteApi, type RelayAccount, type RelayCallbacks } from "./relay.ts";
 import { Sessions, type SessionsStatus } from "./sessions.ts";
 import { LIVE_PREFIX, LiveRegistry, type LiveTunnel } from "./live.ts";
-import { routedFetch } from "../../desktop/traffic.ts";
+import { trafficFor } from "../../desktop/traffic.ts";
 import { AccountPoller, type AccountFetch, type AccountSnapshot, type AccountTimers } from "./account.ts";
 import { RemoteStateFile, type RemoteState } from "./store.ts";
 import {
@@ -72,6 +72,8 @@ export interface UnitDeps {
   live?(): LiveSessions;
   /** Account polling; tests inject a fake transport, clock and timers. */
   fetch?: AccountFetch;
+  /** The relay-tunnel bundle the server declares, or null; the Router that carries `fetch` takes it. */
+  onTunnel?(bundle: unknown | null): void;
   timers?: AccountTimers;
   tierIntervalMs?: number;
   usageIntervalMs?: number;
@@ -86,8 +88,10 @@ export function defaultDeps(file: string): UnitDeps {
     createVerifier: createPasswordVerifier,
     now: Date.now,
     yieldTimeoutMs: 5_000,
-    // The account poll must reach the server from networks that cannot reach the credential's own origin (desktop/traffic.ts).
-    fetch: routedFetch(),
+    // The account poll leaves through the cgsconnect Router, like the omp extension's: it reaches the server from networks that
+    // cannot reach the credential's own origin, and falls back to the relay tunnel (desktop/traffic.ts).
+    fetch: (request) => trafficFor().fetch(request),
+    onTunnel: (bundle) => (bundle ? trafficFor().router().setTunnel(bundle) : trafficFor().router().clearTunnel()),
   };
 }
 
@@ -413,6 +417,7 @@ export class RemoteUnit {
       credentials: () => (this.#cfg ? { baseUrl: this.#cfg.baseUrl, clientSecret: this.#cfg.clientSecret } : null),
       now: this.#deps.now,
       ...(this.#deps.fetch ? { fetch: this.#deps.fetch } : {}),
+      ...(this.#deps.onTunnel ? { onTunnel: this.#deps.onTunnel } : {}),
       ...(this.#deps.timers ? { timers: this.#deps.timers } : {}),
       ...(this.#deps.tierIntervalMs !== undefined ? { tierIntervalMs: this.#deps.tierIntervalMs } : {}),
       ...(this.#deps.usageIntervalMs !== undefined ? { usageIntervalMs: this.#deps.usageIntervalMs } : {}),

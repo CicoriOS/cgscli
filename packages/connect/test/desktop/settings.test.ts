@@ -192,6 +192,9 @@ function agentsDir(): string {
   return agentDir;
 }
 
+// The Router's Cloudflare fallback would probe the real network when the stub below does not look like the server.
+process.env.CGS_CLOUDFLARE = "0";
+
 /** The defaults fetch would go to the network; the tests answer it here. */
 async function withLayoutFetch<T>(body: unknown, run: () => Promise<T>): Promise<T> {
   const original = globalThis.fetch;

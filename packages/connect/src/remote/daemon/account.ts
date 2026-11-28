@@ -72,6 +72,11 @@ export interface AccountPollerOptions {
   usageIntervalMs?: number;
   /** What the server's Clients page records; omitted headers are not sent. */
   client?: { os?: string; version?: string };
+  /**
+   * The server's relay-tunnel bundle after each tier check, or null when it declares none (the poll of router/poller.ts):
+   * the Router verifies it against its own roots, so a bundle it rejects throws here and is ignored.
+   */
+  onTunnel?(bundle: unknown | null): void;
   /** Called whenever `snapshot()` would return something else, null included. */
   onChange?(snapshot: AccountSnapshot | null): void;
 }
@@ -194,12 +199,25 @@ export class AccountPoller {
     if (reply.status === 401) return this.#revoke();
     const data = obj(reply.data);
     if (reply.status !== 200 || !str(data.tier)) return;
+    await this.#syncTunnel(credentials);
     const tier = normalizeTier(data.tier);
     const username = str(data.username);
     if (tier === this.#tier && username === this.#username) return;
     this.#tier = tier;
     if (username) this.#username = username;
     this.#emit();
+  }
+
+  async #syncTunnel(credentials: AccountCredentials): Promise<void> {
+    if (!this.#o.onTunnel) return;
+    const reply = await this.#get(credentials, "/api/device/tunnel");
+    if (!reply || reply.status !== 200) return;
+    const data = obj(reply.data);
+    try {
+      this.#o.onTunnel(data.enabled && data.bundle ? data.bundle : null);
+    } catch {
+      // A bundle the Router cannot verify: it keeps the one it has.
+    }
   }
 
   async #runUsage(): Promise<void> {

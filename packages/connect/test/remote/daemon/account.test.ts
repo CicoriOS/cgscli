@@ -58,6 +58,7 @@ async function eventually(check: () => boolean, label: string): Promise<void> {
 interface Server {
   paths: string[];
   usageFails: boolean;
+  tunnel: unknown;
   fetch: AccountFetch;
 }
 
@@ -65,10 +66,12 @@ function server(): Server {
   const state: Server = {
     paths: [],
     usageFails: false,
+    tunnel: { enabled: true, bundle: { version: 3 } },
     fetch: async (request) => {
       const url = new URL(request.url);
       state.paths.push(url.pathname);
       if (url.pathname === "/api/device/tier") return TIER();
+      if (url.pathname === "/api/device/tunnel") return Response.json({ success: true, data: state.tunnel });
       if (url.pathname === "/api/device/usage") return state.usageFails ? Response.json({ success: false }, { status: 500 }) : USAGE();
       return new Response("not found", { status: 404 });
     },
@@ -313,4 +316,27 @@ test("until the server has answered there is no snapshot, so no empty card is sh
   poller.start();
   for (let i = 0; i < 50; i++) await Promise.resolve();
   expect(poller.snapshot()).toBeNull();
+});
+
+test("the server's tunnel bundle goes to the Router after each tier check; none declared clears it; one it rejects is ignored", async () => {
+  const http = server();
+  const calls: unknown[] = [];
+  const poller = new AccountPoller({
+    credentials: () => ({ baseUrl: "https://cgs.example", clientSecret: "cgc_x" }),
+    fetch: http.fetch,
+    timers: new ManualTimers(),
+    onTunnel: (bundle) => {
+      calls.push(bundle);
+      if (calls.length === 3) throw new Error("bad signature");
+    },
+  });
+  await poller.refreshTier();
+  expect(calls).toEqual([{ version: 3 }]);
+  http.tunnel = { enabled: false };
+  await poller.refreshTier();
+  expect(calls).toEqual([{ version: 3 }, null]);
+  http.tunnel = { enabled: true, bundle: { version: 4 } };
+  await poller.refreshTier();
+  expect(calls.at(-1)).toEqual({ version: 4 });
+  expect(poller.snapshot()?.username).toBe("alice");
 });

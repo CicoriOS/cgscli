@@ -117,7 +117,7 @@ export function parseModelCapabilities(value: unknown): ModelCapabilities | null
 // Shared by the omp extension (whose requests leave through the cgsconnect router) and the desktop sidecar (which
 // fetches the server directly): the account file both write must carry the same lists (ADR 0046 section 4).
 
-/** A request function: the extension routes through cgsconnect, the desktop sidecar calls the server directly. */
+/** A request function: both the extension and the desktop sidecar pass the cgsconnect Router's `fetch`. */
 export type FetchVia = (request: Request) => Promise<Response>;
 
 const authHeaders = (secret: string) => ({ Authorization: `Bearer ${secret}`, Accept: "application/json" });
