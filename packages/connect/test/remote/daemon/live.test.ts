@@ -112,3 +112,29 @@ describe("LiveRegistry yield", () => {
     }
   });
 });
+
+describe("LiveRegistry refusing a session the desktop holds", () => {
+  test("a terminal whose session the desktop holds is told to exit and is never listed", () => {
+    const held = new Set(["/s/a.jsonl"]);
+    const reg = new LiveRegistry(() => "Workstation", { desktopHolds: (p) => held.has(p) });
+    const tui = fakeTunnel();
+    reg.attach("live:t1", tui.tunnel);
+    tui.push(hello("/s/a.jsonl"));
+    expect(tui.sent).toEqual(['{"type":"refuse","by":"CGS Desktop"}\n']);
+    expect(reg.list()).toEqual([]);
+    expect(reg.findBySession("/s/a.jsonl")).toBeUndefined();
+  });
+
+  test("a terminal switching into a held session is refused; one on a free session is listed as before", () => {
+    const held = new Set<string>();
+    const reg = new LiveRegistry(() => "Workstation", { desktopHolds: (p) => held.has(p) });
+    const tui = fakeTunnel();
+    reg.attach("live:t1", tui.tunnel);
+    tui.push(hello("/s/a.jsonl"));
+    expect(tui.sent).toEqual([]);
+    expect(reg.list()).toHaveLength(1);
+    held.add("/s/b.jsonl");
+    tui.push(hello("/s/b.jsonl"));
+    expect(tui.sent).toEqual(['{"type":"refuse","by":"CGS Desktop"}\n']);
+  });
+});

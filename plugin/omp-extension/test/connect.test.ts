@@ -262,3 +262,31 @@ test("a yield line announces CGS Desktop, then closes the TUI through omp's shut
     vi.useRealTimers();
   }
 });
+
+test("a refuse line says the session is open in the desktop, then closes the TUI", async () => {
+  vi.useFakeTimers();
+  try {
+    const unit = fakeUnit(status());
+    const notes: string[] = [];
+    let shut = 0;
+    const started = Promise.withResolvers<void>();
+    let read!: (chunk: Uint8Array) => void;
+    unit.port.attach = async () => ({
+      start(onData) { read = onData; started.resolve(); },
+      send() { return true; },
+      close() {},
+    });
+    const c = createConnect({ agentDir: agentDir(), openUnit: async () => unit.port, env: {} });
+    c.tuiAttach(
+      { session: () => ({ cwd: "/test", sessionPath: "/sessions/a.jsonl" }), attach: () => ({ receive() {}, close() {} }) },
+      { ui: { notify: (m) => void notes.push(m) }, abort() {}, shutdown: () => void shut++ },
+    );
+    await started.promise;
+    read(new TextEncoder().encode('{"type":"refuse","by":"CGS Desktop"}\n'));
+    expect(notes).toEqual(["This session is open in CGS Desktop. Close it there, then resume."]);
+    vi.advanceTimersByTime(YIELD_NOTICE_MS);
+    expect(shut).toBe(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});

@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { proxyFor } from "@cgscli/connect";
-import { LIVE_BUSY_LINE, LIVE_READY_LINE, REMOTE_ATTACHED_LINE, REMOTE_DETACHED_LINE, RPC_INPUT_PREFIX, TAKEN_OVER_LINE, YIELD_PREFIX } from "../../packages/connect/src/remote/daemon/live.ts";
+import { LIVE_BUSY_LINE, LIVE_READY_LINE, REMOTE_ATTACHED_LINE, REMOTE_DETACHED_LINE, RPC_INPUT_PREFIX, REFUSE_PREFIX, TAKEN_OVER_LINE, YIELD_PREFIX } from "../../packages/connect/src/remote/daemon/live.ts";
 import { readAccount, type Account } from "./account.ts";
 
 // `/connect`: this device's remote access (ADR 0036). The relay link, the password check and the sessions live in the
@@ -275,6 +275,8 @@ export function createConnect(o: ConnectOptions): Connect {
               r.handle = undefined;
             } else if (line.startsWith(YIELD_PREFIX)) {
               handOver(r, yieldBy(line));
+            } else if (line.startsWith(REFUSE_PREFIX)) {
+              handOver(r, yieldBy(line), "refused");
             } else if (r.handle && line.startsWith(RPC_INPUT_PREFIX)) {
               let frame: unknown;
               try {
@@ -299,13 +301,13 @@ export function createConnect(o: ConnectOptions): Connect {
    * own shutdown path, which disposes the session and restores the terminal (V25). That shutdown waits for the session
    * to be idle, so a running turn is aborted first; the notice gets a moment to render before the screen is torn down.
    */
-  function handOver(r: Registration, by: string): void {
+  function handOver(r: Registration, by: string, why: "yield" | "refused" = "yield"): void {
     if (r.yielding) return;
     r.yielding = true;
     r.handle?.close();
     r.handle = undefined;
     const ctx = tuiCtx;
-    const message = `Taken over by ${by}.`;
+    const message = why === "refused" ? `This session is open in ${by}. Close it there, then resume.` : `Taken over by ${by}.`;
     try {
       if (ctx) ctx.ui.notify(message, "info");
       else process.stderr.write(`cgs: ${message}\n`);

@@ -84,6 +84,8 @@ export interface Host {
   frame(cid: string, text: string): void;
   /** Detaches stream `cid`; the caller is closing it, so `onClose` is not called. */
   close(cid: string): void;
+  /** Whether a child the desktop opened runs this session file: a terminal must not resume it meanwhile (ADR 0047 section 4). */
+  desktopHolds(sessionPath: string): boolean;
   shutdown(): Promise<void>;
 }
 
@@ -602,6 +604,12 @@ export function createHost(opts: HostOptions): Host {
   reaper.unref();
 
   return {
+    desktopHolds(sessionPath) {
+      const file = fileKey(sessionPath);
+      for (const child of children.values()) if (child.desktop && !child.stopping && (child.status.sessionPath ?? child.requestedPath) === file) return true;
+      return false;
+    },
+
     async request(req, who) {
       try {
         return await route(req, who);

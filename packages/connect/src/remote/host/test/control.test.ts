@@ -10,6 +10,7 @@ import {
   type ChildStatus,
   type Frame,
   frames,
+  header,
   type Link,
   listChildren,
   listChildrenAs,
@@ -228,5 +229,20 @@ describe("releasing a child the desktop opened", () => {
       vi.advanceTimersByTime(40);
     });
     expect(await childIds(host)).toEqual([]);
+  });
+});
+
+describe("which sessions the desktop holds (ADR 0047 section 4, step 3)", () => {
+  test("a session a desktop-opened child runs is held; one opened by a remote client, or not at all, is not", async () => {
+    const host = makeHost(sb);
+    const ws = sb.workspace("held");
+    const desktopFile = sb.session("held", "d.jsonl", [header("s-d", ws)], 1000);
+    const remoteFile = sb.session("held", "r.jsonl", [header("s-r", ws)], 2000);
+    const idleFile = sb.session("held", "i.jsonl", [header("s-i", ws)], 3000);
+    await openChildAs(host, DESKTOP, ws, desktopFile);
+    await openChildAs(host, phone(), ws, remoteFile);
+    expect(host.desktopHolds(desktopFile)).toBe(true);
+    expect(host.desktopHolds(remoteFile)).toBe(false);
+    expect(host.desktopHolds(idleFile)).toBe(false);
   });
 });

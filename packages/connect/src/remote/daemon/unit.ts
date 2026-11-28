@@ -130,7 +130,7 @@ export class RemoteUnit {
 
   constructor(deps: UnitDeps) {
     this.#deps = deps;
-    this.#live = deps.live?.() ?? new LiveRegistry(() => this.#cfg?.deviceName ?? "this computer");
+    this.#live = deps.live?.() ?? new LiveRegistry(() => this.#cfg?.deviceName ?? "this computer", { desktopHolds: (sessionPath) => this.#host?.desktopHolds(sessionPath) ?? false });
     this.#file = new RemoteStateFile(deps.file);
     this.#sessions = new Sessions({
       credentials: () => this.#current().credentials,
@@ -360,6 +360,7 @@ export class RemoteUnit {
       close: (cid) => {
         if (!this.#live.close(cid)) this.#host?.close(cid);
       },
+      desktopHolds: (sessionPath) => this.#host?.desktopHolds(sessionPath) ?? false,
       shutdown: async () => this.#host?.shutdown(),
     };
   }

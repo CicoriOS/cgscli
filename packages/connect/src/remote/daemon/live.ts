@@ -24,6 +24,13 @@ export function yieldLine(by: string): string {
 }
 /** How long `yield` waits for the TUI's tunnel to close; the host then reports `terminal_did_not_exit`. */
 export const YIELD_TIMEOUT_MS = 5000;
+/** A TUI says which session it runs and a desktop holds it: it prints `by` and exits (ADR 0047 section 4, step 3). Built by `refuseLine`. */
+export const REFUSE_PREFIX = '{"type":"refuse"';
+export function refuseLine(by: string): string {
+  return JSON.stringify({ type: "refuse", by });
+}
+/** What a refused terminal names as the holder. */
+const DESKTOP_NAME = "CGS Desktop";
 export const RPC_INPUT_PREFIX = ">";
 /** The id of the `negotiate_protocol` request the registry sends a TUI itself; its response never reaches a browser. */
 export const LIVE_NEGOTIATE_ID = "cgs-live-protocol-v2";
@@ -84,13 +91,15 @@ function parseHello(parsed: unknown): LiveHello | undefined {
 export class LiveRegistry {
   readonly #by: () => string;
   readonly #yieldTimeoutMs: number;
+  readonly #desktopHolds: (sessionPath: string) => boolean;
   readonly #entries = new Map<string, LiveEntry>();
   /** The entry each open browser stream routes to, by host key. */
   readonly #keys = new Map<string, LiveEntry>();
 
   /** `by` names this device's terminal to the browser when a TUI takes the session over, and to a desktop that yields it. */
-  constructor(by: () => string, options: { yieldTimeoutMs?: number } = {}) {
+  constructor(by: () => string, options: { yieldTimeoutMs?: number; desktopHolds?: (sessionPath: string) => boolean } = {}) {
     this.#by = by;
+    this.#desktopHolds = options.desktopHolds ?? (() => false);
     this.#yieldTimeoutMs = options.yieldTimeoutMs ?? YIELD_TIMEOUT_MS;
   }
 
@@ -233,7 +242,15 @@ export class LiveRegistry {
     // `live_hello` starts with a type field and is the only registration metadata frame.
     if (line.startsWith('{"type":"live_hello"')) {
       const hello = parseHello(parseJson(line));
-      if (hello) entry.hello = hello;
+      if (!hello) return;
+      // A terminal that resumed (or switched to) a session the desktop holds does not become a live entry: it is told to exit.
+      // omp's lease would not stop it (V25); this is the only guarantee the terminal cannot write a second copy.
+      if (hello.sessionPath !== undefined && this.#desktopHolds(hello.sessionPath)) {
+        entry.hello = undefined;
+        entry.tunnel.send(`${refuseLine(DESKTOP_NAME)}\n`);
+        return;
+      }
+      entry.hello = hello;
       return;
     }
     if (!socket?.ready) return;
