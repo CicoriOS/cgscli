@@ -84,7 +84,7 @@ export function defaultDeps(file: string): UnitDeps {
     file,
     createHost: createHost,
     createLink: (account, callbacks) => new DeviceRelay(account, callbacks),
-    api: remoteApi,
+    api: (account, enabled) => remoteApi(account, enabled, (request) => trafficFor().fetch(request)),
     createVerifier: createPasswordVerifier,
     now: Date.now,
     yieldTimeoutMs: 5_000,

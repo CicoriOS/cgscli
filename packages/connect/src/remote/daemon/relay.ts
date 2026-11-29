@@ -198,21 +198,27 @@ export class DeviceRelay {
 
 // Device-side remote switch (ADR 0036 §2, §4): GET reads `{allowed, enabled}`; PUT with `enabled` sets it.
 // Redirects are not followed, so the credential never leaves the origin it was sent to.
-export async function remoteApi(account: RelayAccount, enabled?: boolean): Promise<{ allowed: boolean; enabled: boolean }> {
+export async function remoteApi(
+  account: RelayAccount,
+  enabled?: boolean,
+  /** How the request leaves; the desktop passes its Router so a network that cannot reach the credential's origin still gets through. */
+  send: (request: Request) => Promise<Response> = fetch,
+): Promise<{ allowed: boolean; enabled: boolean }> {
   const url = endpoint(account.baseUrl, "/api/device/remote");
   const body = enabled === undefined ? undefined : JSON.stringify({ enabled });
   const headers: Record<string, string> = { Accept: "application/json", Authorization: bearer(account.clientSecret) };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   let res: Response;
   try {
-    res = await fetch(url, {
+    const init = {
       method: body === undefined ? "GET" : "PUT",
       headers,
       body,
-      redirect: "manual",
+      redirect: "manual" as const,
       signal: AbortSignal.timeout(REMOTE_API_TIMEOUT_MS),
       ...(account.proxy ? { proxy: account.proxy } : {}),
-    });
+    };
+    res = send === fetch ? await fetch(url, init) : await send(new Request(url, init));
   } catch {
     throw new Error("remote_api_unreachable");
   }
