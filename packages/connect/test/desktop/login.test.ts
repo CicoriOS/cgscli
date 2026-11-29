@@ -110,7 +110,7 @@ const jsonRequest = async (input: string | URL | Request, init?: RequestInit): P
 type Poll = Record<string, unknown> & { __status?: number };
 
 /** A fake new-api: device sessions, polls and (optionally) the register endpoints. */
-function fakeServer(o: { polls?: Poll[]; models?: unknown; register?: Record<string, unknown> } = {}): FakeServer {
+function fakeServer(o: { polls?: Poll[]; models?: unknown; capabilities?: Response; register?: Record<string, unknown> } = {}): FakeServer {
   const seen: string[] = [];
   const polls = [...(o.polls ?? [])];
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -134,7 +134,7 @@ function fakeServer(o: { polls?: Poll[]; models?: unknown; register?: Record<str
       return Response.json({ data: [{ id: "claude-a" }, { id: "gpt-5" }, { id: "claude-a" }] });
     }
     if (req.path === "/api/device/pricing") return ok({ currency: "CNY", models: { "claude-a": { input: 3, output: 15 } } });
-    if (req.path === "/api/device/models") return ok({ models: { "claude-a": { input: ["text", "image"], thinking_levels: ["low", "high"] } } });
+    if (req.path === "/api/device/models") return o.capabilities ?? ok({ models: { "claude-a": { input: ["text", "image"], thinking_levels: ["low", "high"] } } });
     if (req.path === "/api/device/register/sessions") {
       return ok({ session_id: "r1", challenge: { prefix: "p", difficulty: 2, algorithm: "sha256" }, expires_in: 120 });
     }
@@ -193,6 +193,17 @@ test("login.start resolves at once and the approved device flow writes the accou
   expect(rec.configured).toBe(1);
   expect(rec.state.phase).toBe("ready");
   expect(server.seen.filter((line) => line.endsWith("/poll"))).toHaveLength(3);
+});
+
+test("a login whose capability fetch fails keeps what the server last declared for this site", async () => {
+  const server = fakeServer({ polls: [{ status: "approved", client_secret: "sec", tier: "pro", username: "alice" }], capabilities: new Response(null, { status: 502 }) });
+  const { rec, call } = handlers(server);
+  const declared = { "claude-a": { input: ["text", "image"], thinking_levels: ["low", "high"], source: "admin" } };
+  fs.mkdirSync(path.join(rec.agentDir, "cgs"), { recursive: true });
+  fs.writeFileSync(path.join(rec.agentDir, "cgs/credentials.json"), JSON.stringify({ baseUrl: "https://cgs.test/", clientSecret: "old", models: ["claude-a"], pricing: {}, capabilities: declared }));
+  await call("login.start");
+  await rec.next((event) => event.phase === "done");
+  expect(rec.credentials()).toMatchObject({ clientSecret: "sec", capabilities: declared });
 });
 
 test("a denied login fails with `denied` and writes no credential", async () => {

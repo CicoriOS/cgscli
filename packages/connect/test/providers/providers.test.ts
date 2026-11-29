@@ -18,12 +18,12 @@ test("channel routing and manifest: non-chat ids dropped, prices mapped, base UR
   expect(m.providers[0]!.models[0]!.price).toEqual({ input: 21, output: 105, cacheRead: 2, cacheWrite: 0 });
 });
 
-test("the manifest uses declared inputs, not model families, and defaults to text", () => {
+test("the manifest uses declared inputs, not model families, and invents none", () => {
   const ids = ["claude-a", "gpt-5", "deepseek-v4.1-flash", "deepseek-v4-pro", "glm-5"];
   const m = buildManifest("http://x", ids, {}, { "deepseek-v4.1-flash": { input: ["text", "image"] }, "glm-5": { input: ["text", "pdf"] } });
   const input = Object.fromEntries(m.providers.flatMap((p) => p.models.map((x) => [x.id, x.input])));
-  expect(input).toEqual({ "claude-a": ["text"], "gpt-5": ["text"], "deepseek-v4.1-flash": ["text", "image"], "deepseek-v4-pro": ["text"], "glm-5": ["text", "pdf"] });
-  expect(buildManifest("http://x", ids).providers.flatMap((p) => p.models.map((x) => x.input))).toEqual(ids.map(() => ["text"]));
+  expect(input).toEqual({ "claude-a": undefined, "gpt-5": undefined, "deepseek-v4.1-flash": ["text", "image"], "deepseek-v4-pro": undefined, "glm-5": ["text", "pdf"] });
+  for (const entry of buildManifest("http://x", ids).providers.flatMap((p) => p.models)) expect(entry).not.toHaveProperty("input");
 });
 
 test("the manifest carries declared limits and thinking levels and invents nothing for what is undeclared", () => {
@@ -55,7 +55,9 @@ test("the extension hands declared limits and thinking levels to omp and leaves 
   await registerChannels({ registerProvider: (n, c) => void (reg[n] = c), registerCommand: () => {} }, (i, init) => hub.fetch(new Request(i, init)));
   const [a, b] = reg["cgs-claude"]!.models as Record<string, unknown>[];
   expect(a).toMatchObject({ id: "claude-a", contextWindow: 1000000, maxTokens: 64000, reasoning: true, thinking: { mode: "anthropic-adaptive", efforts: ["minimal", "low", "high"] } });
-  expect(b).toMatchObject({ id: "claude-b", reasoning: false });
+  expect(b).toMatchObject({ id: "claude-b" });
+  expect(b).not.toHaveProperty("reasoning");
+  expect(b).not.toHaveProperty("input");
   expect(b!.contextWindow).toBeUndefined();
   expect(b!.maxTokens).toBeUndefined();
   expect(b).not.toHaveProperty("thinking");
@@ -67,8 +69,9 @@ test("the extension registers the input modalities served by the hub manifest", 
   await registerChannels({ registerProvider: (n, c) => void (reg[n] = c), registerCommand: () => {} }, (i, init) => hub.fetch(new Request(i, init)));
   expect(reg["cgs-openai"]?.models).toMatchObject([
     { id: "deepseek-v4.1-flash", input: ["text", "image", "audio", "video", "pdf"] },
-    { id: "deepseek-v4-pro", input: ["text"] },
+    { id: "deepseek-v4-pro" },
   ]);
+  expect((reg["cgs-openai"]!.models as Record<string, unknown>[])[1]).not.toHaveProperty("input");
 });
 
 test("channelOfPath: the channel and the upstream path, null for anything else", () => {

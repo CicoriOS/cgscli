@@ -58,7 +58,7 @@ export function buildManifest(localBase: string, modelIds: string[], pricing: Re
       ...(declared?.max_output_tokens ? { maxTokens: declared.max_output_tokens } : {}),
       ...(reasoning === undefined ? {} : { reasoning }),
       ...(reasoning && levels ? { thinking: { mode: THINKING_MODE[ch], efforts: levels } } : {}),
-      input: declared?.input ?? ["text"],
+      ...(declared?.input ? { input: declared.input } : {}),
       ...(price ? { price } : {}),
     });
     by.set(ch, list);

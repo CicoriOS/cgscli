@@ -102,8 +102,9 @@ export async function registerChannels(pi: ExtensionApi, via: FetchFn): Promise<
       models: p.models.map((m) => ({
         id: m.id,
         name: m.name,
-        reasoning: m.reasoning ?? false,
-        input: m.input?.length ? m.input : ["text"],
+        // What the server did not declare is left out: omp applies its own defaults, the client invents none.
+        ...(m.reasoning === undefined ? {} : { reasoning: m.reasoning }),
+        ...(m.input?.length ? { input: m.input } : {}),
         contextWindow: m.contextWindow,
         maxTokens: m.maxTokens,
         ...(m.thinking ? { thinking: m.thinking } : {}),
@@ -151,13 +152,15 @@ export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<s
     fetchPricing(via, a.baseUrl, a.clientSecret),
     fetchModelCapabilities(via, a.baseUrl, a.clientSecret),
   ]);
+  const prior = readAccount(o.agentDir);
+  // A failed fetch (null) changes nothing: the last declaration the server made for this site stays in force. A
+  // successful answer, even an empty one, replaces it: the server no longer declares what it left out.
+  const lastDeclared = prior?.baseUrl === a.baseUrl.replace(/\/+$/, "") ? prior.capabilities : {};
+  const capabilities = declaredCapabilities ?? lastDeclared;
   if (declaredCapabilities === null && !loggedMissingCapabilities) {
-    process.stderr.write("cgs: model capabilities unavailable from /api/device/models; registering text-only models\n");
+    process.stderr.write(`cgs: model capabilities unavailable from /api/device/models; keeping the last declared ones (${Object.keys(lastDeclared).length} models)\n`);
     loggedMissingCapabilities = true;
   }
-  // Do not advertise stale modalities when the server no longer declares them.
-  const capabilities = declaredCapabilities ?? {};
-  const prior = readAccount(o.agentDir);
   const prices = pricing?.models ?? prior?.pricing ?? {};
   // Prices and amounts are in the relay's display currency; omp prints it for the cgs-* models.
   const currency = pricing?.currency ?? prior?.currency;

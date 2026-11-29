@@ -15,7 +15,7 @@ export type InputModality = "text" | "image" | "audio" | "video" | "pdf";
  * is absent, and the client never supplies a value of its own for it.
  */
 export interface ModelCapability {
-  input: InputModality[];
+  input?: InputModality[];
   source?: string;
   context_window?: number;
   max_output_tokens?: number;

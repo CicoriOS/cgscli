@@ -96,13 +96,14 @@ export function parseModelCapabilities(value: unknown): ModelCapabilities | null
     if (!id.trim() || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
     const { input, thinking_levels, source, context_window, max_output_tokens, reasoning } = entry as Record<string, unknown>;
     if (!Array.isArray(input)) continue;
-    const modalities = new Set<InputModality>(["text"]);
+    // Exactly the modalities the server listed (known ones only): the client adds none, text included.
+    const modalities = new Set<InputModality>();
     for (const modality of input) {
       if (typeof modality === "string" && Object.hasOwn(INPUT_MODALITIES, modality)) modalities.add(modality as InputModality);
     }
     const levels = Array.isArray(thinking_levels) ? thinking_levels.filter((level): level is string => typeof level === "string" && Object.hasOwn(THINKING_LEVELS, level)) : [];
     models[id] = {
-      input: [...modalities],
+      ...(modalities.size ? { input: [...modalities] } : {}),
       ...(levels.length ? { thinking_levels: levels } : {}),
       ...(typeof source === "string" ? { source } : {}),
       ...(typeof context_window === "number" && Number.isSafeInteger(context_window) && context_window > 0 ? { context_window } : {}),

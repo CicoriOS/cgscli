@@ -46,7 +46,8 @@ test("login: models land on the right channels with prices and inputs, the accou
   expect(p.reg["cgs-claude"].models.map((m: any) => m.id)).toEqual(["claude-a"]);
   expect(p.reg["cgs-claude"].models[0].cost).toEqual({ input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 });
   expect(p.reg["cgs-claude"].models[0].input).toEqual(["text", "image"]);
-  expect(p.reg["cgs-codex"].models[0].input).toEqual(["text"]);
+  expect(p.reg["cgs-codex"].models[0]).not.toHaveProperty("input");
+  expect(p.reg["cgs-codex"].models[0]).not.toHaveProperty("reasoning");
   expect(p.reg["cgs-codex"].models[0].cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
   expect(p.reg["cgs-claude"].apiKey).toBe("CGS_CLIENT_SECRET");
   expect(process.env.CGS_CLIENT_SECRET).toBe("sk-client");
@@ -81,8 +82,8 @@ test("capability fetch sanitizes inputs and optional metadata and drops malforme
     } });
   }, `${login.baseUrl}/`, login.clientSecret);
   expect(result).toEqual({
-    "claude-a": { input: ["text", "image"], thinking_levels: ["low"], source: "admin", context_window: 128000 },
-    "gpt-5": { input: ["text"], reasoning: false },
+    "claude-a": { input: ["image"], thinking_levels: ["low"], source: "admin", context_window: 128000 },
+    "gpt-5": { reasoning: false },
     "gpt-6": { input: ["text"] },
   });
 });
@@ -94,16 +95,35 @@ test("capability fetch returns null for missing, failed or malformed responses",
   }
 });
 
-test("a refresh against an older server drops cached modalities and registers text-only models", async () => {
-  const agentDir = tmp(), p = pi(), oldServer = new Response(null, { status: 404 });
+test("a failed capability fetch keeps the last declaration; an answer, even an empty one, replaces it", async () => {
+  const agentDir = tmp(), p = pi();
+  const sync = async (capabilities?: Response) => {
+    const s = server(capabilities ? { capabilities } : {});
+    await syncAccount({ pi: p.api, connect: s.connect, agentDir }, login);
+    s.connect.stop();
+  };
+  await sync();
+  const declared = { "claude-a": { input: ["text", "image"], thinking_levels: ["low", "high"], source: "admin" } };
+  expect(p.reg["cgs-claude"].models[0].input).toEqual(["text", "image"]);
+  for (const failure of [() => new Response(null, { status: 404 }), () => new Response(null, { status: 502 }), () => new Response("not JSON"), () => Response.json({ success: false })]) {
+    await sync(failure());
+    expect(p.reg["cgs-claude"].models[0].input).toEqual(["text", "image"]);
+    expect(readAccount(agentDir)?.capabilities).toEqual(declared);
+  }
+  await sync(ok({ models: {} }));
+  expect(p.reg["cgs-claude"].models[0]).not.toHaveProperty("input");
+  expect(readAccount(agentDir)?.capabilities).toEqual({});
+});
+
+test("a failed capability fetch against a different site does not borrow the previous site's declaration", async () => {
+  const agentDir = tmp(), p = pi();
   let s = server();
   await syncAccount({ pi: p.api, connect: s.connect, agentDir }, login);
   s.connect.stop();
-  expect(p.reg["cgs-claude"].models[0].input).toEqual(["text", "image"]);
-  s = server({ capabilities: oldServer });
-  await syncAccount({ pi: p.api, connect: s.connect, agentDir }, login);
+  s = server({ capabilities: new Response(null, { status: 502 }) });
+  await syncAccount({ pi: p.api, connect: s.connect, agentDir }, { ...login, baseUrl: "https://other.example" });
   s.connect.stop();
-  expect(p.reg["cgs-claude"].models[0].input).toEqual(["text"]);
+  expect(p.reg["cgs-claude"].models[0]).not.toHaveProperty("input");
   expect(readAccount(agentDir)?.capabilities).toEqual({});
 });
 

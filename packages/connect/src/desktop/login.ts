@@ -109,14 +109,17 @@ export function createHandlers(ctx: SidecarContext, deps: LoginDeps = {}): CallH
       fetchModelCapabilities(via, trafficBase, result.clientSecret, signal),
     ]);
     if (signal?.aborted) throw new LoginError("aborted", "cancelled");
+    // A failed capabilities fetch (null) keeps what the server last declared for this site; an answer replaces it.
+    const prior = readAccount(ctx.agentDir);
+    const baseUrl = logicalOrigin(env);
     const account: Account = {
-      baseUrl: logicalOrigin(env),
+      baseUrl,
       clientSecret: result.clientSecret,
       ...(result.username ? { username: result.username } : {}),
       ...(result.tier ? { tier: result.tier } : {}),
       models,
       pricing: pricing?.models ?? {},
-      capabilities: capabilities ?? {},
+      capabilities: capabilities ?? (prior?.baseUrl === baseUrl.replace(/\/+$/, "") ? prior.capabilities : {}),
       ...(pricing?.currency ? { currency: pricing.currency } : {}),
     };
     writeAccount(ctx.agentDir, account);
