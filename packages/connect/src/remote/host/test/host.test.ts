@@ -125,6 +125,67 @@ describe("routes", () => {
     expect((await get(host, "/api/sessions")).body).toEqual({ workspaces: [{ cwd: made, sessions: [] }] });
   });
 
+  test("removing a workspace hides it and keeps its conversations; adding it again brings them back", async () => {
+    const ws = sb.workspace("keep");
+    const other = sb.workspace("other");
+    const file = sb.session("keep-dir", "one.jsonl", [header("s-k", ws), titleLine("Kept")], 2000);
+    sb.session("other-dir", "two.jsonl", [header("s-o", other), titleLine("Other")], 1000);
+    const host = makeHost(sb);
+    const desktop = { kind: "desktop" as const, name: "CGS Desktop", key: "d1" };
+    const cwds = async () => ((await get(host, "/api/sessions")).body as { workspaces: { cwd: string }[] }).workspaces.map((w) => w.cwd);
+    expect(await cwds()).toEqual([ws, other]);
+
+    expect((await host.request({ method: "POST", path: "/api/workspace/remove", body: { cwd: ws } }, desktop)).status).toBe(200);
+    expect(await cwds()).toEqual([other]);
+    expect(fs.existsSync(file)).toBe(true);
+
+    await post(host, "/api/workspace", { cwd: ws });
+    const back = ((await get(host, "/api/sessions")).body as { workspaces: { cwd: string; sessions: { title: string }[] }[] }).workspaces;
+    expect(back.find((w) => w.cwd === ws)?.sessions.map((x) => x.title)).toEqual(["Kept"]);
+  });
+
+  test("pinned workspaces come first, the most recently pinned on top, and every client sees the order read-only", async () => {
+    const [a, b, c] = ["pa", "pb", "pc"].map((n) => sb.workspace(n));
+    sb.session("a-dir", "a.jsonl", [header("s-a", a!), titleLine("A")], 3000);
+    sb.session("b-dir", "b.jsonl", [header("s-b", b!), titleLine("B")], 2000);
+    sb.session("c-dir", "c.jsonl", [header("s-c", c!), titleLine("C")], 1000);
+    const host = makeHost(sb);
+    const desktop = { kind: "desktop" as const, name: "CGS Desktop", key: "d1" };
+    const remote = { kind: "remote" as const, name: "iPhone", key: "r1" };
+    const pin = (who: typeof desktop | typeof remote | undefined, cwd: string, pinned: boolean) => host.request({ method: "POST", path: "/api/workspace/pin", body: { cwd, pinned } }, who);
+    const view = async () => ((await host.request({ method: "GET", path: "/api/sessions" }, remote)).body as { workspaces: { cwd: string; pinnedAt?: number }[] }).workspaces;
+    expect((await view()).map((w) => w.cwd)).toEqual([a, b, c]);
+
+    expect((await pin(desktop, c!, true)).status).toBe(200);
+    await new Promise((r) => setTimeout(r, 5));
+    expect((await pin(desktop, b!, true)).status).toBe(200);
+    const pinned = await view();
+    expect(pinned.map((w) => w.cwd)).toEqual([b, c, a]);
+    expect(pinned[0]!.pinnedAt).toBeGreaterThan(pinned[1]!.pinnedAt!);
+    expect(pinned[2]!.pinnedAt).toBeUndefined();
+
+    expect((await pin(remote, a!, true)).status).toBe(403);
+    expect((await pin(undefined, a!, true)).status).toBe(403);
+    expect((await host.request({ method: "POST", path: "/api/workspace/pin", body: { cwd: a } }, desktop)).status).toBe(400);
+
+    await pin(desktop, b!, false);
+    expect((await view()).map((w) => w.cwd)).toEqual([c, a, b]);
+    // Removing a pinned workspace drops its pin: back again, it starts unpinned.
+    await host.request({ method: "POST", path: "/api/workspace/remove", body: { cwd: c } }, desktop);
+    await post(host, "/api/workspace", { cwd: c });
+    expect((await view()).find((w) => w.cwd === c)?.pinnedAt).toBeUndefined();
+  });
+
+  test("only CGS Desktop may remove a workspace", async () => {
+    const ws = sb.workspace("guarded");
+    sb.session("g-dir", "one.jsonl", [header("s-g", ws), titleLine("Guarded")], 2000);
+    const host = makeHost(sb);
+    const remote = { kind: "remote" as const, name: "iPhone", key: "r1" };
+    expect((await host.request({ method: "POST", path: "/api/workspace/remove", body: { cwd: ws } }, remote)).status).toBe(403);
+    expect((await host.request({ method: "POST", path: "/api/workspace/remove", body: { cwd: ws } })).status).toBe(403);
+    expect(((await get(host, "/api/sessions")).body as { workspaces: unknown[] }).workspaces).toHaveLength(1);
+  });
+
   test("complete lists the directories a typed path can continue to", async () => {
     const dir = sb.workspace("complete");
     for (const name of ["alpha", "alpine", "beta", ".hidden"]) fs.mkdirSync(path.join(dir, name));
@@ -143,6 +204,40 @@ describe("routes", () => {
     });
     expect((await complete(path.join(dir, ".h"))).body).toEqual({ exists: false, entries: [path.join(dir, ".hidden")] });
     expect((await complete("al")).body).toEqual({ exists: false, entries: [] });
+  });
+
+  test("adding the home directory asks first; omp is allowed to stay there only after the user chose to work in it", async () => {
+    const home = sb.workspace("home");
+    const tmpDir = sb.workspace("tmp");
+    const host = makeHost(sb, { home, tmpDir });
+    const argvOf = async (cwd: string) => {
+      const id = childOf((await openChild(host, cwd)).body).id;
+      const link = attach(host, id);
+      const state = await call(host, id, link, { type: "get_state" });
+      return (state.data as { argv: string[] }).argv;
+    };
+
+    // Asked, nothing remembered.
+    expect(await post(host, "/api/workspace", { cwd: home })).toMatchObject({ status: 409, body: { error: "home_choice_required" } });
+    expect(await post(host, "/api/workspace", { cwd: home, home: "elsewhere" })).toMatchObject({ status: 400 });
+    expect(((await get(host, "/api/sessions")).body as { workspaces: { cwd: string }[] }).workspaces.map((w) => w.cwd)).not.toContain(home);
+
+    // A temporary project: a fresh folder under the temp dir, remembered in place of the home directory.
+    const temp = await post(host, "/api/workspace", { cwd: home, home: "temp" });
+    const created = (temp.body as { cwd: string }).cwd;
+    expect(temp.status).toBe(200);
+    expect(path.dirname(created)).toBe(tmpDir);
+    expect(fs.statSync(created).isDirectory()).toBe(true);
+    expect(((await get(host, "/api/sessions")).body as { workspaces: { cwd: string }[] }).workspaces.map((w) => w.cwd)).toEqual([created]);
+    // The home directory is still the one omp moves away from.
+    expect(await argvOf(home)).not.toContain("--allow-home");
+
+    // Working in it: remembered, no further question, and omp is told to stay.
+    expect(await post(host, "/api/workspace", { cwd: home, home: "work" })).toMatchObject({ status: 200, body: { cwd: home } });
+    expect(await post(host, "/api/workspace", { cwd: home })).toMatchObject({ status: 200, body: { cwd: home } });
+    expect(await argvOf(home)).toContain("--allow-home");
+    // A folder inside home is an ordinary workspace.
+    expect(await argvOf(created)).not.toContain("--allow-home");
   });
 
   test("invalid requests are refused and create no child", async () => {

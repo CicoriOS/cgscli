@@ -56,6 +56,7 @@ function handle(cmd: Cmd): void {
     case "get_state":
       return ok(cmd, {
         cwd: process.cwd(),
+        argv: process.argv.slice(2),
         pid: process.pid,
         sessionFile,
         thinkingLevel: thinking,

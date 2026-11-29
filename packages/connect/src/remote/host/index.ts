@@ -3,6 +3,7 @@
 // is the caller's: `request` answers what the bridge answers over HTTP, and `open`/`frame`/`close` stand for the
 // bridge's per-child WebSocket (wire messages req/res and open/frame/close, ADR 0036).
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { UNKNOWN_CHILD_REASON } from "../wire/index.ts";
 import { CHUNK_LINE_PREFIX, ChunkAssembler } from "./chunks.ts";
@@ -52,6 +53,9 @@ export interface HostOptions {
   /** Shown as a workspace even before anything is remembered or used; "" for none. */
   defaultCwd?: string;
   env?: Record<string, string | undefined>;
+  /** The user's home directory (default `os.homedir()`) and where temporary projects are created (default `os.tmpdir()`). */
+  home?: string;
+  tmpDir?: string;
   childLimit?: number;
   idleMs?: number;
   /** How long a child the desktop opened stays after its last stream left, idle and unwatched (ADR 0047); default 5 s. */
@@ -231,7 +235,7 @@ export function createHost(opts: HostOptions): Host {
   const rpcTimeoutMs = opts.rpcTimeoutMs ?? 30_000;
   const titleChecksMs = opts.titleChecksMs ?? [2_000, 6_000, 15_000];
   const defaultCwd = opts.defaultCwd ?? "";
-  const store: Store = createStore({ agentDir: opts.agentDir, defaultCwd, workspacesFile: opts.workspacesFile, sessionsDir: opts.sessionsDir });
+  const store: Store = createStore({ agentDir: opts.agentDir, defaultCwd, workspacesFile: opts.workspacesFile, sessionsDir: opts.sessionsDir, home: opts.home });
   const children = new Map<string, Child>();
   const settingsFile = path.join(opts.agentDir, "cache", "host-settings.yml");
   fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
@@ -480,8 +484,9 @@ export function createHost(opts: HostOptions): Host {
     child.proc.kill();
   }
 
-  function spawn(cwd: string, requestedPath: string | undefined, desktop: boolean): Child {
-    const proc = Bun.spawn(opts.command, {
+  function spawn(cwd: string, requestedPath: string | undefined, desktop: boolean, allowHome: boolean): Child {
+    // omp moves a session that starts in the home directory to a temporary folder; the user's explicit choice to work there lifts that.
+    const proc = Bun.spawn(allowHome ? [...opts.command, "--allow-home"] : opts.command, {
       cwd,
       // The page shows omp's generated titles: opt in to generating them (PI_RPC_TITLE) and to the event that announces one (PI_RPC_EMIT_TITLE).
       env: {
@@ -495,6 +500,8 @@ export function createHost(opts: HostOptions): Host {
       stdin: "pipe",
       stdout: "pipe",
       stderr: "inherit",
+      // Windows: the device's host has no console of its own, so without this omp opens a console window of its own for every conversation.
+      windowsHide: true,
     });
     const child: Child = {
       proc,
@@ -567,7 +574,7 @@ export function createHost(opts: HostOptions): Host {
     }
     // Remembered workspaces may be on ephemeral storage.
     fs.mkdirSync(cwd, { recursive: true });
-    const child = spawn(cwd, sessionPath, who?.kind === "desktop");
+    const child = spawn(cwd, sessionPath, who?.kind === "desktop", store.isHome(cwd) && (await store.homeAllowed()));
     try {
       // Before anything else: under protocol v1 a response over 1 MiB (a long session's entries) fails with "RPC response exceeded the transport limit".
       await rpc(child, "negotiate_protocol", { protocolVersion: 2 });
@@ -635,7 +642,36 @@ export function createHost(opts: HostOptions): Host {
     if (typeof body?.cwd !== "string" || !path.isAbsolute(body.cwd)) return { status: 400, body: { error: "cwd must be an absolute path" } };
     const cwd = path.resolve(body.cwd);
     if (pathname === "/api/workspace") {
+      if (store.isHome(cwd) && !(await store.homeAllowed())) {
+        // Adding the home directory by hand: omp would quietly work in a temporary folder instead, so the user decides first.
+        const choice = (req.body as { home?: unknown }).home;
+        if (choice === undefined) return { status: 409, body: { error: "home_choice_required" } };
+        if (choice === "temp") {
+          const temporary = fs.mkdtempSync(path.join(opts.tmpDir ?? os.tmpdir(), "cgs-project-"));
+          await store.remember(temporary);
+          return { status: 200, body: { cwd: temporary } };
+        }
+        if (choice !== "work") return { status: 400, body: { error: "home must be work or temp" } };
+        await store.allowHome();
+      }
       await store.remember(cwd);
+      return { status: 200, body: { cwd } };
+    }
+    if (pathname === "/api/workspace/pin") {
+      if (who?.kind !== "desktop") return { status: 403, body: { error: "desktop_only" } };
+      const pinned = (req.body as { pinned?: unknown }).pinned;
+      if (typeof pinned !== "boolean") return { status: 400, body: { error: "pinned must be a boolean" } };
+      await store.pin(cwd, pinned);
+      return { status: 200, body: { cwd, pinned } };
+    }
+    if (pathname === "/api/workspace/remove") {
+      // The workspace list belongs to the device: only CGS Desktop on this machine edits it; a remote browser shows what the device says.
+      if (who?.kind !== "desktop") return { status: 403, body: { error: "desktop_only" } };
+      // A running conversation would lose its row in the sidebar mid-turn.
+      if ([...children.values()].some((c) => c.status.cwd === cwd && c.ready && !c.stopping && (c.status.ring !== "idle" || c.dialogs.size > 0 || c.admission.size > 0))) {
+        return { status: 409, body: { error: "workspace_busy" } };
+      }
+      await store.forget(cwd);
       return { status: 200, body: { cwd } };
     }
     if (pathname === "/api/children") {
