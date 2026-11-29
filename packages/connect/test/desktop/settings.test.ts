@@ -31,23 +31,34 @@ interface FakeUnit {
   calls: string[];
   status: { enabled: boolean; hasPassword: boolean };
   fail?: string;
+  /** The password the page sent, as the unit received it. */
+  passwords?: string[];
+  allowed?: boolean;
 }
+
+const MARK = { emoji: ["😀", "🐶"], zh: ["笑脸", "小狗"], en: ["grin", "dog"] };
 
 function context(agentDir: string, unit: FakeUnit = { calls: [], status: { enabled: false, hasPassword: false } }): SidecarContext {
   return {
     agentDir,
     unit: {
-      async call<T>(method: string): Promise<T> {
+      async call<T>(method: string, params?: unknown): Promise<T> {
         unit.calls.push(method);
         if (unit.fail && method !== "status") throw new Error(unit.fail);
-        if (method === "status") return { ...unit.status } as T;
+        if (method === "status") return { ...unit.status, fingerprint: MARK } as T;
+        if (method === "entitlement") return { allowed: unit.allowed !== false } as T;
+        if (method === "setPassword") {
+          (unit.passwords ??= []).push((params as { password: string }).password);
+          unit.status = { ...unit.status, hasPassword: true };
+          return { ...unit.status, fingerprint: MARK } as T;
+        }
         if (method === "enable") {
           unit.status = { ...unit.status, enabled: true };
-          return { ...unit.status } as T;
+          return { ...unit.status, fingerprint: MARK } as T;
         }
         if (method === "disable") {
           unit.status = { ...unit.status, enabled: false };
-          return { ...unit.status } as T;
+          return { ...unit.status, fingerprint: MARK } as T;
         }
         throw new Error(`unexpected unit call ${method}`);
       },
@@ -296,17 +307,40 @@ test("device.read and setRemote use the unit's status and switch", async () => {
   const ctx = context(tempDir(), unit);
   const handlers = createHandlers(ctx);
 
-  await expect(handlers["settings.device.read"]!(undefined, ctx)).resolves.toEqual({ version: "19.2.1-cgs.5", remote: false, hasPassword: true });
-  await expect(handlers["settings.device.setRemote"]!({ enabled: true }, ctx)).resolves.toEqual({ version: "19.2.1-cgs.5", remote: true, hasPassword: true });
-  expect(unit.calls).toEqual(["status", "enable"]);
+  await expect(handlers["settings.device.read"]!(undefined, ctx)).resolves.toEqual({ version: "19.2.1-cgs.5", remote: false, hasPassword: true, fingerprint: MARK });
+  await expect(handlers["settings.device.setRemote"]!({ enabled: true }, ctx)).resolves.toEqual({ version: "19.2.1-cgs.5", remote: true, hasPassword: true, fingerprint: MARK });
+  expect(unit.calls).toEqual(["status", "status", "enable"]);
   await expect(handlers["settings.device.setRemote"]!({ enabled: false }, ctx)).resolves.toMatchObject({ remote: false });
-  expect(unit.calls).toEqual(["status", "enable", "disable"]);
+  expect(unit.calls).toEqual(["status", "status", "enable", "disable"]);
 });
 
-test("a remote switch refused for lack of a password surfaces the unit's code", async () => {
-  const unit: FakeUnit = { calls: [], status: { enabled: false, hasPassword: false }, fail: "password_required" };
+test("the first time on, remote access asks for a password instead of failing in the unit", async () => {
+  const unit: FakeUnit = { calls: [], status: { enabled: false, hasPassword: false } };
   const ctx = context(tempDir(), unit);
   const handlers = createHandlers(ctx);
   await expect(handlers["settings.device.setRemote"]!({ enabled: true }, ctx)).rejects.toThrow("password_required");
   await expect(handlers["settings.device.setRemote"]!({ enabled: "yes" }, ctx)).rejects.toBeInstanceOf(CallError);
+  expect(unit.calls).not.toContain("enable");
+});
+
+test("the first password is stored, then remote access turns on; a short or unentitled one stores nothing", async () => {
+  const unit: FakeUnit = { calls: [], status: { enabled: false, hasPassword: false } };
+  const ctx = context(tempDir(), unit);
+  const handlers = createHandlers(ctx);
+  await expect(handlers["settings.device.setRemote"]!({ enabled: true, password: "short" }, ctx)).rejects.toThrow("password_too_short");
+  unit.allowed = false;
+  await expect(handlers["settings.device.setRemote"]!({ enabled: true, password: "long-enough-1" }, ctx)).rejects.toThrow("remote_not_allowed");
+  expect(unit.passwords).toBeUndefined();
+  unit.allowed = true;
+  await expect(handlers["settings.device.setRemote"]!({ enabled: true, password: "long-enough-1" }, ctx)).resolves.toMatchObject({ remote: true, hasPassword: true });
+  expect(unit.passwords).toEqual(["long-enough-1"]);
+});
+
+test("changing the password goes to the unit and keeps the switch as it was", async () => {
+  const unit: FakeUnit = { calls: [], status: { enabled: true, hasPassword: true } };
+  const ctx = context(tempDir(), unit);
+  const handlers = createHandlers(ctx);
+  await expect(handlers["settings.device.setPassword"]!({ password: "1234567" }, ctx)).rejects.toThrow("password_too_short");
+  await expect(handlers["settings.device.setPassword"]!({ password: "new-password-2" }, ctx)).resolves.toMatchObject({ remote: true, hasPassword: true });
+  expect(unit.passwords).toEqual(["new-password-2"]);
 });

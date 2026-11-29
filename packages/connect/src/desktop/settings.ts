@@ -32,9 +32,19 @@ export interface Orchestration { main: RoleModel; agents: AgentRole[]; web: stri
 export interface ModelOption { id: string; label: string; thinking: string[] }
 export interface AgentsView { models: ModelOption[]; layout: Orchestration; defaults: Orchestration }
 /** `settings.device.read` / `setRemote`, local-channel.md §6.2. */
-export interface DevicePayload { version: string; remote: boolean; hasPassword: boolean }
+export interface DevicePayload {
+  /** The core version: the cgscli this sidecar runs from. */
+  version: string;
+  remote: boolean;
+  hasPassword: boolean;
+  /** This device's mark for pairing: the table emoji of its key, with their names (ADR 0036). */
+  fingerprint: { emoji: string[]; zh: string[]; en: string[] };
+}
 
-interface UnitStatus { enabled?: unknown; hasPassword?: unknown }
+interface UnitStatus { enabled?: unknown; hasPassword?: unknown; fingerprint?: unknown }
+
+/** Same floor as `/connect password` in the terminal. */
+const MIN_PASSWORD = 8;
 
 /** The handler map the sidecar's registry picks up (`factoryOf` in sidecar.ts). */
 export function createHandlers(ctx: SidecarContext): CallHandlers {
@@ -52,6 +62,7 @@ export function createHandlers(ctx: SidecarContext): CallHandlers {
     "settings.agents.save": (params) => saveAgents(ctx, params),
     "settings.device.read": async () => devicePayload(ctx, await ctx.unit.call<UnitStatus>("status")),
     "settings.device.setRemote": (params) => setRemote(ctx, params),
+    "settings.device.setPassword": (params) => setPassword(ctx, params),
   };
 }
 
@@ -85,15 +96,44 @@ async function saveAgents(ctx: SidecarContext, params: unknown): Promise<Orchest
 }
 
 async function setRemote(ctx: SidecarContext, params: unknown): Promise<DevicePayload> {
-  const enabled = objectOf(params).enabled;
-  if (typeof enabled !== "boolean") throw new CallError("invalid_params");
-  // `password_required` / `remote_not_allowed` propagate as-is; the page shows the code and has no password control yet.
-  const status = await ctx.unit.call<UnitStatus>(enabled ? "enable" : "disable");
+  const { enabled, password } = objectOf(params);
+  if (typeof enabled !== "boolean" || (password !== undefined && typeof password !== "string")) throw new CallError("invalid_params");
+  if (!enabled) return devicePayload(ctx, await ctx.unit.call<UnitStatus>("disable"));
+  let status = await ctx.unit.call<UnitStatus>("status");
+  if (status.hasPassword !== true) {
+    // The first time: remote access needs a password, and the page asks for it only when the device has none.
+    if (password === undefined) throw new CallError("password_required");
+    checkPassword(password);
+    // Entitlement first, like `/connect on`: a password for an account that cannot use remote access would be pointless.
+    const entitlement = await ctx.unit.call<{ allowed?: unknown }>("entitlement");
+    if (entitlement?.allowed !== true) throw new CallError("remote_not_allowed");
+    await ctx.unit.call("setPassword", { password });
+  }
+  status = await ctx.unit.call<UnitStatus>("enable");
   return devicePayload(ctx, status);
 }
 
+/** Changing the password signs every authorized browser out (ADR 0036 section 5); the page says so before asking. */
+async function setPassword(ctx: SidecarContext, params: unknown): Promise<DevicePayload> {
+  const password = objectOf(params).password;
+  if (typeof password !== "string") throw new CallError("invalid_params");
+  checkPassword(password);
+  return devicePayload(ctx, await ctx.unit.call<UnitStatus>("setPassword", { password }));
+}
+
+function checkPassword(password: string): void {
+  if (password.length < MIN_PASSWORD) throw new CallError("password_too_short");
+}
+
 function devicePayload(ctx: SidecarContext, status: UnitStatus): DevicePayload {
-  return { version: ctx.state().cli, remote: status?.enabled === true, hasPassword: status?.hasPassword === true };
+  const mark = objectOf(status?.fingerprint);
+  const list = (value: unknown): string[] => (Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : []);
+  return {
+    version: ctx.state().cli,
+    remote: status?.enabled === true,
+    hasPassword: status?.hasPassword === true,
+    fingerprint: { emoji: list(mark.emoji), zh: list(mark.zh), en: list(mark.en) },
+  };
 }
 
 // ---- models -----------------------------------------------------------------------------------------------------
