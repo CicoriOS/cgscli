@@ -4,8 +4,8 @@
 //   "later"  settles 30 ms after it starts
 //   "hold"   stays busy (with a partial assistant message and a queue update) until `finish`
 //   "stream" stays busy on a tool that streams two previews until `finish` ends the call
-// Other commands: get_state, switch_session (refuses paths containing "refuse"), get_entries (fails for
-// since "bad"), set_thinking_level, ask (raises a confirm dialog), extension_ui_response (no reply, as omp),
+// Other commands: get_state, switch_session (refuses paths containing "refuse"), set_entries (what get_entries
+// returns from now on, with the leaf), get_entries (fails for since "bad"; counts its calls, see get_log), set_thinking_level, ask (raises a confirm dialog), extension_ui_response (no reply, as omp),
 // negotiate_protocol (switches later output to protocol v2), get_big (a response of `chars` two-byte characters: under v2
 // as rpc_chunk lines, under v1 the transport-limit error, as omp does), get_log (every command received so far), noise
 // (a non-JSON stdout line), crash (exits with code 3 at once).
@@ -22,6 +22,8 @@ let sessionFile: string | undefined;
 let thinking = "high";
 let active: Turn | undefined;
 let v2 = false;
+let entries: unknown[] = [];
+let leafId: string | undefined;
 
 const write = (frame: Record<string, unknown>): void => {
   fs.writeSync(1, `${JSON.stringify(frame)}\n`);
@@ -66,9 +68,13 @@ function handle(cmd: Cmd): void {
       sessionFile = file;
       return ok(cmd, { cancelled: false });
     }
+    case "set_entries":
+      entries = cmd.entries as unknown[];
+      leafId = cmd.leafId as string | undefined;
+      return ok(cmd);
     case "get_entries":
       if (cmd.since === "bad") return fail(cmd, "unknown_since");
-      return ok(cmd, { entries: [] });
+      return ok(cmd, { entries, ...(leafId === undefined ? {} : { leafId }) });
     case "get_log":
       return ok(cmd, { commands: received.slice() });
     case "set_thinking_level":

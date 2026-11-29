@@ -6,6 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { UNKNOWN_CHILD_REASON } from "../wire/index.ts";
 import { CHUNK_LINE_PREFIX, ChunkAssembler } from "./chunks.ts";
+import { type History, type HistoryEntry, indexHistory, pageOf } from "./history.ts";
 import { createStore, type Store } from "./store.ts";
 
 export type { Completion, SessionRow, Sessions, Store, Workspace } from "./store.ts";
@@ -143,6 +144,9 @@ interface Child {
   /** A running watch for the generated title (see watchTitle). */
   titleWatch?: Promise<void>;
   pending: Map<string, (response?: Frame) => void>;
+  /** The newest read of the whole session that a history page was cut from, and how many reads were started (ADR 0042). */
+  history?: { at: number; value: History };
+  historyReads: number;
 }
 
 class ApiError extends Error {
@@ -172,6 +176,8 @@ const SESSION_SELECTION: Record<string, true> = { new_session: true, switch_sess
 export const READ_ONLY_FRAMES: Record<string, true> = {
   get_state: true,
   get_entries: true,
+  // Answered by the host itself from a read of get_entries (ADR 0042): a page of the history, never forwarded to omp.
+  get_history_page: true,
   get_messages: true,
   get_session_stats: true,
   get_subagents: true,
@@ -324,6 +330,50 @@ export function createHost(opts: HostOptions): Host {
     child.status.title = await store.title(sessionPath).catch(() => undefined);
   }
 
+  /** What a page that just read the conversation needs besides its entries: the running state, the partial reply, dialogs and the queue. */
+  function bridgeSnapshot(child: Child): string {
+    const s = child.status;
+    return JSON.stringify({ type: "bridge_snapshot", ring: s.ring, level: s.level, partial: child.partial, toolUpdates: [...child.toolUpdates.values()], dialogs: [...child.dialogs.values()], queue: child.queue });
+  }
+
+  /** Reads the whole conversation from omp (a local pipe, nothing goes over the network) for history pages. */
+  async function readHistory(child: Child): Promise<History> {
+    const at = ++child.historyReads;
+    const data = (await rpc(child, "get_entries")) as { entries?: HistoryEntry[]; leafId?: string | null } | undefined;
+    if (!Array.isArray(data?.entries)) throw new Error("omp returned no entries");
+    const value = indexHistory(data.entries, data.leafId ?? null);
+    // Reads can finish out of order, and a read that finishes after the last stream left would only hold memory.
+    if (child.sockets.size > 0 && (!child.history || child.history.at < at)) child.history = { at, value };
+    return value;
+  }
+
+  /**
+   * ADR 0042: `get_history_page`. The newest page always reads the conversation again and replaces the cache; a page
+   * behind a cursor is cut from the last read, because the entries it needs are ancestors of the cursor and never change.
+   * A cursor the last read does not know is looked up once more before it is declared stale.
+   */
+  async function answerHistoryPage(socket: Socket, f: Record<string, unknown> & { id?: string }): Promise<void> {
+    const child = socket.child;
+    const reply = (body: Record<string, unknown>): void => {
+      if (sockets.get(socket.cid) === socket) socket.handlers.onFrame(socket.cid, JSON.stringify({ type: "response", command: "get_history_page", id: f.id, ...body }));
+    };
+    if (f.before !== undefined && typeof f.before !== "string") return reply({ success: false, error: "before must be a string" });
+    const request = {
+      ...(typeof f.before === "string" ? { before: f.before } : {}),
+      ...(typeof f.turns === "number" ? { turns: f.turns } : {}),
+      ...(typeof f.maxBytes === "number" ? { maxBytes: f.maxBytes } : {}),
+    };
+    try {
+      let page = request.before !== undefined && child.history ? pageOf(child.history.value, request) : null;
+      page ??= pageOf(await readHistory(child), request);
+      if (!page) return reply({ success: false, error: "stale_cursor", code: "stale_cursor" });
+      if (f.bridgeSnapshot === true && request.before === undefined && sockets.get(socket.cid) === socket) socket.handlers.onFrame(socket.cid, bridgeSnapshot(child));
+      reply({ success: true, data: page });
+    } catch (e) {
+      reply({ success: false, error: e instanceof Error ? e.message : String(e) });
+    }
+  }
+
   function publish(child: Child, line: string): void {
     let f: Frame;
     try {
@@ -400,6 +450,7 @@ export function createHost(opts: HostOptions): Host {
           if (child.rebinding === rebinding) child.rebinding = undefined;
         });
         child.queue = undefined;
+        child.history = undefined;
       }
       if (f.id && child.admission.delete(f.id)) child.idleSince = Date.now();
       const internal = f.id && child.pending.get(f.id);
@@ -412,10 +463,7 @@ export function createHost(opts: HostOptions): Host {
       if (f.type === "response" && f.id !== undefined && f.id === socket.snapshotId) {
         socket.snapshotId = undefined;
         if (f.success) {
-          socket.handlers.onFrame(
-            socket.cid,
-            JSON.stringify({ type: "bridge_snapshot", ring: s.ring, level: s.level, partial: child.partial, toolUpdates: [...child.toolUpdates.values()], dialogs: [...child.dialogs.values()], queue: child.queue }),
-          );
+          socket.handlers.onFrame(socket.cid, bridgeSnapshot(child));
         }
       }
       socket.handlers.onFrame(socket.cid, line);
@@ -460,6 +508,7 @@ export function createHost(opts: HostOptions): Host {
       toolUpdates: new Map(),
       admission: new Set(),
       pending: new Map(),
+      historyReads: 0,
       status: { id: crypto.randomUUID(), cwd, ring: "idle", level: "high", updatedAt: Date.now(), unseen: false },
     };
     children.set(child.status.id, child);
@@ -663,6 +712,10 @@ export function createHost(opts: HostOptions): Host {
         socket.handlers.onFrame(cid, JSON.stringify({ type: "response", command: f.type, id: f.id, success: false, error: "Use /api/children to open a session" }));
         return;
       }
+      if (f.type === "get_history_page") {
+        void answerHistoryPage(socket, f);
+        return;
+      }
       if (f.bridgeSnapshot && (f.type === "get_entries" || f.type === "get_messages")) socket.snapshotId = f.id;
       delete f.bridgeSnapshot;
       if (f.type === "extension_ui_response" && f.id) child.dialogs.delete(f.id);
@@ -681,7 +734,10 @@ export function createHost(opts: HostOptions): Host {
       const socket = sockets.get(cid);
       if (!socket) return;
       sockets.delete(cid);
-      if (socket.child.sockets.delete(cid) && socket.child.sockets.size === 0) socket.child.idleSince = Date.now();
+      if (socket.child.sockets.delete(cid) && socket.child.sockets.size === 0) {
+        socket.child.idleSince = Date.now();
+        socket.child.history = undefined;
+      }
       // Rule 4: the conversation is free again. The streams that stay keep watching and may claim it by writing.
       if (socket.child.controller?.cid === cid) {
         socket.child.controller = undefined;
