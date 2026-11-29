@@ -12,6 +12,8 @@ import { proxyFor } from "./proxy.ts";
 export const CONTROL_PREFIX = "/_cgs-agent/";
 const MAX_REQUEST_BODY = 64 << 20;
 const RELAY_ATTEMPTS = 3;
+/** Handshakes in a row a socket node may fail before its health is tested (see `socket`). */
+const SOCKET_FAILURES = 3;
 const HOP = ["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade"];
 
 export interface RouterOptions {
@@ -39,7 +41,12 @@ export interface RouterOptions {
   env?: NodeJS.ProcessEnv;
   /** How long a better-ranked candidate may still answer once a lower-ranked one has passed Bootstrap (default 3000 ms). */
   patienceMs?: number;
+  /** Test seam: how a WebSocket is opened (default `new WebSocket`). */
+  webSocket?: (url: string, init: SocketInit) => WebSocket;
 }
+
+/** The options Bun's WebSocket takes that the Router sets: headers, an http(s) proxy, or the name to verify when it connects to a pinned IP. */
+export interface SocketInit { headers: Record<string, string>; proxy?: string; tls?: { serverName: string } }
 
 export interface ControlStatus extends RouterStatus { tunnel_configured: boolean; config_version?: number }
 export interface RouterImpl extends Router {
@@ -51,6 +58,14 @@ export interface RouterImpl extends Router {
   ready(): Promise<void>;
   /** Origin currently used for direct requests. */
   upstream(): string;
+  /**
+   * Opens a WebSocket to `path` on the API server (the device relay; ADR 0036 section 4). It leaves like every request does: through the
+   * proxy the environment names, or to the Cloudflare IP the Router pinned. The tunnel cannot carry it (it strips `Upgrade`), so only the
+   * direct route applies, and the socket is sticky: it keeps using the node it first used (the relay's presence lives in one server
+   * instance, so moving on a hiccup would hide the device). The node changes only when it is unhealthy: `SOCKET_FAILURES` handshakes in
+   * a row fail and the node then fails Bootstrap's own health test. A connection that was open and drops does not count.
+   */
+  socket(path: string, headers: Record<string, string>): Promise<WebSocket>;
 }
 
 const idempotent = (m: string) => m === "GET" || m === "HEAD" || m === "OPTIONS";
@@ -78,7 +93,7 @@ export function createRouter(o: RouterOptions): RouterImpl {
     const proxy = proxyFor(new URL(r.url), env);
     return proxy ? fetch(r, { proxy } as RequestInit) : fetch(r);
   });
-  let pin: { host: string; fetch: (r: Request) => Promise<Response> } | null = null;
+  let pin: { host: string; ip: string; fetch: (r: Request) => Promise<Response> } | null = null;
   const direct = (r: Request) => (pin && new URL(r.url).host === pin.host ? pin.fetch(r) : plainDirect(r));
   const sticky = o.stickyMs ?? 10 * 60_000;
   const probeEvery = o.probeEveryMs ?? 60_000;
@@ -190,9 +205,9 @@ export function createRouter(o: RouterOptions): RouterImpl {
     selecting = run();
   }
 
-  async function directHealthy(): Promise<boolean> {
+  async function directHealthy(node: URL = up): Promise<boolean> {
     try {
-      const r = await direct(new Request(new URL(HEALTH_PATH, up), { signal: AbortSignal.timeout(5000) }));
+      const r = await direct(new Request(new URL(HEALTH_PATH, node), { signal: AbortSignal.timeout(5000) }));
       await r.arrayBuffer();
       return r.status < 300 && !!r.headers.get(ORIGIN_HEADER);
     } catch { return false; }
@@ -342,7 +357,7 @@ export function createRouter(o: RouterOptions): RouterImpl {
     const per = await Promise.all(hosts.map(async (h) => ({ h, best: (await preferIps(h, cf!, { probe: o.cloudflareHooks?.probe, ranges: cidrs, log }))[0] })));
     const win = per.filter((x) => x.best).sort((a, b) => a.best!.ms - b.best!.ms)[0];
     if (!win) return null;
-    pin = { host: candidates.find((c) => c.hostname === win.h)!.host, fetch: (o.cloudflareHooks?.pinned ?? pinnedFetch)(win.h, win.best!.ip) };
+    pin = { host: candidates.find((c) => c.hostname === win.h)!.host, ip: win.best!.ip, fetch: (o.cloudflareHooks?.pinned ?? pinnedFetch)(win.h, win.best!.ip) };
     log(`cloudflare: ${win.h} via ${win.best!.ip}`);
     return candidates.find((c) => c.hostname === win.h)!;
   }
@@ -359,10 +374,46 @@ export function createRouter(o: RouterOptions): RouterImpl {
   }
   const firstBoot = rebootstrap();
 
+  // The node sockets use. It is chosen once and does not follow `up` around (HTTP may move on a CDN hiccup; presence may not).
+  let socketNode: URL | null = null;
+  let handshakeFailures = 0;
+
+  async function socketFailed(node: URL): Promise<void> {
+    if (socketNode !== node || ++handshakeFailures < SOCKET_FAILURES) return;
+    handshakeFailures = 0;
+    // The node still answers the health test: whatever refuses sockets is not the node going away, so the device stays where it is.
+    if (await directHealthy(node)) return;
+    await rebootstrap();
+    if (socketNode === node && up.origin !== node.origin) {
+      log(`socket node ${node.host} unhealthy; moving to ${up.host}`);
+      socketNode = up;
+    }
+  }
+
+  async function socket(path: string, headers: Record<string, string>): Promise<WebSocket> {
+    await firstBoot;
+    const node = (socketNode ??= up);
+    const scheme = node.protocol === "https:" ? "wss:" : "ws:";
+    // A pinned Cloudflare IP is dialled by address; the certificate is still verified against the host's own name (checked on Bun 1.4).
+    const ip = pin && pin.host === node.host ? pin.ip : undefined;
+    const proxy = ip ? undefined : proxyFor(new URL(`${scheme}//${node.host}`), env);
+    const url = `${scheme}//${ip ? (ip.includes(":") ? `[${ip}]` : ip) : node.host}${path}`;
+    const init: SocketInit = ip ? { headers: { ...headers, Host: node.host }, tls: { serverName: node.hostname } } : { headers, ...(proxy ? { proxy } : {}) };
+    const ws = (o.webSocket ?? ((u, i) => new WebSocket(u, i as unknown as string[])))(url, init);
+    let opened = false;
+    let counted = false;
+    ws.addEventListener("open", () => { opened = true; if (socketNode === node) handshakeFailures = 0; });
+    const refused = () => { if (!opened && !counted) { counted = true; void socketFailed(node); } };
+    ws.addEventListener("error", refused);
+    ws.addEventListener("close", refused);
+    return ws;
+  }
+
   return {
     fetch: routedFetch,
     ready: () => firstBoot,
     upstream: () => up.origin,
+    socket,
     status,
     controlStatus,
     subscribe(cb) { subs.add(cb); return () => { subs.delete(cb); }; },

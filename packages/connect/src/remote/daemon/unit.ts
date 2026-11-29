@@ -32,8 +32,6 @@ export interface Configure {
   /** The omp command for a session: `[cgs, "--mode", "rpc-ui"]`. */
   command: string[];
   env: Record<string, string>;
-  /** Proxy for the relay WebSocket, when the network needs one. */
-  proxy?: string;
 }
 
 /** The parts of the live-terminal registry the unit uses. Tests inject a stub; `LiveRegistry` implements it. */
@@ -62,7 +60,7 @@ export interface Link {
 export interface UnitDeps {
   file: string;
   createHost(options: HostOptions): Host;
-  createLink(account: RelayAccount & { proxy?: string }, callbacks: RelayCallbacks): Link;
+  createLink(account: RelayAccount, callbacks: RelayCallbacks): Link;
   api(account: RelayAccount, enabled?: boolean): Promise<{ allowed: boolean; enabled: boolean }>;
   createVerifier(password: string): Promise<PasswordVerifier>;
   now(): number;
@@ -83,8 +81,9 @@ export function defaultDeps(file: string): UnitDeps {
   return {
     file,
     createHost: createHost,
-    createLink: (account, callbacks) => new DeviceRelay(account, callbacks),
-    api: (account, enabled) => remoteApi(account, enabled, (request) => trafficFor().fetch(request)),
+    // Everything that goes to the server leaves through the Router, the relay socket included (it keeps one node; router/index.ts `socket`).
+    createLink: (account, callbacks) => new DeviceRelay(account, callbacks, (path, headers) => trafficFor().router().socket(path, headers)),
+    api: (account, enabled) => remoteApi(account, (request) => trafficFor().fetch(request), enabled),
     createVerifier: createPasswordVerifier,
     now: Date.now,
     yieldTimeoutMs: 5_000,
@@ -162,7 +161,7 @@ export class RemoteUnit {
   }
 
   async configure(cfg: Configure): Promise<UnitStatus> {
-    const changed = !this.#cfg || this.#cfg.baseUrl !== cfg.baseUrl || this.#cfg.clientSecret !== cfg.clientSecret || this.#cfg.proxy !== cfg.proxy;
+    const changed = !this.#cfg || this.#cfg.baseUrl !== cfg.baseUrl || this.#cfg.clientSecret !== cfg.clientSecret;
     this.#cfg = cfg;
     if (changed) {
       this.#refused = null;
@@ -312,7 +311,7 @@ export class RemoteUnit {
 
   #account(): RelayAccount {
     if (!this.#cfg) throw new Error("not_configured");
-    return { baseUrl: this.#cfg.baseUrl, clientSecret: this.#cfg.clientSecret, ...(this.#cfg.proxy ? { proxy: this.#cfg.proxy } : {}) };
+    return { baseUrl: this.#cfg.baseUrl, clientSecret: this.#cfg.clientSecret };
   }
 
   /** The session host is created on first use: a device nobody connects to never spawns an omp child. */
@@ -449,7 +448,7 @@ export class RemoteUnit {
     if (this.#link) return;
     const cfg = this.#cfg!;
     const link = this.#deps.createLink(
-      { baseUrl: cfg.baseUrl, clientSecret: cfg.clientSecret, proxy: cfg.proxy },
+      { baseUrl: cfg.baseUrl, clientSecret: cfg.clientSecret },
       {
         open: (sid) => this.#sessions.open(sid),
         data: (sid, bytes) => this.#sessions.data(sid, bytes),

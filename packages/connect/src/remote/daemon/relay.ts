@@ -6,9 +6,10 @@ import { ENVELOPE_VERSION, parseEnvelope, type CtlBody } from "../envelope.ts";
 export interface RelayAccount {
   baseUrl: string;
   clientSecret: string;
-  /** http(s) proxy for the relay WebSocket and the API calls, when the network needs one. */
-  proxy?: string;
 }
+
+/** How the relay socket is opened: through the Router, which picks the node and the route (ADR 0036 section 4; remote.md). */
+export type Connect = (path: string, headers: Record<string, string>) => Promise<WebSocket>;
 
 export interface RelayCallbacks {
   open(sid: string): void;
@@ -51,9 +52,9 @@ function bearer(clientSecret: string): string {
 }
 
 export class DeviceRelay {
-  readonly #url: string;
+  readonly #path: string;
   readonly #auth: string;
-  readonly #proxy: string | undefined;
+  readonly #connect: Connect;
   readonly #cb: RelayCallbacks;
   #ws: WebSocket | null = null;
   // Bumped for every new socket and every invalidation. Handlers of any other socket see a mismatch and do nothing.
@@ -64,12 +65,10 @@ export class DeviceRelay {
   // Live sessions: sid -> next outbound seq. Each sender numbers its own frames per sid; ctl and data share the counter.
   readonly #sessions = new Map<string, number>();
 
-  constructor(account: RelayAccount, callbacks: RelayCallbacks) {
-    const u = endpoint(account.baseUrl, "/relay");
-    u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
-    this.#url = u.href;
+  constructor(account: RelayAccount, callbacks: RelayCallbacks, connect: Connect) {
+    this.#path = endpoint(account.baseUrl, "/relay").pathname;
     this.#auth = bearer(account.clientSecret);
-    this.#proxy = account.proxy;
+    this.#connect = connect;
     this.#cb = callbacks;
   }
 
@@ -80,7 +79,7 @@ export class DeviceRelay {
   start(): void {
     if (this.#running) return;
     this.#running = true;
-    this.#connect();
+    this.#dial();
   }
 
   // Ends the link for good: live sessions are closed (ctl close sent, callbacks fired), no reconnect is scheduled, and
@@ -124,18 +123,24 @@ export class DeviceRelay {
     }
   }
 
-  #connect(): void {
+  #dial(): void {
     const gen = ++this.#gen;
-    const ws = new WebSocket(this.#url, { headers: { Authorization: this.#auth }, ...(this.#proxy ? { proxy: this.#proxy } : {}) });
-    this.#ws = ws;
-    ws.onopen = () => {
-      if (gen === this.#gen) this.#attempt = 0;
-    };
-    ws.onmessage = (e) => {
-      if (gen === this.#gen) this.#receive(e.data);
-    };
-    ws.onerror = () => this.#lost(gen, CLOSE_ABNORMAL);
-    ws.onclose = (e) => this.#lost(gen, e.code);
+    this.#connect(this.#path, { Authorization: this.#auth }).then(
+      (ws) => {
+        // Stopped, or another dial began, while the Router was still choosing the node.
+        if (gen !== this.#gen) return void ws.close();
+        this.#ws = ws;
+        ws.onopen = () => {
+          if (gen === this.#gen) this.#attempt = 0;
+        };
+        ws.onmessage = (e) => {
+          if (gen === this.#gen) this.#receive(e.data);
+        };
+        ws.onerror = () => this.#lost(gen, CLOSE_ABNORMAL);
+        ws.onclose = (e) => this.#lost(gen, e.code);
+      },
+      () => this.#lost(gen, CLOSE_ABNORMAL),
+    );
   }
 
   // Called once per socket: the first of error/close wins, the other is stale and ignored.
@@ -154,7 +159,7 @@ export class DeviceRelay {
     const delay = reconnectDelayMs(this.#attempt++);
     this.#timer = setTimeout(() => {
       this.#timer = null;
-      if (this.#running) this.#connect();
+      if (this.#running) this.#dial();
     }, delay);
   }
 
@@ -200,9 +205,9 @@ export class DeviceRelay {
 // Redirects are not followed, so the credential never leaves the origin it was sent to.
 export async function remoteApi(
   account: RelayAccount,
+  /** How the request leaves: the Router, so a network that cannot reach the credential's origin still gets through. */
+  send: (request: Request) => Promise<Response>,
   enabled?: boolean,
-  /** How the request leaves; the desktop passes its Router so a network that cannot reach the credential's origin still gets through. */
-  send: (request: Request) => Promise<Response> = fetch,
 ): Promise<{ allowed: boolean; enabled: boolean }> {
   const url = endpoint(account.baseUrl, "/api/device/remote");
   const body = enabled === undefined ? undefined : JSON.stringify({ enabled });
@@ -210,15 +215,7 @@ export async function remoteApi(
   if (body !== undefined) headers["Content-Type"] = "application/json";
   let res: Response;
   try {
-    const init = {
-      method: body === undefined ? "GET" : "PUT",
-      headers,
-      body,
-      redirect: "manual" as const,
-      signal: AbortSignal.timeout(REMOTE_API_TIMEOUT_MS),
-      ...(account.proxy ? { proxy: account.proxy } : {}),
-    };
-    res = send === fetch ? await fetch(url, init) : await send(new Request(url, init));
+    res = await send(new Request(url, { method: body === undefined ? "GET" : "PUT", headers, body, redirect: "manual", signal: AbortSignal.timeout(REMOTE_API_TIMEOUT_MS) }));
   } catch {
     throw new Error("remote_api_unreachable");
   }

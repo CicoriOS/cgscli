@@ -2,7 +2,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { proxyFor } from "@cgscli/connect";
 import { LIVE_BUSY_LINE, LIVE_READY_LINE, REMOTE_ATTACHED_LINE, REMOTE_DETACHED_LINE, RPC_INPUT_PREFIX, REFUSE_PREFIX, TAKEN_OVER_LINE, YIELD_PREFIX } from "../../packages/connect/src/remote/daemon/live.ts";
 import { readAccount, type Account } from "./account.ts";
 
@@ -351,7 +350,6 @@ export function createConnect(o: ConnectOptions): Connect {
     unit ??= open(file).catch((e) => { unit = undefined; throw e; });
     const port = await unit;
     const baseUrl = o.origin ? await o.origin() : a.baseUrl;
-    const proxy = proxyFor(new URL(baseUrl), env);
     const childEnv: Record<string, string> = {};
     for (const [k, v] of Object.entries(env)) if (v !== undefined) childEnv[k] = v;
     await port.call("configure", {
@@ -361,7 +359,6 @@ export function createConnect(o: ConnectOptions): Connect {
       agentDir: o.agentDir,
       command: [...(o.execPath !== undefined ? [o.execPath] : selfCommand()), "--mode", "rpc-ui", ...inheritedArgs(o.argv ?? process.argv)],
       env: childEnv,
-      ...(proxy ? { proxy } : {}),
     });
     return port;
   }

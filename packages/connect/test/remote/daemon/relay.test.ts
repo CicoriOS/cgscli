@@ -1,8 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
-import { DeviceRelay, reconnectDelayMs, remoteApi, type RelayCallbacks } from "../../../src/remote/daemon/relay.ts";
+import { type Connect, DeviceRelay, reconnectDelayMs, remoteApi, type RelayCallbacks } from "../../../src/remote/daemon/relay.ts";
 import { parseEnvelope } from "../../../src/remote/envelope.ts";
 
 // ---- helpers -----------------------------------------------------------------------------------------------------------
+
+/** The Router stands between the relay and the server in production; these tests talk to a local server, so the "route" is the plain request. */
+const send = (request: Request): Promise<Response> => fetch(request);
+const direct = (baseUrl: string): Connect => async (path, headers) => new WebSocket(`${baseUrl.replace(/^http/, "ws")}${path}`, { headers });
 
 const cleanups: Array<{ stop(): void }> = [];
 afterEach(() => {
@@ -39,7 +43,7 @@ function callbacks() {
 
 function device(baseUrl: string, clientSecret = "s3cret") {
   const { cb, ev } = callbacks();
-  const dev = track(new DeviceRelay({ baseUrl, clientSecret }, cb));
+  const dev = track(new DeviceRelay({ baseUrl, clientSecret }, cb, direct(baseUrl)));
   return { dev, ev };
 }
 
@@ -116,7 +120,7 @@ function startHttp(handle: (req: Request) => Response): { baseUrl: string; reque
 
 test("constructor accepts https and loopback http, refuses other http, URL credentials, and an empty secret", () => {
   const { cb } = callbacks();
-  const make = (baseUrl: string, clientSecret = "s") => () => track(new DeviceRelay({ baseUrl, clientSecret }, cb));
+  const make = (baseUrl: string, clientSecret = "s") => () => track(new DeviceRelay({ baseUrl, clientSecret }, cb, direct(baseUrl)));
   expect(make("https://cgs.example")).not.toThrow();
   expect(make("http://localhost:3000")).not.toThrow();
   expect(make("http://127.0.0.1:3000")).not.toThrow();
@@ -257,32 +261,13 @@ test("a redirect on /relay is not followed, so the Bearer credential never reach
 
 test("remoteApi GET reads {allowed, enabled} with a Bearer credential", async () => {
   const http = startHttp(() => Response.json({ success: true, data: { allowed: true, enabled: false } }));
-  expect(await remoteApi({ baseUrl: http.baseUrl, clientSecret: "s3cret" })).toEqual({ allowed: true, enabled: false });
+  expect(await remoteApi({ baseUrl: http.baseUrl, clientSecret: "s3cret" }, send)).toEqual({ allowed: true, enabled: false });
   expect(http.requests).toEqual([{ method: "GET", path: "/api/device/remote", auth: "Bearer s3cret", contentType: null, body: "" }]);
-});
-
-test("remoteApi sends its request through the account's proxy", async () => {
-  // An http proxy receives the request with the absolute target URL; the origin itself is never contacted.
-  const seen: { url: string; auth: string | null }[] = [];
-  const proxy = Bun.serve({
-    port: 0,
-    fetch(req) {
-      seen.push({ url: req.url, auth: req.headers.get("authorization") });
-      return Response.json({ success: true, data: { allowed: true, enabled: true } });
-    },
-  });
-  try {
-    const r = await remoteApi({ baseUrl: "http://localhost:9", clientSecret: "s3cret", proxy: `http://127.0.0.1:${proxy.port}` });
-    expect(r).toEqual({ allowed: true, enabled: true });
-    expect(seen).toEqual([{ url: "http://localhost:9/api/device/remote", auth: "Bearer s3cret" }]);
-  } finally {
-    proxy.stop(true);
-  }
 });
 
 test("remoteApi PUT sends {enabled} as JSON and returns the new state", async () => {
   const http = startHttp(() => Response.json({ success: true, data: { allowed: true, enabled: true } }));
-  expect(await remoteApi({ baseUrl: http.baseUrl, clientSecret: "s3cret" }, true)).toEqual({ allowed: true, enabled: true });
+  expect(await remoteApi({ baseUrl: http.baseUrl, clientSecret: "s3cret" }, send, true)).toEqual({ allowed: true, enabled: true });
   expect(http.requests).toEqual([
     { method: "PUT", path: "/api/device/remote", auth: "Bearer s3cret", contentType: "application/json", body: '{"enabled":true}' },
   ]);
@@ -290,26 +275,26 @@ test("remoteApi PUT sends {enabled} as JSON and returns the new state", async ()
 
 test("remoteApi maps 403 remote_not_allowed to the fixed error", async () => {
   const http = startHttp(() => new Response(JSON.stringify({ error: "remote_not_allowed" }), { status: 403, headers: { "content-type": "application/json" } }));
-  await expect(remoteApi({ baseUrl: http.baseUrl, clientSecret: "s3cret" })).rejects.toThrow(/^remote_not_allowed$/);
+  await expect(remoteApi({ baseUrl: http.baseUrl, clientSecret: "s3cret" }, send)).rejects.toThrow(/^remote_not_allowed$/);
 });
 
 test("remoteApi does not follow redirects and reports a sanitized error", async () => {
   const target = startHttp(() => Response.json({ success: true, data: { allowed: true, enabled: true } }));
   const redirector = startHttp(() => new Response(null, { status: 302, headers: { location: `${target.baseUrl}/api/device/remote` } }));
-  await expect(remoteApi({ baseUrl: redirector.baseUrl, clientSecret: "s3cret" })).rejects.toThrow(/^remote_api_http_302$/);
+  await expect(remoteApi({ baseUrl: redirector.baseUrl, clientSecret: "s3cret" }, send)).rejects.toThrow(/^remote_api_http_302$/);
   expect(target.requests).toEqual([]);
 
   const failing = startHttp(() => new Response("upstream says Bearer s3cret", { status: 500 }));
-  const err: unknown = await remoteApi({ baseUrl: failing.baseUrl, clientSecret: "s3cret" }).catch((e: unknown) => e);
+  const err: unknown = await remoteApi({ baseUrl: failing.baseUrl, clientSecret: "s3cret" }, send).catch((e: unknown) => e);
   expect(err).toBeInstanceOf(Error);
   expect((err as Error).message).toBe("remote_api_http_500");
 });
 
 test("remoteApi rejects a malformed body and refuses insecure base URLs without sending anything", async () => {
   const bad = startHttp(() => Response.json({ success: true, data: { allowed: "yes" } }));
-  await expect(remoteApi({ baseUrl: bad.baseUrl, clientSecret: "s3cret" })).rejects.toThrow(/^remote_api_bad_response$/);
+  await expect(remoteApi({ baseUrl: bad.baseUrl, clientSecret: "s3cret" }, send)).rejects.toThrow(/^remote_api_bad_response$/);
 
-  await expect(remoteApi({ baseUrl: "http://cgs.example", clientSecret: "s3cret" })).rejects.toThrow(/^relay_url_insecure$/);
+  await expect(remoteApi({ baseUrl: "http://cgs.example", clientSecret: "s3cret" }, send)).rejects.toThrow(/^relay_url_insecure$/);
 });
 
 test("remoteApi sends through the supplied transport instead of the global fetch", async () => {
@@ -318,7 +303,7 @@ test("remoteApi sends through the supplied transport instead of the global fetch
     seen.push(request);
     return new Response(JSON.stringify({ success: true, data: { allowed: true, enabled: true } }));
   };
-  const state = await remoteApi({ baseUrl: "https://logical.invalid", clientSecret: "s3cret" }, true, send);
+  const state = await remoteApi({ baseUrl: "https://logical.invalid", clientSecret: "s3cret" }, send, true);
   expect(state).toEqual({ allowed: true, enabled: true });
   expect(seen).toHaveLength(1);
   expect(seen[0]!.method).toBe("PUT");

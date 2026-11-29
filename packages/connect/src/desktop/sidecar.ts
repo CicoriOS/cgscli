@@ -9,7 +9,6 @@ import { fileURLToPath } from "node:url";
 import { applyCredentialEnv, applyCurrencyEnv, readAccount, type Account } from "../account.ts";
 import { applyDefaultLayout, resolveAgentDir } from "../agent-config.ts";
 import { remoteStateFile } from "../remote/daemon/store.ts";
-import { proxyFor } from "../router/proxy.ts";
 import { createCalls, errorCode, type CallHandlerFactory, type CallHandlers, type CallRegistry } from "./calls.ts";
 import { trafficFor } from "./traffic.ts";
 import { SIDECAR_PROTOCOL, type SidecarContext, type State, type TunnelPort, type UnitPort } from "./context.ts";
@@ -343,7 +342,6 @@ class Sidecar {
       this.#setState({ phase: "signed-out", protocol: SIDECAR_PROTOCOL, cli: this.#state.cli });
       return;
     }
-    const proxy = proxyFor(new URL(account.baseUrl), this.#env);
     await port.call("configure", {
       baseUrl: account.baseUrl,
       clientSecret: account.clientSecret,
@@ -351,7 +349,6 @@ class Sidecar {
       agentDir: this.#agentDir,
       command: sessionCommand(this.#argv),
       env: childEnv(account, this.#env),
-      ...(proxy ? { proxy } : {}),
     });
     this.#setState({ phase: "ready", protocol: SIDECAR_PROTOCOL, cli: this.#state.cli });
     // An account signed in before the desktop applied the layout (or while the server could not be reached) still has none:

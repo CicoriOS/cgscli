@@ -39,7 +39,6 @@ function configureFrom(params: unknown): Configure {
     agentDir: text(p, "agentDir"),
     command,
     env,
-    ...(typeof p.proxy === "string" && p.proxy ? { proxy: p.proxy } : {}),
   };
 }
 
