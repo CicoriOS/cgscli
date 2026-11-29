@@ -126,6 +126,17 @@ test("a fork's copied entries are counted once", async () => {
   expect(report.entries).toHaveLength(1);
 });
 
+test("a record without a model is left out, never shown under a placeholder name", async () => {
+  const agentDir = tempDir();
+  sessionFile(agentDir, "2026-11-20_a.jsonl", [
+    JSON.stringify(header("/w/one")),
+    JSON.stringify(assistant("e1", "2026-11-20T10:00:00.000Z", "", { input: 100, output: 10 })),
+    JSON.stringify({ type: "model_usage", id: "e2", timestamp: "2026-11-20T10:01:00.000Z", usage: { input: 5, output: 5 } }),
+  ]);
+  const report = await collectUsage(agentDir, { pricing: PRICING, yield: async () => {} });
+  expect(report.entries).toEqual([]);
+});
+
 test("an unchanged file is served from the parse cache", async () => {
   const agentDir = tempDir();
   const file = sessionFile(agentDir, "2026-11-20_a.jsonl", [

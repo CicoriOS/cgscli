@@ -49,7 +49,7 @@ export interface UsageOptions {
 }
 
 /** Bump when the parse changes shape; an old cache is then ignored instead of shown wrong. */
-const CACHE_VERSION = 1;
+const CACHE_VERSION = 2;
 const MAX_ENTRIES = 20_000;
 const MAX_FILE_ENTRIES = 2_000;
 const MAX_AGE_DAYS = 400;
@@ -268,7 +268,9 @@ function rawUsage(record: Record<string, unknown>, usage: unknown, model: unknow
   const at = typeof record.timestamp === "string" ? Date.parse(record.timestamp) : Number.NaN;
   if (!Number.isFinite(at)) return null;
   const id = typeof record.id === "string" && record.id ? record.id : undefined;
-  const name = typeof model === "string" && model.trim() ? model.trim() : "unknown";
+  // A record that names no model cannot be attributed to one: it is left out, not shown under a made-up name.
+  if (typeof model !== "string" || !model.trim()) return null;
+  const name = model.trim();
   return { ...(id === undefined ? {} : { id }), at, model: name, input, cacheRead, output, cacheWrite };
 }
 
