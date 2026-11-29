@@ -1,6 +1,12 @@
 cgscli
 Copyright (c) cgscli contributors. Licensed under AGPL-3.0-only (LICENSE); patches/ under MIT (patches/LICENSE).
 
+Additional terms under section 7(b) of the GNU Affero General Public License v3 (the parts not under MIT)
+Any distribution of this work, or of a work based on it, in source or object form, must preserve the attribution
+"Cicori Good Service" together with its website, https://ai.cicori.com, in the legal notices the work displays or
+ships (this NOTICE and the README). You may not remove or alter them, and may not suggest that the original authors
+endorse a modified version. The MIT-licensed patches/ are governed by patches/LICENSE alone.
+
 Third-party notices
 - omp (can1357/oh-my-pi), MIT: not included; fetched at the commit pinned in omp.lock.json and patched with patches/.
 - @noble/curves, @noble/hashes, @noble/ciphers (Paul Miller), MIT: used for Ed25519, X25519, BLAKE2s, ChaCha20-Poly1305.
@@ -9,5 +15,4 @@ Third-party notices
 - ompweb (kahme247/ompweb, MIT, (c) agegr): interaction reference only, no code included.
 
 Bundled components (Chromium, LLVM, cmake, ninja, Git for Windows) are downloaded unmodified; their licenses and
-source-availability statements are listed in THIRD_PARTY.md once components.lock has entries. Facts about those
-licenses are still unverified (see legal/LICENSING.md in the docs repository).
+source-availability statements are listed in THIRD_PARTY.md once components.lock has entries.

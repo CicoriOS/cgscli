@@ -1,44 +1,48 @@
 # cgscli
 
-**cgscli is the omp we distribute** (a CGS build of omp with patches and pre-installed extensions, ADR 0012), not a separate program. This repo holds the extension, patches, build/sync scripts, and the optional `cgsconnect` library. Design documents: `../cgs-client-docs` (the source of truth; if code and docs disagree, fix the docs first).
+本项目为 **Cicori Open Source** 项目。
 
-The RPC web prototype has been retired. The web client now lives on `ompweb-desktop`'s `next` branch, with the local RPC bridge in [`bridge/`](https://github.com/CicoriOS/cgs-desktop/tree/next/bridge).
+cgscli 是 Cicori Good Service的命令行客户端，也是 [CGS Desktop](https://github.com/CicoriOS/cgs-desktop) 在本机运行对话与工具的核心。它基于 [Oh-My-Pi](https://github.com/can1357/oh-my-pi)(omp)——**cgscli 就是我们发行的 omp**:一个打了补丁、预装了 CGS 扩展的构建。
 
-| Path | What |
-|---|---|
-| `packages/wire` | Message contract (`Duplex`, hello/welcome, message families), TSP APC framing, replay buffer |
-| `packages/connect` | cgsconnect: profile/isolation, pty + TSP host, sessions, protocol server, `router/` (API direct-first + relay tunnel), `providers/` (channels, manifest, session identity epoch, local proxy), `remote/` (E2E relay link) |
-| `plugin/omp-extension` | Pre-installed omp extension: CGS login provider (`/login`), subscription channels from cgsconnect's manifest |
-| `patches/` | Patch series for omp (MIT, see `patches/LICENSE`): `0001` P4 branding (CGS logo and wordmark, `CHANGELOG.cgs.md`, update gate); `0002` P6 lists the `cgs` login first; `0003` P7 yuan prices for `cgs-*` models, no omp-side cost for them (the relay bills), the `cny` usage unit, and "Cicori Good Service" as the provider name; `0004` P8 `cgs-*` channels take their vendor's request style (ADR 0021); `0005` P10 lets the extension guide unknown-tool errors using the request's wire declarations (ADR 0023); `0006` P9 channels switch their session identity at run time (ADR 0022). P5 (Linux shell build) was dropped at v19.2.1: upstream fixed it |
-| `scripts/` | `fetch-omp`, `replay-patches` (`git am --3way`), `patch-limits`, `update-check` |
-| `omp.lock.json` | Pinned omp commit |
+## 安装与使用
 
+需要 [Bun](https://bun.sh)。
+
+```sh
+bun add -g @cicori/cgs
+cgs
 ```
+
+进入后输入 `/login`,选择 CGS,用设备流程登录。登录后即可使用 Cicori AI 网关提供的各家模型。
+
+桌面版会自动安装并管理这份核心,通常不需要手动安装。
+
+## 这个仓库里有什么
+
+| 路径 | 内容 |
+|---|---|
+| `packages/wire` | 消息契约(`Duplex`、hello/welcome、各消息族)、TSP 的 APC 分帧、重放缓冲 |
+| `packages/connect` | cgsconnect:配置与隔离、pty 与 TSP 宿主、会话、协议服务、`router/`(API 直连优先 + 中继隧道)、`providers/`(通道、模型清单、会话身份、本地代理)、`remote/`(端到端加密的中继连接)、`desktop/`(桌面端 sidecar) |
+| `plugin/omp-extension` | 预装的 omp 扩展:CGS 登录、按 cgsconnect 的清单注册订阅通道、用量、未知工具的引导 |
+| `patches/` | 对 omp 的补丁序列(MIT 许可,见 `patches/LICENSE`) |
+| `scripts/` | 拉取 omp(`fetch-omp`)、重放补丁(`replay-patches`)、打包(`pack-release`)、冒烟(`smoke-release`) 等 |
+| `docker/` | 构建补丁后的 omp 所用的镜像与脚本 |
+| `omp.lock.json` | 固定的 omp 提交 |
+
+## 开发
+
+```sh
 bun install
-bun test                      # all packages, the extension and scripts
+bun test                      # 全部包、扩展与脚本的测试
+bunx tsc -p tsconfig.json --noEmit
 ```
 
-In the installed omp: `/login` -> CGS signs in with the device flow.
+发布:推送形如 `v<omp 版本>-cgs.<N>[.<M>]` 的 tag,由 GitHub Actions 构建打补丁后的 omp、打包并冒烟测试,再发布到 npm 的 `@cicori/cgs`。修复发布小版本 `N.M`,大版本 `N` 由所有者决定。
 
-## Decisions deliberately left open
+## 设计文档
 
-These are owner decisions in the docs; the code takes them as required inputs instead of choosing.
+架构、协议、提供方适配、远程访问与发布流程的设计文档是专有资产。文档设计与代码实现是分开授权的。
 
-| ID | Where it shows up |
-|---|---|
-| O3 local transport | Decided (ADR 0017), then narrowed by ADR 0025/0046: the desktop reaches the shared omp daemon unit over the daemon's own IPC through a sidecar (`cgs __cgs_worker_module`, P19), one JSON message per line, no port. The provider proxy binds loopback only because omp reaches providers over HTTP. |
-| O4 patch count/file limits | `patches/limits.json` holds `null`; `scripts/patch-limits.ts` reports them as undecided and does not enforce. |
-| Noise pattern for remote (XX vs IK) | `createRemoteLink({ pattern })` is required. |
-| Pairing approval UX | `createRemoteLink({ approve })` is optional; without it a valid single-use pairing code authorizes. |
+## 许可证
 
-## Not implemented, and why
-
-- **TSP body format** (hello reply, op frames, ack, event shapes): the files that define it (`packages/tui/src/native/*`) are not in the omp commit the docs were read at (`76b7d84`), and the TS SDK was not read. `TspCodec` is an injected interface of the optional cgsconnect; only APC framing and the `send` event (`{ev:"send",sf,id,text}`) are encoded here. [V6]
-- **The omp build itself** (ADR 0012): P4 and P6-P10 replay cleanly on omp `v19.2.1` (`b55cd1bb66`) and the patched tree builds in the `cgscli-build` image (`docker/build.sh`, which installs the binary as `dist/cgs`) and starts. Branding is not finished: the version string, `APP_NAME`, config dir and setup wizard text still say omp; no update source exists. the cgsconnect unit lives in omp's per-user daemon (ADR 0025, P12), opened by the extension and by the desktop sidecar (P19, ADR 0046); the API origin is chosen by Bootstrap among the build-time candidates in `plugin/omp-extension/defaults.ts` (ADR 0015; `CGS_BASE_URL` replaces the list). Account switching is a session identity change (ADR 0022): the hub keeps a per-channel epoch and omp (P9) asks it for the wire session id; there are no per-channel slot credentials.
-- **Windows ConPTY** pty backend ([V1], measured 2026-11-26): ConPTY drops APC/DCS/PM/SOS from the child, so TSP cannot ride a Windows pty; it needs patch P1 (TSP over a pipe) or a bundled OpenConsole. `bunPty` still throws on win32.
-- **Server side** of the relay and device registration (`/api/devices`, `/api/relay/*`) does not exist in new-api yet; `remote/` is tested against a mock relay following `relay-protocol.md` (a proposal). `ctl` bodies are this implementation's assumption (see `remote/envelope.ts`).
-- **Bare CLI** (ADR 0024): cgscli ships only omp and the cgs components it needs. Chromium, the C/C++ toolchain, Git/bash and the like are the developer's to install. There is no component downloader, `doctor` or `components.lock`.
-
-## License
-
-AGPL-3.0-only (`LICENSE`); `patches/` is MIT. See `NOTICE`.
+AGPL-3.0-only，见 [LICENSE](./LICENSE)；`patches/` 为 MIT。第三方声明见 [NOTICE](./NOTICE)。MIT之外的部分，分发必须保留Cicori Good Service署名及其官网URL。
