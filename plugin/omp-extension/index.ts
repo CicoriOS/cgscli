@@ -34,6 +34,8 @@ import { candidatesFrom, cloudflareFrom, logicalOrigin } from "./defaults.ts";
 import { createUsageProvider } from "./usage.ts";
 import { registerConnectCommand, type ConnectExtensionApi } from "./connect.ts";
 import { providerTransport } from "./provider-transport.ts";
+import { registerSafeguard, type SafeguardExtensionApi } from "./safeguard.ts";
+import { sharedSlotVault } from "./safeguard-slots.ts";
 import { registerUnknownToolGuidance } from "./unknown-tool.ts";
 // omp extension: registers the CGS channels from the manifest of cgsconnect, which runs inside the omp process as a
 // library (ADR 0014): provider traffic is handed to its router by direct call, so our providers leave through the
@@ -403,7 +405,7 @@ export function registerAgentCommand(
 
 const SESSION_IDENTITY_HOOK = Symbol.for("cgscli.sessionIdentity");
 
-export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionApi): Promise<void> {
+export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionApi & SafeguardExtensionApi): Promise<void> {
   const home = process.env.CGSCLI_HOME?.trim() || path.join(os.homedir(), ".cgs");
   const agentDir = resolveAgentDir();
   let routerFetch: (r: Request) => Promise<Response> = () => {
@@ -425,6 +427,7 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
   // omp patch P9 asks here for the wire session id of every cgs-* request (ADR 0022); a stock omp never asks.
   Reflect.set(globalThis, SESSION_IDENTITY_HOOK, (provider: string, sessionId: string) => connect.hub.sessionIdentity(provider, sessionId));
   registerUnknownToolGuidance();
+  registerSafeguard(pi, { agentDir, hub: connect.hub });
   let pendingSync: Promise<string[]> | undefined;
   async function sync(a: LoggedIn) {
     // A login must not be overwritten by a still-running refresh of the previous account.
@@ -473,6 +476,7 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
   timer.unref();
   process.once("exit", () => {
     clearInterval(timer);
+    sharedSlotVault().clear();
     connect.stop();
   });
 }

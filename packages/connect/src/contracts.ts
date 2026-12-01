@@ -68,6 +68,8 @@ export interface ProviderHub {
   onChannel(cb: (ev: ChannelEvent) => void): void;
   /** Channel NewAPI last reported for a provider; read-only. */
   lastChannel(provider: string): number | undefined;
+  /** Advances a channel's wire session identity epoch so the next request routes cleanly (ADR 0022, ADR 0059). */
+  rotateChannel?(provider: string, reason?: string): void;
   manifest(): ModelManifest;
 }
 

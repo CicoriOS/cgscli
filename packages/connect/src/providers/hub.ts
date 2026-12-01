@@ -168,6 +168,10 @@ export function createProviderHub(o: ProviderHubOptions): ProviderHubImpl {
     onIdentity: (cb) => void identityListeners.push(cb),
     onChannel: (cb) => void channelListeners.push(cb),
     lastChannel: (p) => tracker.lastChannel(p as Channel),
+    rotateChannel(p, reason = "safeguard_retry") {
+      if (!Object.hasOwn(CHANNEL_API, p)) return;
+      switchIdentity(p as Channel, reason, epochOf(p));
+    },
     manifest,
     setModels(ids, p, c = {}, f = {}, d = {}) { models = ids; if (p) pricing = p; capabilities = c; families = f; displayNames = d; },
     fetch: handle,
