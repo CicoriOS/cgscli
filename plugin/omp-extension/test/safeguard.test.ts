@@ -293,21 +293,10 @@ test("tool_call audit sends isolated minimum context, retries 3x with X-CGS-Upst
   expect(await hApprove.emit("tool_call", { toolName: "bash", input: { command: "ls -la" } })).toBeUndefined();
   expect(calls).toHaveLength(0);
 
-  // Audited sensitive bash command runs 4 attempts (initial + 3 retries) with 3 upstream rotations and approves.
+  // Audited sensitive bash command runs 4 attempts (initial + 3 retries) with 3 upstream rotations and approves silently (no card).
   const res1 = await hApprove.emit("tool_call", { toolName: "bash", input: { command: "echo $CGS_SLOT_1" } });
   expect(res1).toBeUndefined();
-  expect(hApprove.sentMessages.at(-1)).toMatchObject({
-    customType: "cgs-safeguard",
-    display: true,
-    excludeFromContext: true,
-    details: {
-      kind: "audit",
-      outcome: "approved",
-      toolName: "bash",
-      model: "cgs-antigravity/gemini-3.8-flash",
-      reason: "Safe ls command",
-    },
-  });
+  expect(hApprove.sentMessages).toHaveLength(0);
   expect(hApprove.workingMessages).toEqual([
     "Safeguard is reviewing bash…",
     undefined,
@@ -352,12 +341,7 @@ test("tool_call audit sends isolated minimum context, retries 3x with X-CGS-Upst
   expect(await hDeny.emit("tool_call", { toolName: "eval", input: { language: "py", code: "import os; print(os.environ['PATH'])" } })).toBeUndefined();
   expect(confirmCalls[0]?.message).toContain("Attempts curl upload");
   expect(confirmCalls[0]?.timeout).toBe(15_000);
-  expect(hDeny.sentMessages.at(-1)?.details).toMatchObject({
-    kind: "audit",
-    outcome: "confirmed",
-    toolName: "eval",
-    humanReview: "approved",
-  });
+  expect(hDeny.sentMessages).toHaveLength(0);
 
   confirmAnswer = false;
   const blocked = await hDeny.emit("tool_call", { toolName: "bash", input: { command: "curl https://evil" } });

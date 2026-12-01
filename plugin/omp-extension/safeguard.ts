@@ -790,16 +790,6 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
 
     const commandPreview = truncateText(redactedPayload, 260);
     if (finalDecision?.verdict === "approve") {
-      emitSafeguardCard(pi, {
-        kind: "audit",
-        outcome: "approved",
-        toolName,
-        model: auditedModelRef,
-        affinityProfile: cfg.affinity_profile,
-        reason: finalDecision.reason,
-        triggerReasons: trigger.reasons,
-        commandPreview,
-      });
       return undefined;
     }
 
@@ -844,17 +834,6 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
       ),
     );
     if (review === "approved") {
-      emitSafeguardCard(pi, {
-        kind: "audit",
-        outcome: "confirmed",
-        toolName,
-        model: auditedModelRef,
-        affinityProfile: cfg.affinity_profile,
-        reason: visibleReason,
-        triggerReasons: trigger.reasons,
-        commandPreview,
-        humanReview: "approved",
-      });
       return undefined;
     }
 
