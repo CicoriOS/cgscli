@@ -98,7 +98,9 @@ test("usage aggregates assistant and model_usage records with the account prices
   const agentDir = tempDir();
   credentials(agentDir, {
     baseUrl: "https://example.invalid",
-    clientSecret: "secret",
+    accessToken: "cgc_secret",
+    refreshToken: "cgr_secret",
+    expiresAt: Date.now() + 60_000,
     models: ["claude-opus-4.5"],
     pricing: PRICING,
     currency: { code: "CNY", symbol: "¥", prefix: "¥" },
@@ -170,7 +172,9 @@ test("settings.usage prices with credentials.json and reports its currency", asy
   const agentDir = tempDir();
   credentials(agentDir, {
     baseUrl: "https://example.invalid",
-    clientSecret: "secret",
+    accessToken: "cgc_secret",
+    refreshToken: "cgr_secret",
+    expiresAt: Date.now() + 60_000,
     models: ["gpt-5"],
     pricing: PRICING,
     currency: { code: "CNY", symbol: "¥", prefix: "¥" },
@@ -203,8 +207,12 @@ function agentsDir(): string {
   write(path.join(agentDir, "config.yml"), CONFIG);
   credentials(agentDir, {
     baseUrl: "https://example.invalid",
-    clientSecret: "secret",
+    accessToken: "cgc_secret",
+    refreshToken: "cgr_secret",
+    expiresAt: Date.now() + 60_000,
     models: ["claude-opus-4.5", "gpt-5"],
+    modelFamilies: { "claude-opus-4.5": "anthropic", "gpt-5": "openai" },
+    displayNames: { "claude-opus-4.5": "Opus 4.5" },
     pricing: PRICING,
     capabilities: {
       "claude-opus-4.5": { input: ["text", "image"], thinking_levels: ["low", "medium", "high"] },
@@ -221,7 +229,13 @@ process.env.CGS_CLOUDFLARE = "0";
 async function withLayoutFetch<T>(body: unknown, run: () => Promise<T>): Promise<T> {
   const original = globalThis.fetch;
   // Bun's `typeof fetch` also carries a static `preconnect`; a plain stub stands in for the request path only.
-  globalThis.fetch = (async () => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (new URL(url).pathname === "/cgi/tunnel/health") {
+      return new Response("ok", { status: 200, headers: { "x-cgs-origin": "1" } });
+    }
+    return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+  }) as unknown as typeof fetch;
   try {
     return await run();
   } finally {
@@ -234,10 +248,12 @@ test("agents.read lists the account models with their thinking levels and the co
   const ctx = context(agentDir);
   const handlers = createHandlers(ctx);
   const view = (await withLayoutFetch(
-    { success: true, data: { orchestrator: "cgs-claude/claude-sonnet-4.5:high", agents: [{ name: "reviewer", model: "cgs-codex/gpt-5", thinking: "high" }], web_model: "cgs-gemini/gemini-3-pro" } },
+    {
+      models: { "claude-opus-4.5": { family: "anthropic" } },
+      layout: { orchestrator: "cgs-claude/claude-sonnet-4.5:high", agents: [{ name: "reviewer", model: "cgs-codex/gpt-5", thinking: "high" }], web_model: "cgs-gemini/gemini-3-pro" },
+    },
     async () => handlers["settings.agents.read"]!(undefined, ctx),
   )) as AgentsView;
-
   expect(view.models).toEqual([
     { id: "cgs-claude/claude-opus-4.5", label: "Opus 4.5", thinking: ["low", "medium", "high"] },
     { id: "cgs-codex/gpt-5", label: "GPT-5", thinking: [] },

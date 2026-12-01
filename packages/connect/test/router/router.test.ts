@@ -69,8 +69,8 @@ const originOk = async (r: Request) => new Response(`direct:${new URL(r.url).pat
 
 test("direct path is used while it works, with the upstream origin rewritten", async () => {
   router = createRouter({ upstream: "https://api.example.com", roots, directFetch: originOk });
-  const r = await router.fetch(new Request("http://local/api/device/tier?a=1"));
-  expect(await r.text()).toBe("direct:/api/device/tier");
+  const r = await router.fetch(new Request("http://local/cgi/client/account?a=1"));
+  expect(await r.text()).toBe("direct:/cgi/client/account");
   expect(router.status().mode).toBe("direct");
 });
 
@@ -78,8 +78,8 @@ test("direct failure switches to the relay and the request completes over Noise+
   const port = startGateway();
   router = createRouter({
     upstream: "https://api.example.com", roots,
-    carrier: makeWsCarrier(() => `ws://127.0.0.1:${port}/api/tunnel/v1`),
-    directFetch: async (r) => { if (new URL(r.url).pathname === "/api/tunnel/health") return new Response("x", { status: 503 }); throw new Error("ECONNREFUSED"); },
+    carrier: makeWsCarrier(() => `ws://127.0.0.1:${port}/cgi/tunnel`),
+    directFetch: async (r) => { if (new URL(r.url).pathname === "/cgi/tunnel/health") return new Response("x", { status: 503 }); throw new Error("ECONNREFUSED"); },
     probeEveryMs: 3_600_000,
   });
   const v0 = router.status().version;
@@ -101,7 +101,7 @@ test("CDN error without the origin marker counts as direct failure; with it, it 
   let withMarker = false;
   router = createRouter({
     upstream: "https://api.example.com", roots, probeEveryMs: 3_600_000,
-    carrier: makeWsCarrier(() => `ws://127.0.0.1:${port}/api/tunnel/v1`),
+    carrier: makeWsCarrier(() => `ws://127.0.0.1:${port}/cgi/tunnel`),
     directFetch: async () => new Response("bad gateway", { status: 502, headers: withMarker ? { "X-CGS-Origin": "1" } : {} }),
   });
   router.setTunnel(bundle());
@@ -160,7 +160,7 @@ test("discarding a stale CDN response body does not produce an unhandled rejecti
     directFetch: async (r) => {
       const u = new URL(r.url);
       const marker = { "X-CGS-Origin": "1" };
-      if (u.pathname === "/api/tunnel/health") return u.host === "a.example.com" && !aHealthy ? new Response("x", { status: 503 }) : new Response("ok", { headers: marker });
+      if (u.pathname === "/cgi/tunnel/health") return u.host === "a.example.com" && !aHealthy ? new Response("x", { status: 503 }) : new Response("ok", { headers: marker });
       if (u.host === "a.example.com") return new Response(new ReadableStream({ cancel(reason) { return Promise.reject(reason ?? new Error("cancelled")); } }), { status: 503 });
       return new Response("from b", { headers: marker });
     },

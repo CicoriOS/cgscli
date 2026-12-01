@@ -4,26 +4,59 @@ import os from "node:os";
 import path from "node:path";
 import * as YAML from "yaml";
 import { createConnect, applyDefaultLayout, normalizeLayout, seedDistributionDefaults, DISABLED_PROVIDERS, resolveAgentDir } from "@cgscli/connect";
-import { credentialsPath, fetchModelCapabilities, readAccount } from "../account.ts";
-import { registerAgentCommand, syncAccount } from "../index.ts";
+import { NANO_PER_UNIT, credentialsPath, fetchBootstrap, parseBootstrapPayload, readAccount } from "../account.ts";
+import { registerAgentCommand, syncAccount, type LoggedIn } from "../index.ts";
 
 const dirs: string[] = [];
 const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), "cgs-acct-")); dirs.push(d); return d; };
 afterEach(() => { for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true }); });
 
 const LAYOUT = { orchestrator: { model: "cgs-claude/claude-a", thinking: "off" }, agents: [{ name: "task", model: "cgs-openai/deepseek-x", thinking: "max" }], web_model: "cgs-antigravity/gemini-w" };
-const ok = (data: unknown) => Response.json({ success: true, data });
+
+function defaultBootstrapBody() {
+  return {
+    models: {
+      "claude-a": {
+        display_name: "Claude A",
+        family: "anthropic",
+        capabilities: { input: ["text", "image"], thinking_levels: ["low", "high"], source: "admin" },
+        pricing_nano: {
+          input_per_m_nano: 3 * NANO_PER_UNIT,
+          output_per_m_nano: 15 * NANO_PER_UNIT,
+          cache_read_per_m_nano: 0.3 * NANO_PER_UNIT,
+          cache_write_5m_per_m_nano: 3.75 * NANO_PER_UNIT,
+        },
+      },
+      "gemini-w": { family: "google" },
+      "gpt-5": { family: "openai" },
+      "deepseek-x": { family: "openai" },
+    },
+    currency: { code: "CNY", symbol: "¥", prefix: "¥" },
+    layout: LAYOUT,
+  };
+}
 
 /** A fake server behind the router. */
-function server(o: { models?: string[] | Response; pricing?: Response; capabilities?: Response; layout?: Response } = {}) {
+function server(o: { bootstrap?: unknown | Response; account?: Response; etag?: string } = {}) {
   const seen: string[] = [];
   const handler = async (r: Request) => {
     const p = new URL(r.url).pathname;
     seen.push(`${p} ${r.headers.get("authorization")}`);
-    if (p === "/v1/models") return o.models instanceof Response ? o.models : Response.json({ data: (o.models ?? ["claude-a", "gemini-w", "gpt-5", "deepseek-x"]).map((id) => ({ id })) });
-    if (p === "/api/device/pricing") return o.pricing ?? ok({ currency: "CNY", unit: "per_million_tokens", models: { "claude-a": { input: 3, output: 15, cache_read: 0.3, cache_write: 3.75 } } });
-    if (p === "/api/device/models") return o.capabilities ?? ok({ models: { "claude-a": { input: ["text", "image"], thinking_levels: ["low", "high"], source: "admin" } } });
-    if (p === "/api/device/layout") return o.layout ?? ok(LAYOUT);
+    if (p === "/cgi/client/bootstrap") {
+      if (o.bootstrap instanceof Response) return o.bootstrap;
+      const body = o.bootstrap ?? defaultBootstrapBody();
+      return Response.json(body, o.etag ? { headers: { ETag: o.etag } } : undefined);
+    }
+    if (p === "/cgi/client/account") {
+      if (o.account) return o.account;
+      return Response.json({
+        user: { id: 1, username: "u", status: "active" },
+        device: { id: 9, name: "box", remote_enabled: false },
+        wallet: { balance_nano: 0, reserved_nano: 0, available_nano: 0, bonus_nano: 0, total_spent_nano: 0, request_count: 0 },
+        entitlements: { remote_control: true },
+        generated_at: 1_700_000_000,
+      });
+    }
     return new Response("nope", { status: 404 });
   };
   const connect = createConnect({ upstream: "https://cgs.example", cloudflare: { enabled: false }, directFetch: handler } as never);
@@ -31,29 +64,46 @@ function server(o: { models?: string[] | Response; pricing?: Response; capabilit
 }
 
 function pi() {
-  const reg: Record<string, any> = {};
-  return { reg, api: { registerProvider: (n: string, c: Record<string, unknown>) => void (reg[n] = c), unregisterProvider: (n: string) => void delete reg[n], registerCommand: () => {} } };
+  const reg: Record<string, { apiKey?: string; models: Array<{ id: string; name?: string; cost?: Record<string, number>; input?: string[] }> }> = {};
+  return {
+    reg,
+    api: {
+      registerProvider: (n: string, c: Record<string, unknown>) =>
+        void (reg[n] = c as { apiKey?: string; models: Array<{ id: string; name?: string; cost?: Record<string, number>; input?: string[] }> }),
+      unregisterProvider: (n: string) => void delete reg[n],
+      registerCommand: () => {},
+    },
+  };
 }
 
-const login = { baseUrl: "https://cgs.example", clientSecret: "sk-client", username: "u", tier: "lite" };
+const login: LoggedIn = {
+  baseUrl: "https://cgs.example",
+  accessToken: "cgc-client",
+  refreshToken: "cgr-client",
+  expiresAt: Date.now() + 60_000,
+  userId: 1,
+  deviceId: 9,
+  username: "u",
+};
 
-test("login: models land on the right channels with prices and inputs, the account is stored, the layout applied", async () => {
+test("login: models land on the right channels with prices, family routing, and inputs, the account is stored, the layout applied", async () => {
   const agentDir = tmp(), s = server(), p = pi();
   const ids = await syncAccount({ pi: p.api, connect: s.connect, agentDir }, login);
   s.connect.stop();
-  expect(ids).toEqual(["claude-a", "deepseek-x", "gemini-w", "gpt-5"]);
+  expect(ids).toEqual(["claude-a", "gemini-w", "gpt-5", "deepseek-x"]);
   expect(Object.keys(p.reg).sort()).toEqual(["cgs-antigravity", "cgs-claude", "cgs-codex", "cgs-openai"]);
-  expect(p.reg["cgs-claude"].models.map((m: any) => m.id)).toEqual(["claude-a"]);
-  expect(p.reg["cgs-claude"].models[0].cost).toEqual({ input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 });
-  expect(p.reg["cgs-claude"].models[0].input).toEqual(["text", "image"]);
-  expect(p.reg["cgs-codex"].models[0]).not.toHaveProperty("input");
-  expect(p.reg["cgs-codex"].models[0]).not.toHaveProperty("reasoning");
-  expect(p.reg["cgs-codex"].models[0].cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
-  expect(p.reg["cgs-claude"].apiKey).toBe("CGS_CLIENT_SECRET");
-  expect(process.env.CGS_CLIENT_SECRET).toBe("sk-client");
-  expect(JSON.parse(process.env.CGS_ANTIGRAVITY_KEY!).token).toBe("sk-client");
-  expect(s.seen).toContain("/v1/models Bearer sk-client");
-  expect(s.seen).toContain("/api/device/models Bearer sk-client");
+  expect(p.reg["cgs-claude"]!.models.map((m) => m.id)).toEqual(["claude-a"]);
+  expect(p.reg["cgs-claude"]!.models[0]!.name).toBe("Claude A");
+  expect(p.reg["cgs-claude"]!.models[0]!.cost).toEqual({ input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 });
+  expect(p.reg["cgs-claude"]!.models[0]!.input).toEqual(["text", "image"]);
+  expect(p.reg["cgs-codex"]!.models[0]).not.toHaveProperty("input");
+  expect(p.reg["cgs-codex"]!.models[0]).not.toHaveProperty("reasoning");
+  expect(p.reg["cgs-codex"]!.models[0]!.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+  expect(p.reg["cgs-claude"]!.apiKey).toBe("CGS_CLIENT_SECRET");
+  expect(process.env.CGS_CLIENT_SECRET).toBe("cgc-client");
+  expect(JSON.parse(process.env.CGS_ANTIGRAVITY_KEY!).token).toBe("cgc-client");
+  expect(s.seen).toContain("/cgi/client/bootstrap Bearer cgc-client");
+  expect(s.seen).toContain("/cgi/client/account Bearer cgc-client");
   expect(readAccount(agentDir)?.models).toEqual(ids);
   const capabilities = { "claude-a": { input: ["text", "image"], thinking_levels: ["low", "high"], source: "admin" } };
   expect(JSON.parse(fs.readFileSync(credentialsPath(agentDir), "utf8")).capabilities).toEqual(capabilities);
@@ -62,74 +112,46 @@ test("login: models land on the right channels with prices and inputs, the accou
   expect(cfg.modelRoles.default).toBe("cgs-claude/claude-a:off");
 });
 
-test("legacy credentials without capabilities still load", () => {
+test("credentials without optional fields still load", () => {
   const agentDir = tmp(), file = credentialsPath(agentDir);
   fs.mkdirSync(path.dirname(file));
   fs.writeFileSync(file, JSON.stringify({ ...login, models: ["claude-a"], pricing: {} }));
   expect(readAccount(agentDir)).toMatchObject({ ...login, models: ["claude-a"], capabilities: {} });
 });
 
-test("capability fetch sanitizes inputs and optional metadata and drops malformed model entries", async () => {
-  const result = await fetchModelCapabilities(async (r) => {
-    expect(r.method).toBe("GET");
-    expect(r.url).toBe("https://cgs.example/api/device/models");
-    expect(r.headers.get("authorization")).toBe("Bearer sk-client");
-    return ok({ models: {
-      "claude-a": { input: ["image", "image", "unknown", "constructor", null, 42, { type: "audio" }], thinking_levels: [false, "low", "turbo", "XHIGH"], source: "admin", context_window: 128000, max_output_tokens: 1.5, reasoning: "yes" },
-      "gpt-5": { input: ["bogus"], thinking_levels: "high", source: true, context_window: 0, max_output_tokens: "32000", reasoning: false },
-      "gpt-6": { input: ["text"], context_window: -1, max_output_tokens: 2 ** 60 },
-      empty: null, wrong: { input: "image" }, missing: { source: "admin" }, array: ["image"],
-    } });
-  }, `${login.baseUrl}/`, login.clientSecret);
-  expect(result).toEqual({
+test("bootstrap parser sanitizes capabilities, pricing_nano, family, and drops malformed model entries", () => {
+  const parsed = parseBootstrapPayload({
+    models: {
+      "claude-a": {
+        family: "anthropic",
+        display_name: "Claude A",
+        capabilities: { input: ["image", "image", "unknown", "constructor", null, 42, { type: "audio" }], thinking_levels: [false, "low", "turbo", "XHIGH"], source: "admin", context_window: 128000, max_output_tokens: 1.5, reasoning: "yes" },
+      },
+      "gpt-5": {
+        family: "openai",
+        capabilities: { input: ["bogus"], thinking_levels: "high", source: true, context_window: 0, max_output_tokens: "32000", reasoning: false },
+      },
+      "gpt-6": { family: "openai", capabilities: { input: ["text"], context_window: -1, max_output_tokens: 2 ** 60 } },
+      "   ": { family: "openai" },
+      invalid: null,
+    },
+  });
+  expect(parsed.models).toEqual(["claude-a", "gpt-5", "gpt-6"]);
+  expect(parsed.capabilities).toEqual({
     "claude-a": { input: ["image"], thinking_levels: ["low"], source: "admin", context_window: 128000 },
     "gpt-5": { reasoning: false },
     "gpt-6": { input: ["text"] },
   });
 });
 
-test("capability fetch returns null for missing, failed or malformed responses", async () => {
-  expect(await fetchModelCapabilities(async () => { throw new Error("offline"); }, login.baseUrl, login.clientSecret)).toBeNull();
-  for (const response of [new Response(null, { status: 404 }), new Response("not JSON"), ok({ models: [] })]) {
-    expect(await fetchModelCapabilities(async () => response, login.baseUrl, login.clientSecret)).toBeNull();
-  }
-});
-
-test("a failed capability fetch keeps the last declaration; an answer, even an empty one, replaces it", async () => {
-  const agentDir = tmp(), p = pi();
-  const sync = async (capabilities?: Response) => {
-    const s = server(capabilities ? { capabilities } : {});
-    await syncAccount({ pi: p.api, connect: s.connect, agentDir }, login);
-    s.connect.stop();
-  };
-  await sync();
-  const declared = { "claude-a": { input: ["text", "image"], thinking_levels: ["low", "high"], source: "admin" } };
-  expect(p.reg["cgs-claude"].models[0].input).toEqual(["text", "image"]);
-  for (const failure of [() => new Response(null, { status: 404 }), () => new Response(null, { status: 502 }), () => new Response("not JSON"), () => Response.json({ success: false })]) {
-    await sync(failure());
-    expect(p.reg["cgs-claude"].models[0].input).toEqual(["text", "image"]);
-    expect(readAccount(agentDir)?.capabilities).toEqual(declared);
-  }
-  await sync(ok({ models: {} }));
-  expect(p.reg["cgs-claude"].models[0]).not.toHaveProperty("input");
-  expect(readAccount(agentDir)?.capabilities).toEqual({});
-});
-
-test("a failed capability fetch against a different site does not borrow the previous site's declaration", async () => {
-  const agentDir = tmp(), p = pi();
-  let s = server();
-  await syncAccount({ pi: p.api, connect: s.connect, agentDir }, login);
-  s.connect.stop();
-  s = server({ capabilities: new Response(null, { status: 502 }) });
-  await syncAccount({ pi: p.api, connect: s.connect, agentDir }, { ...login, baseUrl: "https://other.example" });
-  s.connect.stop();
-  expect(p.reg["cgs-claude"].models[0]).not.toHaveProperty("input");
-  expect(readAccount(agentDir)?.capabilities).toEqual({});
+test("fetchBootstrap handles HTTP errors cleanly", async () => {
+  await expect(fetchBootstrap(async () => { throw new Error("offline"); }, login.baseUrl, login.accessToken)).rejects.toThrow(/offline/);
+  await expect(fetchBootstrap(async () => new Response(null, { status: 404 }), login.baseUrl, login.accessToken)).rejects.toThrow(/HTTP 404/);
 });
 
 test("an empty model list or a server error fails the login with a readable message and registers nothing", async () => {
-  for (const models of [[], new Response("", { status: 500 })]) {
-    const agentDir = tmp(), s = server({ models }), p = pi();
+  for (const bootstrap of [{ models: {} }, new Response("", { status: 500 })]) {
+    const agentDir = tmp(), s = server({ bootstrap }), p = pi();
     await expect(syncAccount({ pi: p.api, connect: s.connect, agentDir }, login)).rejects.toThrow(/no models available|HTTP 500/);
     s.connect.stop();
     expect(Object.keys(p.reg)).toEqual([]);
@@ -137,32 +159,16 @@ test("an empty model list or a server error fails the login with a readable mess
   }
 });
 
-test("a failing pricing endpoint does not block the models; they register unpriced (or keep the last known prices)", async () => {
-  const agentDir = tmp(), p = pi();
-  let s = server();
-  await syncAccount({ pi: p.api, connect: s.connect, agentDir }, login);
-  s.connect.stop();
-  s = server({ pricing: new Response("", { status: 500 }) });
-  await syncAccount({ pi: p.api, connect: s.connect, agentDir }, login);
-  s.connect.stop();
-  expect(p.reg["cgs-claude"].models[0].cost.input).toBe(3);
-  const fresh = pi(), d2 = tmp();
-  s = server({ pricing: new Response("", { status: 500 }) });
-  await syncAccount({ pi: fresh.api, connect: s.connect, agentDir: d2 }, login);
-  s.connect.stop();
-  expect(fresh.reg["cgs-claude"].models[0].cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
-});
-
 test("re-login replaces the list: channels without models are unregistered", async () => {
   const agentDir = tmp(), p = pi();
   let s = server();
   await syncAccount({ pi: p.api, connect: s.connect, agentDir }, login);
   s.connect.stop();
-  s = server({ models: ["claude-b"] });
+  s = server({ bootstrap: { models: { "claude-b": { family: "anthropic" } } } });
   await syncAccount({ pi: p.api, connect: s.connect, agentDir }, login);
   s.connect.stop();
   expect(Object.keys(p.reg)).toEqual(["cgs-claude"]);
-  expect(p.reg["cgs-claude"].models.map((m: any) => m.id)).toEqual(["claude-b"]);
+  expect(p.reg["cgs-claude"]!.models.map((m) => m.id)).toEqual(["claude-b"]);
 });
 
 const NEXT = { orchestrator: { model: "cgs-claude/claude-b", thinking: "high" }, agents: [{ name: "explore", model: "cgs-openai/deepseek-y" }], web_model: "" };
@@ -171,7 +177,7 @@ const layoutOf = (agentDir: string) => ({ file: path.join(agentDir, "config.yml"
 test("layout: follows the cloud while the user changes nothing; comments and unrelated keys survive; dropped roles go", async () => {
   const agentDir = tmp(), { file } = layoutOf(agentDir);
   fs.writeFileSync(file, "# mine\ntheme: dark\n");
-  const at = (data: unknown) => ({ agentDir, baseUrl: "https://x", clientSecret: "k", fetch: async () => ok(data) });
+  const at = (layout: unknown) => ({ agentDir, baseUrl: "https://x", accessToken: "k", fetch: async () => Response.json({ models: {}, layout }) });
   expect(await applyDefaultLayout(at(LAYOUT))).toBe("applied");
   let cfg = YAML.parse(fs.readFileSync(file, "utf8"));
   expect(cfg).toMatchObject({ theme: "dark", modelRoles: { default: "cgs-claude/claude-a:off", web: "cgs-antigravity/gemini-w" }, task: { agentModelOverrides: { task: "cgs-openai/deepseek-x:max" } }, retry: { fallbackChains: { web: ["cgs-antigravity/gemini-w"] } } });
@@ -188,7 +194,7 @@ test("layout: follows the cloud while the user changes nothing; comments and unr
 test("layout: changing even one role locks it for good, with no further fetch, even offline", async () => {
   const agentDir = tmp(), { file, state } = layoutOf(agentDir);
   let calls = 0;
-  const at = (data: unknown) => ({ agentDir, baseUrl: "https://x", clientSecret: "k", fetch: async () => { calls++; return ok(data); } });
+  const at = (layout: unknown) => ({ agentDir, baseUrl: "https://x", accessToken: "k", fetch: async () => { calls++; return Response.json({ models: {}, layout }); } });
   expect(await applyDefaultLayout(at(LAYOUT))).toBe("applied");
   fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("cgs-openai/deepseek-x:max", "cgs-openai/mine"));
   calls = 0;
@@ -196,7 +202,7 @@ test("layout: changing even one role locks it for good, with no further fetch, e
   expect(calls).toBe(0);
   expect(JSON.parse(fs.readFileSync(state, "utf8")).layoutTakeover.at).toBeString();
   expect(await applyDefaultLayout(at(NEXT))).toBe("user-managed");
-  expect(await applyDefaultLayout({ agentDir, baseUrl: "https://x", clientSecret: "k", fetch: async () => { throw new Error("offline"); } })).toBe("user-managed");
+  expect(await applyDefaultLayout({ agentDir, baseUrl: "https://x", accessToken: "k", fetch: async () => { throw new Error("offline"); } })).toBe("user-managed");
   expect(YAML.parse(fs.readFileSync(file, "utf8")).task.agentModelOverrides.task).toBe("cgs-openai/mine");
   expect(calls).toBe(0);
 });
@@ -209,17 +215,17 @@ test("layout: any added, removed or edited role counts as taking over", async ()
     (t: string) => t.replace("web: cgs-antigravity/gemini-w", "web: other/web"),
   ]) {
     const agentDir = tmp(), { file } = layoutOf(agentDir);
-    const at = { agentDir, baseUrl: "https://x", clientSecret: "k", fetch: async () => ok(LAYOUT) };
+    const at = { agentDir, baseUrl: "https://x", accessToken: "k", fetch: async () => Response.json({ models: {}, layout: LAYOUT }) };
     await applyDefaultLayout(at);
     const before = fs.readFileSync(file, "utf8");
     fs.writeFileSync(file, edit(before));
     expect(fs.readFileSync(file, "utf8")).not.toBe(before);
-    expect(await applyDefaultLayout({ ...at, fetch: async () => ok(NEXT) })).toBe("user-managed");
+    expect(await applyDefaultLayout({ ...at, fetch: async () => Response.json({ models: {}, layout: NEXT }) })).toBe("user-managed");
   }
 });
 
 test("layout: a config written by a client that predates takeover tracking is followed only if it matches the layout", async () => {
-  const at = (agentDir: string, data: unknown) => ({ agentDir, baseUrl: "https://x", clientSecret: "k", fetch: async () => ok(data) });
+  const at = (agentDir: string, layout: unknown) => ({ agentDir, baseUrl: "https://x", accessToken: "k", fetch: async () => Response.json({ models: {}, layout }) });
   const same = tmp(), { file: f1, state: s1 } = layoutOf(same);
   await applyDefaultLayout(at(same, LAYOUT));
   fs.writeFileSync(s1, JSON.stringify({ defaultsApplied: true }));
@@ -254,12 +260,12 @@ test("/agents layout sync overwrites the user's edits, clears the takeover and f
 
 test("layout: a failed or unusable response leaves the marker unset so the next login retries", async () => {
   const agentDir = tmp();
-  const base = { agentDir, baseUrl: "https://x", clientSecret: "k" };
+  const base = { agentDir, baseUrl: "https://x", accessToken: "k" };
   expect(await applyDefaultLayout({ ...base, fetch: async () => { throw new Error("offline"); } })).toBe("unavailable");
   expect(await applyDefaultLayout({ ...base, fetch: async () => new Response("", { status: 500 }) })).toBe("unavailable");
-  expect(await applyDefaultLayout({ ...base, fetch: async () => ok({ orchestrator: { model: "a b" } }) })).toBe("unavailable");
+  expect(await applyDefaultLayout({ ...base, fetch: async () => Response.json({ models: {}, layout: { orchestrator: { model: "a b" } } }) })).toBe("unavailable");
   expect(fs.existsSync(path.join(agentDir, "config.yml"))).toBe(false);
-  expect(await applyDefaultLayout({ ...base, fetch: async () => ok(LAYOUT) })).toBe("applied");
+  expect(await applyDefaultLayout({ ...base, fetch: async () => Response.json({ models: {}, layout: LAYOUT }) })).toBe("applied");
 });
 
 test("normalizeLayout rejects bad thinking levels, duplicate agents and web models with a thinking suffix", () => {

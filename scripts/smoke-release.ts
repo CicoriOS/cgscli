@@ -25,11 +25,31 @@ const server = Bun.serve({
     const { pathname } = new URL(req.url);
     log.push(`fake server: ${req.method} ${pathname}`);
     const headers = { "x-cgs-origin": "1", "content-type": "application/json" };
-    if (pathname === "/api/device/layout") {
-      return Response.json({ success: true, data: { orchestrator: { model: "cgs-openai/echo", thinking: "high" }, agents: [{ name: "task", model: "cgs-openai/echo" }], web_model: "" } }, { headers });
+    if (pathname === "/cgi/tunnel/health") return new Response("ok", { status: 200, headers: { "x-cgs-origin": "1" } });
+    if (pathname === "/cgi/client/bootstrap") {
+      return Response.json(
+        {
+          models: { echo: { family: "openai" } },
+          currency: { code: "USD", symbol: "$", prefix: "$" },
+          layout: { orchestrator: { model: "cgs-openai/echo", thinking: "high" }, agents: [{ name: "task", model: "cgs-openai/echo" }], web_model: "" },
+        },
+        { headers },
+      );
+    }
+    if (pathname === "/cgi/client/account") {
+      return Response.json(
+        {
+          user: { id: 1, username: "smoke", status: "active" },
+          device: { id: 1, name: "smoke", remote_enabled: false },
+          wallet: { balance_nano: 0, reserved_nano: 0, available_nano: 0, bonus_nano: 0, total_spent_nano: 0, request_count: 0 },
+          entitlements: { remote_control: false },
+          generated_at: Math.floor(Date.now() / 1000),
+        },
+        { headers },
+      );
     }
     if (pathname === "/_cgsconnect/manifest") return Response.json([], { headers });
-    return Response.json({ success: true, data: {} }, { headers });
+    return Response.json({}, { headers });
   },
 });
 
@@ -55,7 +75,22 @@ try {
 
   await mkdir(path.join(agentDir, "cgs"), { recursive: true });
   await writeFile(path.join(agentDir, "models.yml"), "providers:\n  fake:\n    baseUrl: http://127.0.0.1:9/v1\n    apiKey: x\n    api: openai-completions\n    models:\n      - id: echo\n        name: Echo\n        contextWindow: 32000\n        maxTokens: 4096\n");
-  await writeFile(path.join(agentDir, "cgs/credentials.json"), JSON.stringify({ baseUrl: env.CGS_BASE_URL, clientSecret: "smoke", username: "smoke", tier: "free", models: [], pricing: {} }), { mode: 0o600 });
+  await writeFile(
+    path.join(agentDir, "cgs/credentials.json"),
+    JSON.stringify({
+      baseUrl: env.CGS_BASE_URL,
+      accessToken: "cgc_smoke",
+      refreshToken: "cgr_smoke",
+      expiresAt: Date.now() + 3_600_000,
+      userId: 1,
+      deviceId: 1,
+      username: "smoke",
+      models: [],
+      pricing: {},
+      capabilities: {},
+    }),
+    { mode: 0o600 },
+  );
 
   const messages = Promise.withResolvers<string>();
   child = Bun.spawn([cgs, "--mode", "rpc-ui", "--model", "fake/echo"], { env, cwd: home, stdin: "pipe", stdout: "pipe", stderr: "pipe" });

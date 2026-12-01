@@ -1,16 +1,26 @@
-// Device login and desktop email registration (ports of the legacy src/cgs/{device-flow,register-flow,pow}.js and the
-// older plugin/omp-extension/login.ts). Shared by the omp extension and the desktop sidecar (ADR 0046 section 4), so a
-// login behaves the same in the terminal and in CGS Desktop. Server API: new-api's /api/device/* endpoints.
-import { createHash } from "node:crypto";
+// Unified client OAuth (RFC 8252 PKCE loopback + RFC 8628 Device Code fallback) and logout for /cgi/client/auth/*
+// (cgsapi ADR 0013, client ADR 0060). Shared by the omp extension and the desktop sidecar.
+import { createHash, randomBytes } from "node:crypto";
+import http from "node:http";
 import os from "node:os";
+import { extractApiError } from "./account.ts";
 
-export interface DeviceLoginResult {
-  clientSecret: string;
-  tier: string;
-  username: string;
+export interface OAuthTokenResult {
+  accessToken: string;
+  refreshToken: string;
+  expiresIn: number;
+  expiresAt: number;
+  scope: string;
+  userId: number;
+  deviceId: number;
+  deviceName: string;
 }
 
-export type LoginProgress = { phase: "creating" | "solving" } | { phase: "waiting"; verificationUrl: string; expiresAt: number };
+export type OAuthFlowMode = "auto" | "pkce" | "device_code";
+
+export type LoginProgress =
+  | { phase: "creating" }
+  | { phase: "waiting"; mode: "pkce" | "device_code"; verificationUrl: string; userCode?: string; expiresAt: number };
 
 /** Stable failure codes: the desktop shows its own wording for each (local-channel.md section 6.1). */
 export type LoginErrorCode =
@@ -20,145 +30,121 @@ export type LoginErrorCode =
   | "server"
   | "bad_response"
   | "rejected"
-  | "challenge_failed"
   | "denied"
   | "expired"
   | "aborted"
   | "models"
-  // Registration: the server's own codes (new-api controller/device_register.go), passed through unchanged.
-  | "registration_closed"
-  | "email_taken"
-  | "email_invalid"
-  | "email_restricted"
-  | "cooldown"
-  | "code_invalid"
-  | "too_many_attempts"
-  | "password_invalid"
-  | "send_failed"
-  | "session_expired"
+  | "device_limit"
+  | "inactive_account"
   | "internal"
   | "invalid_request";
 
 export interface LoginErrorOptions {
-  /** The `code` of a rejected register envelope; kept for diagnostics after the code is remapped. */
   serverCode?: string;
-  /** The registration cannot continue as is: the user must ask for a new code (legacy RESTART_CODES). */
-  restart?: boolean;
 }
 
 export class LoginError extends Error {
   readonly serverCode?: string;
-  readonly restart: boolean;
 
   constructor(readonly code: LoginErrorCode, message: string, options: LoginErrorOptions = {}) {
     super(message);
     this.name = "LoginError";
     if (options.serverCode !== undefined) this.serverCode = options.serverCode;
-    this.restart = options.restart === true;
   }
 }
 
 const TRANSIENT: Record<string, true> = { network: true, rate_limited: true, server: true, timeout: true };
 const MAX_POLL_FAILURES = 5;
+const DEFAULT_SCOPE = "inference console";
+const DEFAULT_PKCE_TIMEOUT_MS = 10 * 60_000;
 
-/** The register codes that end a registration session: the user must ask for a new code. */
-export const RESTART_CODES: Record<string, true> = {
-  too_many_attempts: true,
-  session_expired: true,
-  challenge_failed: true,
-  registration_closed: true,
-};
-
-const REGISTER_CODES: Record<string, true> = {
-  registration_closed: true,
-  email_taken: true,
-  email_invalid: true,
-  email_restricted: true,
-  cooldown: true,
-  code_invalid: true,
-  too_many_attempts: true,
-  password_invalid: true,
-  send_failed: true,
-  session_expired: true,
-  challenge_failed: true,
-  internal: true,
-  invalid_request: true,
-};
-
-function leadingZeroBits(d: Uint8Array, bits: number): boolean {
-  const full = bits >> 3;
-  for (let i = 0; i < full; i++) if (d[i] !== 0) return false;
-  const rem = bits & 7;
-  return rem === 0 || (d[full]! >> (8 - rem)) === 0;
+function deviceMeta(o: { deviceName?: string; platform?: string; appVersion?: string }) {
+  return {
+    deviceName: (o.deviceName ?? os.hostname() ?? "unknown").slice(0, 128) || "unknown",
+    platform: (o.platform ?? `${process.platform}-${process.arch}`).slice(0, 64) || "unknown",
+    appVersion: (o.appVersion ?? "0.0.0").slice(0, 32),
+  };
 }
 
-/** Smallest decimal nonce with sha256(prefix + ":" + nonce) having `difficulty` leading zero bits. Yields between chunks. */
-export async function solvePow(prefix: string, difficulty: number, signal?: AbortSignal, chunk = 20_000): Promise<string> {
-  if (!Number.isInteger(difficulty) || difficulty < 0 || difficulty > 256) throw new TypeError("invalid proof-of-work challenge");
-  for (let start = 0; ; start += chunk) {
-    if (signal?.aborted) throw new LoginError("aborted", "cancelled");
-    for (let n = start; n < start + chunk; n++) {
-      if (leadingZeroBits(createHash("sha256").update(`${prefix}:${n}`).digest(), difficulty)) return String(n);
-    }
-    const yielded = Promise.withResolvers<void>();
-    setImmediate(yielded.resolve);
-    await yielded.promise;
+/** True when this terminal looks headless/SSH and should use RFC 8628 Device Code Flow instead of loopback PKCE. */
+export function shouldUseDeviceCode(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): boolean {
+  const override = env.CGS_OAUTH_FLOW?.trim().toLowerCase();
+  if (override === "device_code") return true;
+  if (override === "pkce") return false;
+  if (env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY) return true;
+  if (platform === "linux" && !env.DISPLAY?.trim() && !env.WAYLAND_DISPLAY?.trim()) return true;
+  return false;
+}
+
+function mapTokenError(status: number, code: string | undefined, message: string): LoginError {
+  if (status === 429) return new LoginError("rate_limited", "too many requests, try again later", { serverCode: code });
+  if (status >= 500) return new LoginError("server", `server unavailable (HTTP ${status})`, { serverCode: code });
+  switch (code) {
+    case "access_denied":
+      return new LoginError("denied", message || "authorization request was denied", { serverCode: code });
+    case "expired_token":
+      return new LoginError("expired", message || "authorization session expired", { serverCode: code });
+    case "device_limit":
+      return new LoginError("device_limit", message || "too many active devices", { serverCode: code });
+    case "inactive_account":
+      return new LoginError("inactive_account", message || "account is not active", { serverCode: code });
+    case "invalid_request":
+      return new LoginError("invalid_request", message || "invalid authorization request", { serverCode: code });
+    case "internal":
+      return new LoginError("internal", message || "server error during authorization", { serverCode: code });
+    default:
+      return new LoginError("rejected", message || "server rejected the request", code ? { serverCode: code } : {});
   }
 }
 
-interface CallOptions {
-  headers?: Record<string, string>;
-  signal?: AbortSignal;
-  /** The response envelope is not expected to carry `success` (the server answered with its own status). */
-  raw?: boolean;
-}
-
-/** POST/GET a new-api endpoint; resolves its `data`. Throws a LoginError (a rejected envelope keeps its `code`). */
-async function call(f: typeof fetch, base: string, method: string, p: string, body: unknown, o: CallOptions = {}): Promise<Record<string, unknown>> {
+async function callJson(
+  f: typeof fetch,
+  baseUrl: string,
+  method: string,
+  pathname: string,
+  body: unknown,
+  signal?: AbortSignal,
+): Promise<{ status: number; data: Record<string, unknown> | null }> {
   let res: Response;
   try {
-    res = await f(`${base.replace(/\/+$/, "")}${p}`, {
+    res = await f(`${baseUrl.replace(/\/+$/, "")}${pathname}`, {
       method,
-      headers: { "content-type": "application/json", ...o.headers },
+      headers: { "content-type": "application/json", Accept: "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.any([...(o.signal ? [o.signal] : []), AbortSignal.timeout(30_000)]),
+      signal: AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(30_000)]),
     });
   } catch (e) {
-    if (o.signal?.aborted) throw new LoginError("aborted", "cancelled");
-    if (e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError")) throw new LoginError("timeout", "the server did not answer in time");
+    if (signal?.aborted) throw new LoginError("aborted", "cancelled");
+    if (e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError")) {
+      throw new LoginError("timeout", "the server did not answer in time");
+    }
     throw new LoginError("network", `cannot reach the server: ${e instanceof Error ? e.message : e}`);
   }
-  if (res.status === 429) throw new LoginError("rate_limited", "too many requests, try again later");
-  if (res.status >= 500) throw new LoginError("server", `server unavailable (HTTP ${res.status})`);
-  const env: unknown = await res.json().catch(() => null);
-  const o2 = env && typeof env === "object" ? (env as Record<string, unknown>) : null;
-  if (!o2 || typeof o2.success !== "boolean") throw new LoginError("bad_response", "unrecognised server response");
-  if (!o2.success) {
-    const serverCode = typeof o2.code === "string" ? o2.code : undefined;
-    const message = typeof o2.message === "string" && o2.message ? o2.message : "server rejected the request";
-    throw new LoginError("rejected", message, serverCode === undefined ? {} : { serverCode });
+  const json = await res.json().catch(() => null);
+  const obj = json && typeof json === "object" && !Array.isArray(json) ? (json as Record<string, unknown>) : null;
+  return { status: res.status, data: obj };
+}
+
+function parseTokenSuccess(data: Record<string, unknown> | null, nowMs: number): OAuthTokenResult {
+  if (!data) throw new LoginError("bad_response", "unrecognised token response");
+  const accessToken = typeof data.access_token === "string" ? data.access_token : "";
+  const refreshToken = typeof data.refresh_token === "string" ? data.refresh_token : "";
+  const expiresIn = typeof data.expires_in === "number" && Number.isFinite(data.expires_in) && data.expires_in > 0 ? data.expires_in : 0;
+  const userId = typeof data.user_id === "number" && Number.isSafeInteger(data.user_id) ? data.user_id : 0;
+  const deviceId = typeof data.device_id === "number" && Number.isSafeInteger(data.device_id) ? data.device_id : 0;
+  if (!accessToken || !refreshToken || !expiresIn || !userId || !deviceId) {
+    throw new LoginError("bad_response", "unrecognised token response");
   }
-  return o2.data && typeof o2.data === "object" ? (o2.data as Record<string, unknown>) : {};
-}
-
-/** A register endpoint's rejection carries the server's stable code; keep it as our code, with `restart` computed. */
-function asRegisterError(error: unknown): unknown {
-  if (!(error instanceof LoginError) || error.code !== "rejected" || !error.serverCode) return error;
-  if (!Object.hasOwn(REGISTER_CODES, error.serverCode)) return error;
-  const code = error.serverCode as LoginErrorCode;
-  return new LoginError(code, error.message, { serverCode: error.serverCode, restart: Object.hasOwn(RESTART_CODES, code) });
-}
-
-export interface DeviceLoginOptions {
-  baseUrl: string;
-  appVersion?: string;
-  deviceName?: string;
-  platform?: string;
-  signal?: AbortSignal;
-  onProgress?(p: LoginProgress): void;
-  pollIntervalMs?: number;
-  fetch?: typeof fetch;
-  now?: () => number;
+  return {
+    accessToken,
+    refreshToken,
+    expiresIn,
+    expiresAt: nowMs + expiresIn * 1000,
+    scope: typeof data.scope === "string" ? data.scope : DEFAULT_SCOPE,
+    userId,
+    deviceId,
+    deviceName: typeof data.device_name === "string" ? data.device_name : "",
+  };
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -179,194 +165,264 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return promise;
 }
 
-export async function deviceLogin(o: DeviceLoginOptions): Promise<DeviceLoginResult> {
-  const f = o.fetch ?? fetch;
-  const now = o.now ?? Date.now;
-  const interval = o.pollIntervalMs ?? 2000;
-  o.onProgress?.({ phase: "creating" });
-  const s = await call(
-    f,
-    o.baseUrl,
-    "POST",
-    "/api/device/sessions",
-    {
-      device_name: (o.deviceName ?? os.hostname() ?? "unknown").slice(0, 64),
-      platform: (o.platform ?? `${os.type()} ${os.release()}`).slice(0, 64),
-      app_version: (o.appVersion ?? "0.0.0").slice(0, 32),
-    },
-    { signal: o.signal },
-  );
-  const ch = s.challenge as { prefix?: unknown; difficulty?: unknown; algorithm?: unknown } | undefined;
-  if (typeof s.session_id !== "string" || !s.session_id || !ch || typeof ch.prefix !== "string" || !Number.isInteger(ch.difficulty) || (ch.algorithm && ch.algorithm !== "sha256")) {
-    throw new LoginError("bad_response", "unrecognised security challenge");
-  }
+const CALLBACK_HTML_OK = `<!doctype html><meta charset="utf-8"><title>CGS Authorization</title>
+<body style="font-family:system-ui,sans-serif;padding:2rem;text-align:center">
+<h2>Authorization complete</h2><p>You can close this window and return to CGS.</p></body>`;
+const CALLBACK_HTML_ERR = `<!doctype html><meta charset="utf-8"><title>CGS Authorization</title>
+<body style="font-family:system-ui,sans-serif;padding:2rem;text-align:center">
+<h2>Authorization not completed</h2><p>You can close this window and retry in CGS.</p></body>`;
 
-  o.onProgress?.({ phase: "solving" });
-  const nonce = await solvePow(ch.prefix, ch.difficulty as number, o.signal);
-  let link: Record<string, unknown>;
-  try {
-    link = await call(f, o.baseUrl, "POST", `/api/device/sessions/${encodeURIComponent(s.session_id)}/challenge`, { nonce }, { signal: o.signal });
-  } catch (e) {
-    throw e instanceof LoginError && e.code === "rejected" ? new LoginError("challenge_failed", "security check failed or expired") : e;
-  }
-  if (typeof link.uuid !== "string" || typeof link.poll_token !== "string" || typeof link.verification_url !== "string") {
-    throw new LoginError("bad_response", "unrecognised login session");
-  }
-  // The server builds the link from its own configured host; keep path/query on the host we talk to.
-  const u = new URL(link.verification_url);
-  const verificationUrl = `${o.baseUrl.replace(/\/+$/, "")}${u.pathname}${u.search}${u.hash}`;
-  const expiresAt = Number(link.expires_at) * 1000;
-  o.onProgress?.({ phase: "waiting", verificationUrl, expiresAt });
-
-  let failures = 0;
-  for (;;) {
-    await sleep(interval, o.signal);
-    if (now() > expiresAt + interval) throw new LoginError("expired", "login link expired");
-    let d: Record<string, unknown>;
-    try {
-      d = await call(f, o.baseUrl, "POST", `/api/device/sessions/${encodeURIComponent(link.uuid)}/poll`, { poll_token: link.poll_token }, { signal: o.signal });
-      failures = 0;
-    } catch (e) {
-      if (e instanceof LoginError && e.code === "rejected") throw new LoginError("expired", "login link expired");
-      if (e instanceof LoginError && e.code in TRANSIENT && ++failures < MAX_POLL_FAILURES) continue;
-      throw e;
-    }
-    if (d.status === "approved") {
-      if (typeof d.client_secret !== "string" || !d.client_secret) throw new LoginError("bad_response", "unrecognised login result");
-      return { clientSecret: d.client_secret, tier: typeof d.tier === "string" ? d.tier : "free", username: typeof d.username === "string" ? d.username : "" };
-    }
-    if (d.status === "denied") throw new LoginError("denied", "login request was denied");
-    if (d.status === "expired") throw new LoginError("expired", "login link expired");
-    if (d.status !== "pending") throw new LoginError("bad_response", "unrecognised login status");
-  }
-}
-
-// ---- Email registration (new-api /api/device/register/*, port of the legacy src/cgs/register-flow.js) --------------
-
-/** `{sessionId, expiresAt, resendAt}` in milliseconds; the session is consumed by the code mail, so resending starts a new one. */
-export interface RegisterCodeSent {
-  sessionId: string;
-  expiresAt: number;
-  resendAt: number;
-}
-
-export type RegisterProgress = { phase: "creating" | "solving" | "sending" };
-
-export interface RegisterCodeOptions {
+export interface BaseOAuthOptions {
   baseUrl: string;
-  email: string;
   appVersion?: string;
   deviceName?: string;
   platform?: string;
+  scope?: string;
   signal?: AbortSignal;
-  onProgress?(p: RegisterProgress): void;
+  onProgress?(p: LoginProgress): void;
   fetch?: typeof fetch;
   now?: () => number;
 }
 
-/** Ask the server to mail a 6-digit code: create a session, solve its PoW, name the address. */
-export async function requestRegisterCode(o: RegisterCodeOptions): Promise<RegisterCodeSent> {
+export interface PkceLoginOptions extends BaseOAuthOptions {
+  timeoutMs?: number;
+  port?: number;
+}
+
+/**
+ * Default desktop / local CLI login: RFC 8252 loopback HTTP callback + PKCE S256 (`GET /auth/client-authorize` in browser
+ * -> `POST /cgi/client/auth/token` with `grant_type: "authorization_code"`).
+ */
+export async function pkceLogin(o: PkceLoginOptions): Promise<OAuthTokenResult> {
   const f = o.fetch ?? fetch;
   const now = o.now ?? Date.now;
+  const meta = deviceMeta(o);
+  const scope = o.scope ?? DEFAULT_SCOPE;
+  const timeoutMs = o.timeoutMs ?? DEFAULT_PKCE_TIMEOUT_MS;
   o.onProgress?.({ phase: "creating" });
-  try {
-    const data = await call(
-      f,
-      o.baseUrl,
-      "POST",
-      "/api/device/register/sessions",
-      {
-        device_name: (o.deviceName ?? os.hostname() ?? "unknown").slice(0, 64),
-        platform: (o.platform ?? `${os.type()} ${os.release()}`).slice(0, 64),
-        app_version: (o.appVersion ?? "0.0.0").slice(0, 32),
-      },
-      { signal: o.signal },
-    );
-    const ch = data.challenge as { prefix?: unknown; difficulty?: unknown; algorithm?: unknown } | undefined;
-    if (typeof data.session_id !== "string" || !data.session_id || !ch || typeof ch.prefix !== "string" || !Number.isInteger(ch.difficulty) || (ch.algorithm && ch.algorithm !== "sha256")) {
-      throw new LoginError("bad_response", "unrecognised security challenge");
-    }
 
-    o.onProgress?.({ phase: "solving" });
-    let nonce: string;
-    try {
-      nonce = await solvePow(ch.prefix, ch.difficulty as number, o.signal);
-    } catch (e) {
-      if (e instanceof LoginError && e.code === "aborted") throw e;
-      throw new LoginError("challenge_failed", "security check failed", { restart: true });
-    }
+  if (o.signal?.aborted) throw new LoginError("aborted", "cancelled");
 
-    o.onProgress?.({ phase: "sending" });
-    const sent = await call(f, o.baseUrl, "POST", `/api/device/register/sessions/${encodeURIComponent(data.session_id)}/code`, { nonce, email: o.email }, { signal: o.signal });
-    if (typeof sent.session_id !== "string" || !sent.session_id || !Number.isFinite(sent.expires_in)) {
-      throw new LoginError("bad_response", "unrecognised register session");
+  const codeVerifier = Buffer.from(randomBytes(32)).toString("base64url");
+  const codeChallenge = createHash("sha256").update(codeVerifier).digest("base64url");
+  const expectedState = Buffer.from(randomBytes(24)).toString("base64url");
+
+  const callback = Promise.withResolvers<{ code: string }>();
+  const server = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (reqUrl.pathname !== "/callback") {
+      res.writeHead(404, { "cache-control": "no-store" });
+      res.end();
+      return;
     }
-    const at = now();
-    return {
-      sessionId: sent.session_id,
-      expiresAt: at + Number(sent.expires_in) * 1000,
-      resendAt: at + (Number.isFinite(sent.resend_in) ? Number(sent.resend_in) : 60) * 1000,
-    };
-  } catch (e) {
-    throw asRegisterError(e);
+    const state = reqUrl.searchParams.get("state") ?? "";
+    if (state !== expectedState) {
+      res.writeHead(400, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(CALLBACK_HTML_ERR);
+      return;
+    }
+    const err = reqUrl.searchParams.get("error");
+    if (err) {
+      const desc = reqUrl.searchParams.get("error_description") ?? "";
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(CALLBACK_HTML_ERR);
+      callback.reject(mapTokenError(400, err, desc));
+      return;
+    }
+    const code = reqUrl.searchParams.get("code")?.trim() ?? "";
+    if (!code) {
+      res.writeHead(400, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(CALLBACK_HTML_ERR);
+      callback.reject(new LoginError("bad_response", "authorization callback missing code"));
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+    res.end(CALLBACK_HTML_OK);
+    callback.resolve({ code });
+  });
+
+  const listening = Promise.withResolvers<void>();
+  server.once("error", (err) => listening.reject(new LoginError("internal", `could not bind loopback callback: ${err.message}`)));
+  server.listen(o.port ?? 0, "127.0.0.1", () => listening.resolve());
+  await listening.promise;
+
+  const addr = server.address();
+  if (!addr || typeof addr === "string") {
+    server.close();
+    throw new LoginError("internal", "could not determine loopback callback port");
   }
+  const redirectUri = `http://127.0.0.1:${addr.port}/callback`;
+  const authUrl = new URL("/auth/client-authorize", o.baseUrl.replace(/\/+$/, ""));
+  authUrl.searchParams.set("redirect_uri", redirectUri);
+  authUrl.searchParams.set("code_challenge", codeChallenge);
+  authUrl.searchParams.set("code_challenge_method", "S256");
+  authUrl.searchParams.set("state", expectedState);
+  authUrl.searchParams.set("device_name", meta.deviceName);
+  authUrl.searchParams.set("platform", meta.platform);
+  authUrl.searchParams.set("app_version", meta.appVersion);
+  authUrl.searchParams.set("scope", scope);
+
+  const expiresAt = now() + timeoutMs;
+  const timer = setTimeout(() => callback.reject(new LoginError("expired", "login link expired")), timeoutMs);
+  const onAbort = () => callback.reject(new LoginError("aborted", "cancelled"));
+  o.signal?.addEventListener("abort", onAbort, { once: true });
+
+  let code: string;
+  try {
+    o.onProgress?.({ phase: "waiting", mode: "pkce", verificationUrl: authUrl.toString(), expiresAt });
+    ({ code } = await callback.promise);
+  } finally {
+    clearTimeout(timer);
+    o.signal?.removeEventListener("abort", onAbort);
+    server.closeAllConnections?.();
+    server.close();
+  }
+
+  const { status, data } = await callJson(
+    f,
+    o.baseUrl,
+    "POST",
+    "/cgi/client/auth/token",
+    {
+      grant_type: "authorization_code",
+      code,
+      redirect_uri: redirectUri,
+      code_verifier: codeVerifier,
+      platform: meta.platform,
+    },
+    o.signal,
+  );
+  if (status !== 200) {
+    const err = extractApiError(data);
+    throw mapTokenError(status, err.code, err.message ?? `token exchange failed (HTTP ${status})`);
+  }
+  return parseTokenSuccess(data, now());
 }
 
-export interface CompleteRegisterOptions {
-  baseUrl: string;
-  sessionId: string;
-  code: string;
-  password: string;
-  signal?: AbortSignal;
-  fetch?: typeof fetch;
+export interface DeviceCodeLoginOptions extends BaseOAuthOptions {
+  pollIntervalMs?: number;
 }
 
-/** Submit the mailed code and a password; the server creates the account and signs this device in. */
-export async function completeRegister(o: CompleteRegisterOptions): Promise<DeviceLoginResult> {
+/**
+ * SSH / headless fallback: RFC 8628 Device Code Flow (`POST /cgi/client/auth/device-codes` -> poll `POST /cgi/client/auth/token`).
+ */
+export async function deviceCodeLogin(o: DeviceCodeLoginOptions): Promise<OAuthTokenResult> {
   const f = o.fetch ?? fetch;
-  try {
-    const data = await call(
-      f,
-      o.baseUrl,
-      "POST",
-      `/api/device/register/sessions/${encodeURIComponent(o.sessionId)}/complete`,
-      { code: o.code.trim(), password: o.password },
-      { signal: o.signal },
-    );
-    if (typeof data.client_secret !== "string" || !data.client_secret) throw new LoginError("bad_response", "unrecognised register result");
-    return {
-      clientSecret: data.client_secret,
-      tier: typeof data.tier === "string" ? data.tier : "free",
-      username: typeof data.username === "string" ? data.username : "",
-    };
-  } catch (e) {
-    throw asRegisterError(e);
+  const now = o.now ?? Date.now;
+  const meta = deviceMeta(o);
+  const scope = o.scope ?? DEFAULT_SCOPE;
+  o.onProgress?.({ phase: "creating" });
+
+  const created = await callJson(
+    f,
+    o.baseUrl,
+    "POST",
+    "/cgi/client/auth/device-codes",
+    {
+      device_name: meta.deviceName,
+      platform: meta.platform,
+      app_version: meta.appVersion,
+      scope,
+    },
+    o.signal,
+  );
+  if (created.status !== 201 && created.status !== 200) {
+    const err = extractApiError(created.data);
+    throw mapTokenError(created.status, err.code, err.message ?? `could not start device login (HTTP ${created.status})`);
   }
+  const d = created.data;
+  const deviceCode = typeof d?.device_code === "string" ? d.device_code : "";
+  const userCode = typeof d?.user_code === "string" ? d.user_code : "";
+  const uriRaw =
+    (typeof d?.verification_uri_complete === "string" && d.verification_uri_complete) ||
+    (typeof d?.verification_uri === "string" && d.verification_uri) ||
+    "";
+  const expiresIn = typeof d?.expires_in === "number" && Number.isFinite(d.expires_in) && d.expires_in > 0 ? d.expires_in : 0;
+  if (!deviceCode || !userCode || !uriRaw || !expiresIn) {
+    throw new LoginError("bad_response", "unrecognised device code response");
+  }
+  const base = o.baseUrl.replace(/\/+$/, "");
+  const parsedUri = new URL(uriRaw, base);
+  const verificationUrl = `${base}${parsedUri.pathname}${parsedUri.search}${parsedUri.hash}`;
+  const expiresAt = now() + expiresIn * 1000;
+  let intervalMs = o.pollIntervalMs ?? (typeof d?.interval === "number" && Number.isFinite(d.interval) && d.interval >= 0 ? d.interval * 1000 : 5000);
+
+  o.onProgress?.({ phase: "waiting", mode: "device_code", verificationUrl, userCode, expiresAt });
+
+  let failures = 0;
+  for (;;) {
+    await sleep(intervalMs, o.signal);
+    if (now() > expiresAt + intervalMs) throw new LoginError("expired", "login code expired");
+    let res: { status: number; data: Record<string, unknown> | null };
+    try {
+      res = await callJson(
+        f,
+        o.baseUrl,
+        "POST",
+        "/cgi/client/auth/token",
+        {
+          grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+          device_code: deviceCode,
+          platform: meta.platform,
+        },
+        o.signal,
+      );
+      failures = 0;
+    } catch (e) {
+      if (e instanceof LoginError && e.code in TRANSIENT && ++failures < MAX_POLL_FAILURES) continue;
+      throw e;
+    }
+
+    if (res.status === 200) return parseTokenSuccess(res.data, now());
+    const err = extractApiError(res.data);
+    if (err.code === "authorization_pending") continue;
+    if (err.code === "slow_down") {
+      intervalMs += 5000;
+      continue;
+    }
+    const mapped = mapTokenError(res.status, err.code, err.message ?? `device token exchange failed (HTTP ${res.status})`);
+    if (mapped.code in TRANSIENT && ++failures < MAX_POLL_FAILURES) continue;
+    throw mapped;
+  }
+}
+
+export interface OAuthLoginOptions extends PkceLoginOptions, DeviceCodeLoginOptions {
+  mode?: OAuthFlowMode;
+  env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * Selects PKCE loopback (default for desktop and local GUI CLI) or Device Code Flow (SSH / headless).
+ */
+export function oauthLogin(o: OAuthLoginOptions): Promise<OAuthTokenResult> {
+  const mode = o.mode ?? "auto";
+  const useDevice = mode === "device_code" || (mode === "auto" && shouldUseDeviceCode(o.env));
+  return useDevice ? deviceCodeLogin(o) : pkceLogin(o);
 }
 
 export interface RevokeOptions {
   baseUrl: string;
-  clientSecret: string;
+  accessToken: string;
   fetch?: typeof fetch;
   signal?: AbortSignal;
   timeoutMs?: number;
 }
 
 /**
- * POST <baseUrl>/api/device/logout (Bearer): the server deletes exactly this client. Never rejects: a sign-out clears the
- * local credential whether or not the server could be told (`revoked` | `already-revoked` | `error`).
+ * `POST <baseUrl>/cgi/client/logout` (Bearer): the server revokes this device credential and its refresh token family.
+ * Never rejects: sign-out clears the local credential whether or not the server could be reached.
  */
 export async function revokeDeviceClient(o: RevokeOptions): Promise<"revoked" | "already-revoked" | "error"> {
   const f = o.fetch ?? fetch;
   const signal = AbortSignal.any([...(o.signal ? [o.signal] : []), AbortSignal.timeout(o.timeoutMs ?? 10_000)]);
   try {
-    const res = await f(`${o.baseUrl.replace(/\/+$/, "")}/api/device/logout`, {
+    const res = await f(`${o.baseUrl.replace(/\/+$/, "")}/cgi/client/logout`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${o.clientSecret}`, Accept: "application/json" },
+      headers: { Authorization: `Bearer ${o.accessToken}`, Accept: "application/json" },
       signal,
     });
     await res.arrayBuffer().catch(() => {});
-    if (res.status === 200) return "revoked";
+    if (res.status === 204 || res.status === 200) return "revoked";
     if (res.status === 401) return "already-revoked";
     return "error";
   } catch {

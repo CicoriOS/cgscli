@@ -32,16 +32,17 @@ function configureFrom(params: unknown): Configure {
   if (!command || command.length === 0) throw new Error("command_required");
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(record(p.env))) if (typeof v === "string") env[k] = v;
+  const deviceId = typeof p.deviceId === "number" && Number.isSafeInteger(p.deviceId) && p.deviceId > 0 ? p.deviceId : undefined;
   return {
     baseUrl: text(p, "baseUrl"),
-    clientSecret: text(p, "clientSecret"),
+    accessToken: text(p, "accessToken"),
+    ...(deviceId !== undefined ? { deviceId } : {}),
     deviceName: text(p, "deviceName"),
     agentDir: text(p, "agentDir"),
     command,
     env,
   };
 }
-
 export async function open(stateDir: string, key: string, params: unknown): Promise<RemoteDaemonUnit> {
   const given = record(params).stateFile;
   const file = typeof given === "string" && path.isAbsolute(given) ? given : path.join(stateDir, `${key}.json`);

@@ -2,6 +2,7 @@
 // relay link, the sessions behind it and the session host. Everything is injected so it runs and tests without omp.
 // The omp-facing shell is module.ts.
 import { createHost, type ChildStatus, type Host, type HostOptions, type HostResponse, type SocketHandlers, type Who } from "../host/index.ts";
+import { createTokenManager, readAccount, type TokenManager } from "../../account.ts";
 import { DeviceRelay, remoteApi, type RelayAccount, type RelayCallbacks } from "./relay.ts";
 import { Sessions, type SessionsStatus } from "./sessions.ts";
 import { LIVE_PREFIX, LiveRegistry, type LiveTunnel } from "./live.ts";
@@ -26,14 +27,14 @@ export type { Who } from "../host/index.ts";
 /** What the omp process knows and the daemon must not guess: the account, the device and how to launch a session. */
 export interface Configure {
   baseUrl: string;
-  clientSecret: string;
+  accessToken: string;
+  deviceId?: number;
   deviceName: string;
   agentDir: string;
   /** The omp command for a session: `[cgs, "--mode", "rpc-ui"]`. */
   command: string[];
   env: Record<string, string>;
 }
-
 /** The parts of the live-terminal registry the unit uses. Tests inject a stub; `LiveRegistry` implements it. */
 export interface LiveSessions {
   /** A TUI on `channel` (`live:<id>`). */
@@ -70,13 +71,14 @@ export interface UnitDeps {
   live?(): LiveSessions;
   /** Account polling; tests inject a fake transport, clock and timers. */
   fetch?: AccountFetch;
+  /** Optional token manager override (default: locked credentials.json in `cfg.agentDir` when present). */
+  tokenManager?: TokenManager;
   /** The relay-tunnel bundle the server declares, or null; the Router that carries `fetch` takes it. */
   onTunnel?(bundle: unknown | null): void;
   timers?: AccountTimers;
-  tierIntervalMs?: number;
-  usageIntervalMs?: number;
+  syncIntervalMs?: number;
+  accountIntervalMs?: number;
 }
-
 export function defaultDeps(file: string): UnitDeps {
   return {
     file,
@@ -161,9 +163,15 @@ export class RemoteUnit {
   }
 
   async configure(cfg: Configure): Promise<UnitStatus> {
-    const changed = !this.#cfg || this.#cfg.baseUrl !== cfg.baseUrl || this.#cfg.clientSecret !== cfg.clientSecret;
+    const sameIdentity =
+      this.#cfg !== null &&
+      this.#cfg.baseUrl === cfg.baseUrl &&
+      this.#cfg.agentDir === cfg.agentDir &&
+      (cfg.deviceId !== undefined && this.#cfg.deviceId !== undefined
+        ? cfg.deviceId === this.#cfg.deviceId
+        : this.#cfg.accessToken === cfg.accessToken);
     this.#cfg = cfg;
-    if (changed) {
+    if (!sameIdentity) {
       this.#refused = null;
       this.#stopLink();
       // New credentials: the old poller's last value and revoked flag belong to the old account.
@@ -309,9 +317,26 @@ export class RemoteUnit {
     return this.#state;
   }
 
+  #tokenManager(): TokenManager | undefined {
+    if (this.#deps.tokenManager) return this.#deps.tokenManager;
+    const cfg = this.#cfg;
+    if (!cfg || !readAccount(cfg.agentDir)) return undefined;
+    const via = this.#deps.fetch ?? ((request: Request) => trafficFor().fetch(request));
+    return createTokenManager({
+      agentDir: cfg.agentDir,
+      via,
+      trafficBase: cfg.baseUrl,
+    });
+  }
+
   #account(): RelayAccount {
     if (!this.#cfg) throw new Error("not_configured");
-    return { baseUrl: this.#cfg.baseUrl, clientSecret: this.#cfg.clientSecret };
+    const tm = this.#tokenManager();
+    return {
+      baseUrl: this.#cfg.baseUrl,
+      accessToken: this.#cfg.accessToken,
+      ...(tm ? { tokenManager: tm } : {}),
+    };
   }
 
   /** The session host is created on first use: a device nobody connects to never spawns an omp child. */
@@ -412,14 +437,16 @@ export class RemoteUnit {
 
   #startAccount(): void {
     if (!this.#cfg || this.#accountPoller) return;
+    const tm = this.#tokenManager();
     const poller: AccountPoller = new AccountPoller({
-      credentials: () => (this.#cfg ? { baseUrl: this.#cfg.baseUrl, clientSecret: this.#cfg.clientSecret } : null),
+      credentials: () => (this.#cfg ? { baseUrl: this.#cfg.baseUrl, accessToken: this.#cfg.accessToken, agentDir: this.#cfg.agentDir } : null),
+      ...(tm ? { tokenManager: tm } : {}),
       now: this.#deps.now,
       ...(this.#deps.fetch ? { fetch: this.#deps.fetch } : {}),
       ...(this.#deps.onTunnel ? { onTunnel: this.#deps.onTunnel } : {}),
       ...(this.#deps.timers ? { timers: this.#deps.timers } : {}),
-      ...(this.#deps.tierIntervalMs !== undefined ? { tierIntervalMs: this.#deps.tierIntervalMs } : {}),
-      ...(this.#deps.usageIntervalMs !== undefined ? { usageIntervalMs: this.#deps.usageIntervalMs } : {}),
+      ...(this.#deps.syncIntervalMs !== undefined ? { syncIntervalMs: this.#deps.syncIntervalMs } : {}),
+      ...(this.#deps.accountIntervalMs !== undefined ? { accountIntervalMs: this.#deps.accountIntervalMs } : {}),
       // A poller replaced by a new login may still have a request in flight: only the current one pushes.
       onChange: (snapshot) => {
         if (this.#accountPoller === poller) this.#broadcastAccount(snapshot);
@@ -446,9 +473,9 @@ export class RemoteUnit {
       return;
     }
     if (this.#link) return;
-    const cfg = this.#cfg!;
+    const acct = this.#account();
     const link = this.#deps.createLink(
-      { baseUrl: cfg.baseUrl, clientSecret: cfg.clientSecret },
+      acct,
       {
         open: (sid) => this.#sessions.open(sid),
         data: (sid, bytes) => this.#sessions.data(sid, bytes),

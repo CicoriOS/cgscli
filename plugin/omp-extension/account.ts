@@ -1,22 +1,45 @@
-// Account state of the CGS extension: the stored client credential (kept in @cgscli/connect, so the desktop sidecar
-// reads the same file without importing this extension) and the model list, prices and capabilities fetched with it.
-// Server calls leave through the cgsconnect router; the provider hub's manifest feeds omp on login and restart.
+// Account state of the CGS extension: OAuth tokens + /cgi/client/bootstrap model/pricing/capability cache
+// (kept in @cgscli/connect, so the desktop sidecar reads the same file without importing this extension).
 export {
   ANTIGRAVITY_KEY_ENV,
   CURRENCY_ENV,
+  DEFAULT_SAFEGUARD_RULES,
+  NANO_PER_UNIT,
+  REFRESH_SKEW_MS,
   SECRET_ENV,
+  HttpStatusError,
+  TokenRevokedError,
   applyCredentialEnv,
   applyCurrencyEnv,
+  clearAccount,
+  createTokenManager,
+  credentialsLockPath,
   credentialsPath,
-  fetchModelCapabilities,
-  fetchModelIds,
-  fetchPricing,
+  extractApiError,
+  fetchBootstrap,
+  fetchClientAccount,
+  formatNanoAmount,
+  getFreshAccount,
+  parseBootstrapPayload,
+  parseClientAccount,
   parseCurrency,
   parseModelCapabilities,
+  parseSafeguardConfig,
+  parseSafeguardRules,
   readAccount,
+  refreshAccount,
   writeAccount,
   type Account,
+  type BootstrapData,
+  type ClientAccountInfo,
   type Currency,
   type FetchVia as Via,
-  type Pricing,
+  type RefreshAccountOptions,
+  type TokenManager,
+} from "@cgscli/connect";
+export type {
+  SafeguardAffinityProfile,
+  SafeguardConfig,
+  SafeguardRegexRule,
+  SafeguardRulesConfig,
 } from "@cgscli/connect";

@@ -1,6 +1,6 @@
 import { displayName } from "./display-name.ts";
-// Channel classification, model manifest and the channel path prefix (docs: cgsconnect/providers.md, ADR 0021, ADR 0022).
-import type { ModelCapabilities, ModelEntry, ModelManifest, ThinkingDeclaration } from "../contracts.ts";
+// Channel classification, model manifest and the channel path prefix (docs: cgsconnect/providers.md, ADR 0021, ADR 0022, ADR 0060).
+import type { ModelCapabilities, ModelEntry, ModelManifest, ThinkingDeclaration, VendorFamily } from "../contracts.ts";
 
 export const CHANNELS = ["cgs-claude", "cgs-antigravity", "cgs-codex", "cgs-openai"] as const;
 export type Channel = (typeof CHANNELS)[number];
@@ -16,8 +16,12 @@ export const CHANNEL_API: Record<Channel, { api: string; pathSuffix: string }> =
 const CODEX_ID = /^(gpt|o\d|codex|chatgpt)|astra/i;
 const NON_CHAT_ID = /(^|[-_./])(image|images|imagen|dall-?e|embedding|embeddings|embed|whisper|tts|transcribe|moderation|rerank|sora|veo|video)([-_./\d]|$)/i;
 
-export function channelForModel(id: string): Channel | null {
+export function channelForModel(id: string, family?: VendorFamily): Channel | null {
   if (NON_CHAT_ID.test(id)) return null;
+  if (family === "anthropic") return "cgs-claude";
+  if (family === "google") return "cgs-antigravity";
+  if (family === "openai") return CODEX_ID.test(id) ? "cgs-codex" : "cgs-openai";
+  if (family === "other") return "cgs-openai";
   if (/^claude/i.test(id)) return "cgs-claude";
   if (/^gemini/i.test(id)) return "cgs-antigravity";
   if (CODEX_ID.test(id)) return "cgs-codex";
@@ -40,11 +44,18 @@ export function manifestPrice(p: SitePrice | undefined): ModelEntry["price"] | u
   return { input: p.input, output: p.output, cacheRead: Number(p.cache_read) || 0, cacheWrite: Number(p.cache_write) || 0 };
 }
 
-/** Manifest the extension registers from. `localBase` is the local endpoint (with its session token path). */
-export function buildManifest(localBase: string, modelIds: string[], pricing: Record<string, SitePrice> = {}, capabilities: ModelCapabilities = {}): ModelManifest {
+/** Manifest the extension registers from. `localBase` is the local endpoint. */
+export function buildManifest(
+  localBase: string,
+  modelIds: string[],
+  pricing: Record<string, SitePrice> = {},
+  capabilities: ModelCapabilities = {},
+  families: Record<string, VendorFamily> = {},
+  displayNames: Record<string, string> = {},
+): ModelManifest {
   const by = new Map<Channel, ModelEntry[]>();
   for (const id of new Set(modelIds.map((m) => m.trim()).filter(Boolean))) {
-    const ch = channelForModel(id);
+    const ch = channelForModel(id, families[id]);
     if (!ch) continue;
     const declared = capabilities[id];
     const levels = declared?.thinking_levels;
@@ -53,7 +64,7 @@ export function buildManifest(localBase: string, modelIds: string[], pricing: Re
     const list = by.get(ch) ?? [];
     list.push({
       id,
-      name: displayName(id),
+      name: displayNames[id]?.trim() || displayName(id),
       ...(declared?.context_window ? { contextWindow: declared.context_window } : {}),
       ...(declared?.max_output_tokens ? { maxTokens: declared.max_output_tokens } : {}),
       ...(reasoning === undefined ? {} : { reasoning }),

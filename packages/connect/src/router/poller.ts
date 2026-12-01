@@ -1,170 +1,284 @@
-// Periodic account polling moved from the Electron main process (legacy src/cgs/controller.js, tier.js, usage.js, tunnel.js).
-// Requests go through the Router, so they take the relay when direct is down. Credentials are supplied by the caller.
+// Periodic account & tunnel polling through the cgsconnect Router (cgsapi ADR 0013, client ADR 0060).
 import type { Router } from "../contracts.ts";
+import {
+  extractApiError,
+  fetchBootstrap,
+  fetchClientAccount,
+  formatNanoAmount,
+  HttpStatusError,
+  parseBootstrapPayload,
+  TokenRevokedError,
+  type BootstrapData,
+  type ClientAccountInfo,
+  type Currency,
+  type TokenManager,
+} from "../account.ts";
 
-export const TIER_INTERVAL_MS = 30 * 60_000;
-export const USAGE_INTERVAL_MS = 5 * 60_000;
+export const SYNC_INTERVAL_MS = 30 * 60_000;
+export const ACCOUNT_INTERVAL_MS = 5 * 60_000;
 
-export interface DeviceCredentials { baseUrl: string; clientSecret: string }
-export interface ClientInfo { os: string; version: string }
-
-export interface Subscription {
-  id: number; planId: number; planTitle: string; amountTotal: number; amountUsed: number; totalDisplay: string; usedDisplay: string;
-  unlimited: boolean; resetPeriod: string; nextResetAt: number; startTime: number; endTime: number;
-  dailyTokenLimits: { model: string; limit: number; used: number; resetAt: number }[];
+export interface DeviceCredentials {
+  baseUrl: string;
+  accessToken: string;
 }
-export interface Usage {
-  tier: string | null; username: string | null;
-  balance: { quota: number; usedQuota: number; display: string };
-  subscriptions: Subscription[]; generatedAt: number;
+
+export interface ClientInfo {
+  os: string;
+  version: string;
+}
+
+export interface WalletInfo {
+  balanceNano: number;
+  reservedNano: number;
+  availableNano: number;
+  bonusNano: number;
+  totalSpentNano: number;
+  requestCount: number;
+  display: string;
+}
+
+export interface AccountUsage {
+  userId: number;
+  deviceId: number;
+  username: string;
+  remoteEnabled: boolean;
+  remoteControlAllowed: boolean;
+  wallet: WalletInfo;
+  generatedAt: number;
 }
 
 export interface PollerEvents {
-  onTier?(t: { tier: string; username: string | null }): void;
-  /** Server default layout (/api/device/layout), raw `data`; fetched on the first successful tier check after login only. */
+  onAccount?(account: AccountUsage): void;
+  onBootstrap?(bootstrap: BootstrapData): void;
+  /** Server default layout (`GET /cgi/client/bootstrap -> layout`). */
   onLayout?(layout: unknown): void;
-  onUsage?(u: { usage: Usage | null; stale: boolean; fetchedAt: number }): void;
-  /** Server answered 401: the credential is revoked; polling stops until `login()`. */
+  onUsage?(u: { usage: AccountUsage | null; stale: boolean; fetchedAt: number }): void;
+  /** Credential revoked (401 on refresh or unrecoverable 401): polling stops until `login()`. */
   onLoggedOut?(): void;
 }
 
 export interface PollerOptions extends PollerEvents {
   router: Router;
   credentials(): DeviceCredentials | null;
+  tokenManager?: TokenManager;
+  currency?: () => Currency | null | undefined;
   client: ClientInfo;
-  tierIntervalMs?: number;
-  usageIntervalMs?: number;
+  syncIntervalMs?: number;
+  accountIntervalMs?: number;
 }
 
 export type Outcome = "ok" | "unauthorized" | "error" | "signed-out";
 
-const num = (v: unknown) => (Number.isFinite(Number(v)) ? Number(v) : 0);
-const str = (v: unknown) => (typeof v === "string" ? v : "");
-const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
-const obj = (v: unknown): Record<string, unknown> => (v && typeof v === "object" ? (v as Record<string, unknown>) : {});
-const PERIODS = ["never", "daily", "weekly", "monthly", "custom"];
-
-export function normalizeUsage(data: unknown): Usage | null {
-  if (!data || typeof data !== "object") return null;
-  const d = obj(data), b = obj(d.balance);
+export function normalizeAccountUsage(raw: ClientAccountInfo, currency?: Currency | null): AccountUsage {
   return {
-    tier: str(d.tier) || null, username: str(d.username) || null,
-    balance: { quota: num(b.quota), usedQuota: num(b.used_quota), display: str(b.cny_display) || str(b.display) },
-    generatedAt: num(d.generated_at),
-    subscriptions: list(d.subscriptions).map((raw) => {
-      const s = obj(raw);
-      const total = Math.max(0, num(s.amount_total));
-      return {
-        id: num(s.id), planId: num(s.plan_id), planTitle: str(s.plan_title), amountTotal: total, amountUsed: Math.max(0, num(s.amount_used)),
-        totalDisplay: str(s.amount_total_display), usedDisplay: str(s.amount_used_display), unlimited: total === 0,
-        resetPeriod: PERIODS.includes(str(s.reset_period)) ? str(s.reset_period) : "never",
-        nextResetAt: num(s.next_reset_at), startTime: num(s.start_time), endTime: num(s.end_time),
-        dailyTokenLimits: list(s.daily_token_limits).map(obj).filter((l) => str(l.model)).map((l) => ({ model: str(l.model), limit: Math.max(0, num(l.limit)), used: Math.max(0, num(l.used)), resetAt: num(l.reset_at) })),
-      };
-    }),
+    userId: raw.user.id,
+    deviceId: raw.device.id,
+    username: raw.user.username,
+    remoteEnabled: raw.device.remoteEnabled,
+    remoteControlAllowed: raw.entitlements.remoteControl,
+    wallet: {
+      ...raw.wallet,
+      display: formatNanoAmount(raw.wallet.availableNano, currency),
+    },
+    generatedAt: raw.generatedAt,
   };
 }
 
+export { parseBootstrapPayload };
+
 export class Poller {
-  private tierTimer: ReturnType<typeof setInterval> | null = null;
-  private usageTimer: ReturnType<typeof setInterval> | null = null;
+  private syncTimer: ReturnType<typeof setInterval> | null = null;
+  private accountTimer: ReturnType<typeof setInterval> | null = null;
   private revoked = false;
   private layoutApplied = false;
-  private usage: Usage | null = null;
+  private bootstrapEtag: string | undefined;
+  private currency: Currency | null = null;
+  private usage: AccountUsage | null = null;
   private stale = false;
   private fetchedAt = 0;
-  private tierInflight: Promise<Outcome> | null = null;
-  private usageInflight: Promise<Outcome> | null = null;
+  private syncInflight: Promise<Outcome> | null = null;
+  private accountInflight: Promise<Outcome> | null = null;
 
   constructor(private o: PollerOptions) {}
 
   start(): Promise<Outcome> {
     this.schedule();
-    void this.refreshUsage();
-    return this.refreshTier();
+    void this.refreshAccount();
+    return this.refreshSync();
   }
 
   stop() {
-    clearInterval(this.tierTimer ?? undefined); this.tierTimer = null;
-    clearInterval(this.usageTimer ?? undefined); this.usageTimer = null;
+    clearInterval(this.syncTimer ?? undefined);
+    this.syncTimer = null;
+    clearInterval(this.accountTimer ?? undefined);
+    this.accountTimer = null;
   }
 
   /** A fresh login: trust the credential again. */
   login(): Promise<Outcome> {
-    this.revoked = false; this.layoutApplied = false; this.usage = null; this.stale = false;
+    this.revoked = false;
+    this.layoutApplied = false;
+    this.bootstrapEtag = undefined;
+    this.usage = null;
+    this.stale = false;
     this.schedule();
-    void this.refreshUsage();
-    return this.refreshTier();
+    void this.refreshAccount();
+    return this.refreshSync();
   }
 
   private schedule() {
     if (this.revoked) return;
-    this.tierTimer ??= setInterval(() => void this.refreshTier(), this.o.tierIntervalMs ?? TIER_INTERVAL_MS);
-    this.usageTimer ??= setInterval(() => void this.refreshUsage(), this.o.usageIntervalMs ?? USAGE_INTERVAL_MS);
-    this.tierTimer.unref?.(); this.usageTimer.unref?.();
+    this.syncTimer ??= setInterval(() => void this.refreshSync(), this.o.syncIntervalMs ?? SYNC_INTERVAL_MS);
+    this.accountTimer ??= setInterval(() => void this.refreshAccount(), this.o.accountIntervalMs ?? ACCOUNT_INTERVAL_MS);
+    this.syncTimer.unref?.();
+    this.accountTimer.unref?.();
   }
 
   private markRevoked() {
-    this.revoked = true; this.usage = null; this.stale = false;
+    this.revoked = true;
+    this.usage = null;
+    this.stale = false;
     this.stop();
     this.o.onUsage?.({ usage: null, stale: false, fetchedAt: this.fetchedAt });
     this.o.onLoggedOut?.();
   }
 
-  private async get(c: DeviceCredentials, p: string): Promise<{ status: number; data: unknown } | null> {
-    try {
-      const r = await this.o.router.fetch(new Request(`${c.baseUrl.replace(/\/+$/, "")}${p}`, {
-        headers: { Authorization: `Bearer ${c.clientSecret}`, "X-Client-OS": this.o.client.os.slice(0, 64), "X-Client-Version": this.o.client.version.slice(0, 32) },
-        signal: AbortSignal.timeout(15_000),
-      }));
-      const body: unknown = await r.json().catch(() => null);
-      return { status: r.status, data: obj(body).success === true ? obj(body).data : null };
-    } catch { return null; }
-  }
-
-  refreshTier(): Promise<Outcome> {
-    this.tierInflight ??= this.runTier().finally(() => { this.tierInflight = null; });
-    return this.tierInflight;
-  }
-
-  private async runTier(): Promise<Outcome> {
-    const c = this.o.credentials();
-    if (!c) return "signed-out";
-    const res = await this.get(c, "/api/device/tier");
-    if (!res) return "error";
-    if (res.status === 401) { this.markRevoked(); return "unauthorized"; }
-    const d = obj(res.data);
-    if (res.status !== 200 || !str(d.tier)) return "error";
-    this.revoked = false;
-    this.o.onTier?.({ tier: str(d.tier), username: str(d.username) || null });
-    // The server's tunnel bundle goes to the router as is; the router verifies it against its roots.
-    const t = await this.get(c, "/api/device/tunnel");
-    if (t && t.status === 200) {
-      const td = obj(t.data);
-      try { if (td.enabled && td.bundle) this.o.router.setTunnel(td.bundle); else this.o.router.clearTunnel(); } catch { /* unverifiable bundle: keep the old one */ }
+  private async resolveCreds(): Promise<DeviceCredentials | null> {
+    if (this.o.tokenManager) {
+      try {
+        const acct = await this.o.tokenManager.getAccount();
+        if (acct) {
+          this.currency ??= acct.currency ?? null;
+          return { baseUrl: acct.baseUrl, accessToken: acct.accessToken };
+        }
+      } catch (e) {
+        if (e instanceof TokenRevokedError) {
+          this.markRevoked();
+          return null;
+        }
+        throw e;
+      }
     }
-    if (!this.layoutApplied) {
-      const l = await this.get(c, "/api/device/layout");
-      if (l && l.status === 200 && l.data) { this.layoutApplied = true; this.o.onLayout?.(l.data); }
+    return this.o.credentials();
+  }
+
+  private async withAuth<T>(run: (creds: DeviceCredentials) => Promise<T>): Promise<{ ok: true; value: T } | { ok: false; outcome: Outcome }> {
+    let creds: DeviceCredentials | null;
+    try {
+      creds = await this.resolveCreds();
+    } catch {
+      return { ok: false, outcome: "error" };
+    }
+    if (this.revoked) return { ok: false, outcome: "unauthorized" };
+    if (!creds) return { ok: false, outcome: "signed-out" };
+    try {
+      return { ok: true, value: await run(creds) };
+    } catch (e) {
+      if (e instanceof HttpStatusError && e.status === 401) {
+        if (this.o.tokenManager) {
+          try {
+            const refreshed = await this.o.tokenManager.refreshAfter401(creds.accessToken);
+            if (refreshed) {
+              return { ok: true, value: await run({ baseUrl: refreshed.baseUrl, accessToken: refreshed.accessToken }) };
+            }
+          } catch (re) {
+            if (re instanceof TokenRevokedError || (re instanceof HttpStatusError && re.status === 401)) {
+              this.markRevoked();
+              return { ok: false, outcome: "unauthorized" };
+            }
+            return { ok: false, outcome: "error" };
+          }
+        }
+        this.markRevoked();
+        return { ok: false, outcome: "unauthorized" };
+      }
+      return { ok: false, outcome: "error" };
+    }
+  }
+
+  refreshSync(): Promise<Outcome> {
+    this.syncInflight ??= this.runSync().finally(() => {
+      this.syncInflight = null;
+    });
+    return this.syncInflight;
+  }
+
+  private async runSync(): Promise<Outcome> {
+    const bootRes = await this.withAuth((c) =>
+      fetchBootstrap((r) => this.o.router.fetch(r), c.baseUrl, c.accessToken, { etag: this.bootstrapEtag, allowEmpty: true }),
+    );
+    if (!bootRes.ok) return bootRes.outcome;
+    this.revoked = false;
+    const boot = bootRes.value;
+    if (boot.etag) this.bootstrapEtag = boot.etag;
+    if (!boot.notModified) {
+      if (boot.currency) this.currency = boot.currency;
+      this.o.onBootstrap?.(boot);
+      if (!this.layoutApplied && boot.layout) {
+        this.layoutApplied = true;
+        this.o.onLayout?.(boot.layout);
+      }
+    }
+
+    const tunnelRes = await this.withAuth(async (c) => {
+      const r = await this.o.router.fetch(
+        new Request(`${c.baseUrl.replace(/\/+$/, "")}/cgi/client/tunnel`, {
+          headers: {
+            Authorization: `Bearer ${c.accessToken}`,
+            Accept: "application/json",
+            "X-Client-OS": this.o.client.os.slice(0, 64),
+            "X-Client-Version": this.o.client.version.slice(0, 32),
+          },
+          signal: AbortSignal.timeout(15_000),
+        }),
+      );
+      const body = await r.json().catch(() => null);
+      if (r.status !== 200) {
+        const err = extractApiError(body);
+        throw new HttpStatusError(r.status, err.code, err.message ?? `HTTP ${r.status}`);
+      }
+      return body as Record<string, unknown> | null;
+    });
+    if (tunnelRes.ok && tunnelRes.value) {
+      try {
+        if (tunnelRes.value.enabled && tunnelRes.value.bundle) this.o.router.setTunnel(tunnelRes.value.bundle);
+        else this.o.router.clearTunnel();
+      } catch {
+        // Unverifiable bundle: keep the old one.
+      }
     }
     return "ok";
   }
 
-  refreshUsage(): Promise<Outcome> {
-    this.usageInflight ??= this.runUsage().finally(() => { this.usageInflight = null; });
-    return this.usageInflight;
+  refreshAccount(): Promise<Outcome> {
+    this.accountInflight ??= this.runAccount().finally(() => {
+      this.accountInflight = null;
+    });
+    return this.accountInflight;
   }
 
-  private async runUsage(): Promise<Outcome> {
+  private async runAccount(): Promise<Outcome> {
     if (this.revoked) return "unauthorized";
-    const c = this.o.credentials();
-    if (!c) return "signed-out";
-    const res = await this.get(c, "/api/device/usage");
-    if (res?.status === 401) { this.markRevoked(); return "unauthorized"; }
-    const usage = res && res.status === 200 ? normalizeUsage(res.data) : null;
-    if (usage) { this.usage = usage; this.stale = false; this.fetchedAt = Date.now(); }
-    else if (this.usage) this.stale = true;
+    const res = await this.withAuth((c) =>
+      fetchClientAccount((r) => this.o.router.fetch(r), c.baseUrl, c.accessToken, {
+        clientOs: this.o.client.os,
+        clientVersion: this.o.client.version,
+      }),
+    );
+    if (!res.ok) {
+      if (res.outcome === "error" && this.usage) {
+        this.stale = true;
+        this.o.onUsage?.({ usage: this.usage, stale: this.stale, fetchedAt: this.fetchedAt });
+      }
+      return res.outcome;
+    }
+    const currency = this.o.currency?.() ?? this.currency;
+    const usage = normalizeAccountUsage(res.value, currency);
+    this.usage = usage;
+    this.stale = false;
+    this.fetchedAt = Date.now();
+    this.o.onAccount?.(usage);
     this.o.onUsage?.({ usage: this.usage, stale: this.stale, fetchedAt: this.fetchedAt });
-    return usage ? "ok" : "error";
+    return "ok";
   }
 }

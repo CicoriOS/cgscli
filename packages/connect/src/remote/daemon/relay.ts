@@ -1,14 +1,16 @@
-// Device side of the relay (`WS /relay`; ADR 0036 §4 and §8, cgsconnect/relay-protocol.md). The device dials out with its
-// client credential, keeps the link up with capped exponential backoff, and multiplexes sessions by sid. The relay only
-// sees envelopes; `data` payloads are end-to-end Noise messages that this module never inspects.
+// Device side of the relay (`GET /cgi/relay`; cgsapi ADR 0013, client ADR 0036/0057/0060). The device dials out
+// with its Bearer `cgc_` access token (refreshing via TokenManager before reconnects), keeps the link up with capped
+// exponential backoff, and multiplexes sessions by sid. The relay only sees envelopes; `data` payloads are E2E Noise.
+import { extractApiError, parseClientAccount, TokenRevokedError, type TokenManager } from "../../account.ts";
 import { ENVELOPE_VERSION, parseEnvelope, type CtlBody } from "../envelope.ts";
 
 export interface RelayAccount {
   baseUrl: string;
-  clientSecret: string;
+  accessToken: string;
+  tokenManager?: TokenManager;
 }
 
-/** How the relay socket is opened: through the Router, which picks the node and the route (ADR 0036 section 4; remote.md). */
+/** How the relay socket is opened: through the Router, which picks the node and the route (ADR 0057). */
 export type Connect = (path: string, headers: Record<string, string>) => Promise<WebSocket>;
 
 export interface RelayCallbacks {
@@ -22,15 +24,14 @@ const RECONNECT_INITIAL_MS = 1_000;
 const RECONNECT_CAP_MS = 30_000;
 const REMOTE_API_TIMEOUT_MS = 15_000;
 const CLOSE_ABNORMAL = 1006;
-const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
-
+const CLOSE_UNAUTHENTICATED = 4401;
+const LOOPBACK_HOSTS: Record<string, true> = { localhost: true, "127.0.0.1": true, "[::1]": true };
 // Delay before reconnect attempt `attempt` (0-based): 1 s, 2 s, 4 s, ... capped at 30 s.
 export function reconnectDelayMs(attempt: number): number {
   return Math.min(RECONNECT_CAP_MS, RECONNECT_INITIAL_MS * 2 ** attempt);
 }
 
 // `path` under `baseUrl`. Only https, or http to a loopback host, is allowed; credentials in the URL are refused.
-// Errors carry fixed codes only, never the URL.
 function endpoint(baseUrl: string, path: string): URL {
   let u: URL;
   try {
@@ -38,7 +39,7 @@ function endpoint(baseUrl: string, path: string): URL {
   } catch {
     throw new Error("relay_url_invalid");
   }
-  if (u.protocol !== "https:" && !(u.protocol === "http:" && LOOPBACK_HOSTS.has(u.hostname))) throw new Error("relay_url_insecure");
+  if (u.protocol !== "https:" && !(u.protocol === "http:" && Object.hasOwn(LOOPBACK_HOSTS, u.hostname))) throw new Error("relay_url_insecure");
   if (u.username || u.password) throw new Error("relay_url_credentials");
   u.pathname = `${u.pathname.replace(/\/+$/, "")}${path}`;
   u.search = "";
@@ -46,17 +47,19 @@ function endpoint(baseUrl: string, path: string): URL {
   return u;
 }
 
-function bearer(clientSecret: string): string {
-  if (!clientSecret) throw new Error("client_secret_missing");
-  return `Bearer ${clientSecret}`;
+function bearer(accessToken: string): string {
+  if (!accessToken) throw new Error("access_token_missing");
+  return `Bearer ${accessToken}`;
 }
 
 export class DeviceRelay {
   readonly #path: string;
-  readonly #auth: string;
+  readonly #account: RelayAccount;
   readonly #connect: Connect;
   readonly #cb: RelayCallbacks;
   #ws: WebSocket | null = null;
+  #lastToken: string;
+  #authRefreshedOn4401 = false;
   // Bumped for every new socket and every invalidation. Handlers of any other socket see a mismatch and do nothing.
   #gen = 0;
   #running = false;
@@ -66,8 +69,10 @@ export class DeviceRelay {
   readonly #sessions = new Map<string, number>();
 
   constructor(account: RelayAccount, callbacks: RelayCallbacks, connect: Connect) {
-    this.#path = endpoint(account.baseUrl, "/relay").pathname;
-    this.#auth = bearer(account.clientSecret);
+    this.#path = endpoint(account.baseUrl, "/cgi/relay").pathname;
+    this.#lastToken = account.accessToken;
+    bearer(account.accessToken);
+    this.#account = account;
     this.#connect = connect;
     this.#cb = callbacks;
   }
@@ -79,7 +84,7 @@ export class DeviceRelay {
   start(): void {
     if (this.#running) return;
     this.#running = true;
-    this.#dial();
+    void this.#dial();
   }
 
   // Ends the link for good: live sessions are closed (ctl close sent, callbacks fired), no reconnect is scheduled, and
@@ -89,6 +94,7 @@ export class DeviceRelay {
     this.#gen++;
     this.#clearTimer();
     this.#attempt = 0;
+    this.#authRefreshedOn4401 = false;
     const ws = this.#ws;
     this.#ws = null;
     if (ws) {
@@ -123,34 +129,80 @@ export class DeviceRelay {
     }
   }
 
-  #dial(): void {
+  async #dial(): Promise<void> {
     const gen = ++this.#gen;
-    this.#connect(this.#path, { Authorization: this.#auth }).then(
+    let token = this.#lastToken;
+    if (this.#account.tokenManager) {
+      try {
+        const fresh = await this.#account.tokenManager.getAccount();
+        if (!fresh) {
+          if (gen === this.#gen) this.#lost(gen, CLOSE_UNAUTHENTICATED);
+          return;
+        }
+        token = fresh.accessToken;
+      } catch (e) {
+        if (gen !== this.#gen) return;
+        if (e instanceof TokenRevokedError) {
+          this.#lost(gen, CLOSE_UNAUTHENTICATED);
+          return;
+        }
+        // Network error refreshing token: try with backoff rather than fatal close.
+        this.#lost(gen, CLOSE_ABNORMAL);
+        return;
+      }
+    }
+    if (gen !== this.#gen) return;
+    this.#lastToken = token;
+    this.#connect(this.#path, { Authorization: bearer(token) }).then(
       (ws) => {
-        // Stopped, or another dial began, while the Router was still choosing the node.
         if (gen !== this.#gen) return void ws.close();
         this.#ws = ws;
         ws.onopen = () => {
-          if (gen === this.#gen) this.#attempt = 0;
+          if (gen === this.#gen) {
+            this.#attempt = 0;
+            this.#authRefreshedOn4401 = false;
+          }
         };
         ws.onmessage = (e) => {
           if (gen === this.#gen) this.#receive(e.data);
         };
-        ws.onerror = () => this.#lost(gen, CLOSE_ABNORMAL);
-        ws.onclose = (e) => this.#lost(gen, e.code);
+        ws.onerror = () => void this.#lost(gen, CLOSE_ABNORMAL);
+        ws.onclose = (e) => void this.#lost(gen, e.code);
       },
-      () => this.#lost(gen, CLOSE_ABNORMAL),
+      () => void this.#lost(gen, CLOSE_ABNORMAL),
     );
   }
 
   // Called once per socket: the first of error/close wins, the other is stale and ignored.
-  #lost(gen: number, code: number): void {
+  async #lost(gen: number, code: number): Promise<void> {
     if (gen !== this.#gen) return;
     this.#gen++;
     const ws = this.#ws;
     this.#ws = null;
     ws?.close();
     this.#endSessions();
+
+    // If the relay rejected an expiring/rotated cgc_ token with 4401, attempt one locked refresh before declaring fatal.
+    if (code === CLOSE_UNAUTHENTICATED && this.#account.tokenManager && !this.#authRefreshedOn4401 && this.#running) {
+      this.#authRefreshedOn4401 = true;
+      try {
+        const refreshed = await this.#account.tokenManager.refreshAfter401(this.#lastToken);
+        if (refreshed?.accessToken && refreshed.accessToken !== this.#lastToken) {
+          this.#lastToken = refreshed.accessToken;
+          this.#cb.disconnected(CLOSE_ABNORMAL);
+          if (this.#running && this.#ws === null && this.#timer === null) this.#scheduleReconnect();
+          return;
+        }
+      } catch (e) {
+        if (!(e instanceof TokenRevokedError)) {
+          // Transient error refreshing: treat as network disconnect, keep trying.
+          this.#cb.disconnected(CLOSE_ABNORMAL);
+          if (this.#running && this.#ws === null && this.#timer === null) this.#scheduleReconnect();
+          return;
+        }
+      }
+    }
+
     this.#cb.disconnected(code);
     if (this.#running && this.#ws === null && this.#timer === null) this.#scheduleReconnect();
   }
@@ -159,7 +211,7 @@ export class DeviceRelay {
     const delay = reconnectDelayMs(this.#attempt++);
     this.#timer = setTimeout(() => {
       this.#timer = null;
-      if (this.#running) this.#dial();
+      if (this.#running) void this.#dial();
     }, delay);
   }
 
@@ -201,39 +253,82 @@ export class DeviceRelay {
   }
 }
 
-// Device-side remote switch (ADR 0036 §2, §4): GET reads `{allowed, enabled}`; PUT with `enabled` sets it.
-// Redirects are not followed, so the credential never leaves the origin it was sent to.
+/**
+ * Device-side remote switch (`cgsapi ADR 0013` / `ADR 0060`):
+ * - `enabled === undefined`: `GET /cgi/client/account` -> `{ allowed, enabled }`
+ * - `enabled !== undefined`: `PUT /cgi/client/remote` `{ enabled }` -> `{ allowed, enabled }`
+ * Redirects are not followed, so the credential never leaves the origin it was sent to.
+ * When `account.tokenManager` is present, refreshes proactively and retries once on `401`.
+ */
 export async function remoteApi(
   account: RelayAccount,
   /** How the request leaves: the Router, so a network that cannot reach the credential's origin still gets through. */
   send: (request: Request) => Promise<Response>,
   enabled?: boolean,
 ): Promise<{ allowed: boolean; enabled: boolean }> {
-  const url = endpoint(account.baseUrl, "/api/device/remote");
+  const targetPath = enabled === undefined ? "/cgi/client/account" : "/cgi/client/remote";
+  const url = endpoint(account.baseUrl, targetPath);
   const body = enabled === undefined ? undefined : JSON.stringify({ enabled });
-  const headers: Record<string, string> = { Accept: "application/json", Authorization: bearer(account.clientSecret) };
-  if (body !== undefined) headers["Content-Type"] = "application/json";
-  let res: Response;
-  try {
-    res = await send(new Request(url, { method: body === undefined ? "GET" : "PUT", headers, body, redirect: "manual", signal: AbortSignal.timeout(REMOTE_API_TIMEOUT_MS) }));
-  } catch {
-    throw new Error("remote_api_unreachable");
+
+  const execute = async (token: string): Promise<{ status: number; text: string }> => {
+    const headers: Record<string, string> = { Accept: "application/json", Authorization: bearer(token) };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    let res: Response;
+    try {
+      res = await send(
+        new Request(url, {
+          method: body === undefined ? "GET" : "PUT",
+          headers,
+          body,
+          redirect: "manual",
+          signal: AbortSignal.timeout(REMOTE_API_TIMEOUT_MS),
+        }),
+      );
+    } catch {
+      throw new Error("remote_api_unreachable");
+    }
+    const text = await res.text().catch(() => {
+      throw new Error("remote_api_unreachable");
+    });
+    return { status: res.status, text };
+  };
+
+  let token = account.accessToken;
+  if (account.tokenManager) {
+    const fresh = await account.tokenManager.getAccount();
+    if (!fresh) throw new Error("remote_api_http_401");
+    token = fresh.accessToken;
   }
-  const text = await res.text().catch(() => {
-    throw new Error("remote_api_unreachable");
-  });
-  if (res.status === 403 && text.includes("remote_not_allowed")) throw new Error("remote_not_allowed");
-  if (!res.ok) throw new Error(`remote_api_http_${res.status}`);
+
+  let { status, text } = await execute(token);
+  if (status === 401 && account.tokenManager) {
+    const refreshed = await account.tokenManager.refreshAfter401(token).catch(() => null);
+    if (refreshed?.accessToken && refreshed.accessToken !== token) {
+      ({ status, text } = await execute(refreshed.accessToken));
+    }
+  }
+
   let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
+    parsed = text ? JSON.parse(text) : null;
   } catch {
-    throw new Error("remote_api_bad_response");
+    parsed = null;
   }
-  // The server wraps its answer: { success, data: { allowed, enabled } }.
-  const data = (parsed as { data?: unknown } | null)?.data;
-  if (!isRemoteState(data)) throw new Error("remote_api_bad_response");
-  return { allowed: data.allowed, enabled: data.enabled };
+
+  if (status === 403) {
+    const err = extractApiError(parsed);
+    if (err.code === "remote_not_allowed" || text.includes("remote_not_allowed")) throw new Error("remote_not_allowed");
+  }
+  if (status < 200 || status >= 300) throw new Error(`remote_api_http_${status}`);
+  if (!parsed || typeof parsed !== "object") throw new Error("remote_api_bad_response");
+
+  if (enabled === undefined) {
+    const acct = parseClientAccount(parsed);
+    if (!acct) throw new Error("remote_api_bad_response");
+    return { allowed: acct.entitlements.remoteControl, enabled: acct.device.remoteEnabled };
+  }
+  if (!isRemoteState(parsed)) throw new Error("remote_api_bad_response");
+  return { allowed: parsed.allowed, enabled: parsed.enabled };
 }
 
 function isRemoteState(v: unknown): v is { allowed: boolean; enabled: boolean } {

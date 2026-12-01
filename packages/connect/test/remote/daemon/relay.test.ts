@@ -41,9 +41,9 @@ function callbacks() {
   return { cb, ev };
 }
 
-function device(baseUrl: string, clientSecret = "s3cret") {
+function device(baseUrl: string, accessToken = "s3cret", tokenManager?: Parameters<typeof DeviceRelay>[0]["tokenManager"]) {
   const { cb, ev } = callbacks();
-  const dev = track(new DeviceRelay({ baseUrl, clientSecret }, cb, direct(baseUrl)));
+  const dev = track(new DeviceRelay({ baseUrl, accessToken, ...(tokenManager ? { tokenManager } : {}) }, cb, direct(baseUrl)));
   return { dev, ev };
 }
 
@@ -67,7 +67,7 @@ function startFakeRelay(): FakeRelay {
     fetch(req, server) {
       const path = new URL(req.url).pathname;
       upgrades.push({ path, auth: req.headers.get("authorization") });
-      if (path === "/relay" && server.upgrade(req, { data: { path } })) return undefined;
+      if (path === "/cgi/relay" && server.upgrade(req, { data: { path } })) return undefined;
       return new Response("not found", { status: 404 });
     },
     websocket: {
@@ -118,16 +118,16 @@ function startHttp(handle: (req: Request) => Response): { baseUrl: string; reque
 
 // ---- constructor, URL policy, backoff ----------------------------------------------------------------------------------
 
-test("constructor accepts https and loopback http, refuses other http, URL credentials, and an empty secret", () => {
+test("constructor accepts https and loopback http, refuses other http, URL credentials, and an empty token", () => {
   const { cb } = callbacks();
-  const make = (baseUrl: string, clientSecret = "s") => () => track(new DeviceRelay({ baseUrl, clientSecret }, cb, direct(baseUrl)));
+  const make = (baseUrl: string, accessToken = "s") => () => track(new DeviceRelay({ baseUrl, accessToken }, cb, direct(baseUrl)));
   expect(make("https://cgs.example")).not.toThrow();
   expect(make("http://localhost:3000")).not.toThrow();
   expect(make("http://127.0.0.1:3000")).not.toThrow();
   expect(make("http://[::1]:3000")).not.toThrow();
   expect(make("http://cgs.example")).toThrow(/^relay_url_insecure$/);
   expect(make("https://u:p@cgs.example")).toThrow(/^relay_url_credentials$/);
-  expect(make("https://cgs.example", "")).toThrow(/^client_secret_missing$/);
+  expect(make("https://cgs.example", "")).toThrow(/^access_token_missing$/);
 });
 
 test("reconnect delay doubles from 1 s and is capped at 30 s", () => {
@@ -137,13 +137,13 @@ test("reconnect delay doubles from 1 s and is capped at 30 s", () => {
 
 // ---- link behaviour against the fake relay -----------------------------------------------------------------------------
 
-test("dials /relay with the Bearer credential and reports online", async () => {
+test("dials /cgi/relay with the Bearer credential and reports online", async () => {
   const relay = track(startFakeRelay());
   const { dev } = device(relay.baseUrl, "s3cret");
   expect(dev.online).toBe(false);
   dev.start();
   await until(() => dev.online, "online");
-  expect(relay.upgrades[0]).toEqual({ path: "/relay", auth: "Bearer s3cret" });
+  expect(relay.upgrades[0]).toEqual({ path: "/cgi/relay", auth: "Bearer s3cret" });
   dev.stop();
 });
 
@@ -204,7 +204,7 @@ test("a dropped link closes every session, reports the close code, and reconnect
   expect(dev.online).toBe(false);
 
   await until(() => relay.upgrades.length === 2 && dev.online, "reconnected");
-  expect(relay.upgrades[1]).toEqual({ path: "/relay", auth: "Bearer s3cret" });
+  expect(relay.upgrades[1]).toEqual({ path: "/cgi/relay", auth: "Bearer s3cret" });
   dev.stop();
 });
 
@@ -256,58 +256,87 @@ test("a redirect on /relay is not followed, so the Bearer credential never reach
   expect(target.requests).toEqual([]);
   dev.stop();
 });
+test("4401 triggers tokenManager refresh and reconnects with the rotated accessToken", async () => {
+  const relay = track(startFakeRelay());
+  let token = "stale_cgc";
+  const tokenManager = {
+    getAccount: async () => ({ baseUrl: relay.baseUrl, accessToken: token, refreshToken: "cgr_1", expiresAt: Date.now() + 60_000, models: [], pricing: {}, capabilities: {} }),
+    refreshAfter401: async () => {
+      token = "fresh_cgc";
+      return { baseUrl: relay.baseUrl, accessToken: token, refreshToken: "cgr_2", expiresAt: Date.now() + 60_000, models: [], pricing: {}, capabilities: {} };
+    },
+  };
+  const { dev, ev } = device(relay.baseUrl, "stale_cgc", tokenManager);
+  dev.start();
+  await until(() => dev.online, "initial connect");
+  relay.closeLive(4401);
+  await until(() => relay.upgrades.length === 2 && dev.online, "reconnected with rotated token");
+  expect(relay.upgrades[0]).toEqual({ path: "/cgi/relay", auth: "Bearer stale_cgc" });
+  expect(relay.upgrades[1]).toEqual({ path: "/cgi/relay", auth: "Bearer fresh_cgc" });
+  // Treated as transient disconnect while refresh succeeded rather than fatal 4401 teardown.
+  expect(ev.disconnected).toEqual([1006]);
+  dev.stop();
+});
 
 // ---- remoteApi ---------------------------------------------------------------------------------------------------------
 
-test("remoteApi GET reads {allowed, enabled} with a Bearer credential", async () => {
-  const http = startHttp(() => Response.json({ success: true, data: { allowed: true, enabled: false } }));
-  expect(await remoteApi({ baseUrl: http.baseUrl, clientSecret: "s3cret" }, send)).toEqual({ allowed: true, enabled: false });
-  expect(http.requests).toEqual([{ method: "GET", path: "/api/device/remote", auth: "Bearer s3cret", contentType: null, body: "" }]);
+test("remoteApi GET reads /cgi/client/account -> {allowed, enabled} with a Bearer credential", async () => {
+  const http = startHttp(() =>
+    Response.json({
+      user: { id: 1, username: "alice", status: "active" },
+      device: { id: 7, name: "Box", remote_enabled: false },
+      wallet: { balance_nano: 0, reserved_nano: 0, available_nano: 0, bonus_nano: 0, total_spent_nano: 0, request_count: 0 },
+      entitlements: { remote_control: true },
+      generated_at: 1_700_000_000,
+    }),
+  );
+  expect(await remoteApi({ baseUrl: http.baseUrl, accessToken: "s3cret" }, send)).toEqual({ allowed: true, enabled: false });
+  expect(http.requests).toEqual([{ method: "GET", path: "/cgi/client/account", auth: "Bearer s3cret", contentType: null, body: "" }]);
 });
 
-test("remoteApi PUT sends {enabled} as JSON and returns the new state", async () => {
-  const http = startHttp(() => Response.json({ success: true, data: { allowed: true, enabled: true } }));
-  expect(await remoteApi({ baseUrl: http.baseUrl, clientSecret: "s3cret" }, send, true)).toEqual({ allowed: true, enabled: true });
+test("remoteApi PUT sends {enabled} as JSON to /cgi/client/remote and returns the new state", async () => {
+  const http = startHttp(() => Response.json({ allowed: true, enabled: true }));
+  expect(await remoteApi({ baseUrl: http.baseUrl, accessToken: "s3cret" }, send, true)).toEqual({ allowed: true, enabled: true });
   expect(http.requests).toEqual([
-    { method: "PUT", path: "/api/device/remote", auth: "Bearer s3cret", contentType: "application/json", body: '{"enabled":true}' },
+    { method: "PUT", path: "/cgi/client/remote", auth: "Bearer s3cret", contentType: "application/json", body: '{"enabled":true}' },
   ]);
 });
 
 test("remoteApi maps 403 remote_not_allowed to the fixed error", async () => {
-  const http = startHttp(() => new Response(JSON.stringify({ error: "remote_not_allowed" }), { status: 403, headers: { "content-type": "application/json" } }));
-  await expect(remoteApi({ baseUrl: http.baseUrl, clientSecret: "s3cret" }, send)).rejects.toThrow(/^remote_not_allowed$/);
+  const http = startHttp(() => new Response(JSON.stringify({ error: { code: "remote_not_allowed", message: "upgrade" } }), { status: 403, headers: { "content-type": "application/json" } }));
+  await expect(remoteApi({ baseUrl: http.baseUrl, accessToken: "s3cret" }, send)).rejects.toThrow(/^remote_not_allowed$/);
 });
 
 test("remoteApi does not follow redirects and reports a sanitized error", async () => {
-  const target = startHttp(() => Response.json({ success: true, data: { allowed: true, enabled: true } }));
-  const redirector = startHttp(() => new Response(null, { status: 302, headers: { location: `${target.baseUrl}/api/device/remote` } }));
-  await expect(remoteApi({ baseUrl: redirector.baseUrl, clientSecret: "s3cret" }, send)).rejects.toThrow(/^remote_api_http_302$/);
+  const target = startHttp(() => Response.json({ allowed: true, enabled: true }));
+  const redirector = startHttp(() => new Response(null, { status: 302, headers: { location: `${target.baseUrl}/cgi/client/remote` } }));
+  await expect(remoteApi({ baseUrl: redirector.baseUrl, accessToken: "s3cret" }, send)).rejects.toThrow(/^remote_api_http_302$/);
   expect(target.requests).toEqual([]);
 
   const failing = startHttp(() => new Response("upstream says Bearer s3cret", { status: 500 }));
-  const err: unknown = await remoteApi({ baseUrl: failing.baseUrl, clientSecret: "s3cret" }, send).catch((e: unknown) => e);
+  const err: unknown = await remoteApi({ baseUrl: failing.baseUrl, accessToken: "s3cret" }, send).catch((e: unknown) => e);
   expect(err).toBeInstanceOf(Error);
   expect((err as Error).message).toBe("remote_api_http_500");
 });
 
 test("remoteApi rejects a malformed body and refuses insecure base URLs without sending anything", async () => {
-  const bad = startHttp(() => Response.json({ success: true, data: { allowed: "yes" } }));
-  await expect(remoteApi({ baseUrl: bad.baseUrl, clientSecret: "s3cret" }, send)).rejects.toThrow(/^remote_api_bad_response$/);
+  const bad = startHttp(() => Response.json({ allowed: "yes" }));
+  await expect(remoteApi({ baseUrl: bad.baseUrl, accessToken: "s3cret" }, send)).rejects.toThrow(/^remote_api_bad_response$/);
 
-  await expect(remoteApi({ baseUrl: "http://cgs.example", clientSecret: "s3cret" }, send)).rejects.toThrow(/^relay_url_insecure$/);
+  await expect(remoteApi({ baseUrl: "http://cgs.example", accessToken: "s3cret" }, send)).rejects.toThrow(/^relay_url_insecure$/);
 });
 
 test("remoteApi sends through the supplied transport instead of the global fetch", async () => {
   const seen: Request[] = [];
   const send = async (request: Request) => {
     seen.push(request);
-    return new Response(JSON.stringify({ success: true, data: { allowed: true, enabled: true } }));
+    return new Response(JSON.stringify({ allowed: true, enabled: true }));
   };
-  const state = await remoteApi({ baseUrl: "https://logical.invalid", clientSecret: "s3cret" }, send, true);
+  const state = await remoteApi({ baseUrl: "https://logical.invalid", accessToken: "s3cret" }, send, true);
   expect(state).toEqual({ allowed: true, enabled: true });
   expect(seen).toHaveLength(1);
   expect(seen[0]!.method).toBe("PUT");
-  expect(seen[0]!.url).toBe("https://logical.invalid/api/device/remote");
+  expect(seen[0]!.url).toBe("https://logical.invalid/cgi/client/remote");
   expect(seen[0]!.headers.get("authorization")).toBe("Bearer s3cret");
   expect(await seen[0]!.json()).toEqual({ enabled: true });
 });

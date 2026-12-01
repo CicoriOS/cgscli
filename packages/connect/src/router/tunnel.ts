@@ -5,8 +5,8 @@ import type { Endpoint } from "./bundle.ts";
 import { MAX_MESSAGE, MAX_PLAINTEXT, noiseInitiator, type Transport } from "./noise.ts";
 import { proxyFor } from "./proxy.ts";
 
-export const GATEWAY_PATH = "/api/tunnel/v1";
-export const HEALTH_PATH = "/api/tunnel/health";
+export const GATEWAY_PATH = "/cgi/tunnel";
+export const HEALTH_PATH = "/cgi/tunnel/health";
 export const ORIGIN_HEADER = "X-CGS-Origin";
 export const HANDSHAKE_TIMEOUT_MS = 10_000;
 

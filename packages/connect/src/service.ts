@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import type { TokenManager } from "./account.ts";
 import { createProviderHub, type ProviderHubImpl } from "./providers/index.ts";
 import { createRouter, CONTROL_PREFIX, type RouterImpl, type RouterOptions } from "./router/index.ts";
 
@@ -27,13 +28,13 @@ export interface ConnectService {
 }
 
 /** cgsconnect as a library inside the omp process: provider traffic leaves through the router (direct first, relay tunnel on failure). */
-export function createConnect(o: RouterOptions): ConnectService {
+export function createConnect(o: RouterOptions & { tokenManager?: TokenManager }): ConnectService {
   const router = createRouter(o);
-  const hub = createProviderHub({ router, deviceSeed: deviceSeed(o.dataDir) });
+  const hub = createProviderHub({ router, deviceSeed: deviceSeed(o.dataDir), ...(o.tokenManager ? { tokenManager: o.tokenManager } : {}) });
   return {
     router,
     hub,
-    async fetch(req) {
+    async fetch(req: Request) {
       if (new URL(req.url).pathname.startsWith(CONTROL_PREFIX)) return (await router.handleControl(req)) ?? new Response("not found", { status: 404 });
       return hub.fetch(req);
     },

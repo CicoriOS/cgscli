@@ -183,7 +183,7 @@ test("hello is the first line; call/callres, events and MuxMessages follow", asy
 
 test("an account configures the unit: lease, state file, device name, command and credential env", async () => {
   const client = new FakeClient();
-  const dir = agentDir({ baseUrl: "https://cgs.example/", clientSecret: "cgc_x", username: "alice", models: [] });
+  const dir = agentDir({ baseUrl: "https://cgs.example/", accessToken: "cgc_x", refreshToken: "cgr_x", expiresAt: Date.now() + 60_000, deviceId: 12, username: "alice", models: [] });
   const { input, output, done } = await started(client, dir);
 
   await output.until(() => client.attached.length > 0, "attach");
@@ -199,8 +199,7 @@ test("an account configures the unit: lease, state file, device name, command an
   expect(typeof impl === "string" && impl.endsWith(path.join("remote", "daemon", "module.ts"))).toBe(true);
 
   const configure = client.calls.find((c) => c.method === "configure")!.params as Record<string, unknown>;
-  expect(configure).toMatchObject({ baseUrl: "https://cgs.example", clientSecret: "cgc_x", agentDir: dir });
-  expect(typeof configure.deviceName).toBe("string");
+  expect(configure).toMatchObject({ baseUrl: "https://cgs.example", accessToken: "cgc_x", deviceId: 12, agentDir: dir });
   expect((configure.deviceName as string).length).toBeLessThanOrEqual(64);
   expect((configure.command as string[]).slice(-2)).toEqual(["--mode", "rpc-ui"]);
   const env = configure.env as Record<string, string>;

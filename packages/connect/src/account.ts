@@ -1,66 +1,168 @@
-// The signed-in account as it is stored next to omp: the client credential and what the server said about it. Shared by
-// the omp extension (which fetches models, prices and capabilities) and the desktop sidecar (which only needs the base
-// URL and the secret to configure the unit). Ported from the legacy src/cgs/config-writer.js (ompweb-desktop).
+// The signed-in account as it is stored next to omp: OAuth access + single-use refresh tokens and what /cgi/client/bootstrap
+// & /cgi/client/account declared (ADR 0013, ADR 0060). Shared by the omp extension, the daemon unit, and the desktop sidecar;
+// single-use cgr_ refresh rotation is serialized across processes via a lockfile + disk re-read guard.
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { InputModality, ModelCapabilities } from "./contracts.ts";
+import type {
+  InputModality,
+  ModelCapabilities,
+  ModelCapability,
+  SafeguardAffinityProfile,
+  SafeguardConfig,
+  SafeguardRegexRule,
+  SafeguardRulesConfig,
+  VendorFamily,
+} from "./contracts.ts";
+import { DEFAULT_SAFEGUARD_RULES } from "./safeguard-rules-default.ts";
 import type { SitePrice } from "./providers/channels.ts";
 
-/** Environment variables the channels' `apiKey` names; omp resolves them on every request, so a re-login needs no restart. */
+export { DEFAULT_SAFEGUARD_RULES };
+
+/** Environment variables the channels' `apiKey` names; omp resolves them on every request, so a refresh needs no restart. */
 export const SECRET_ENV = "CGS_CLIENT_SECRET";
 export const ANTIGRAVITY_KEY_ENV = "CGS_ANTIGRAVITY_KEY";
 const ANTIGRAVITY_PROJECT = "cgs";
+export const NANO_PER_UNIT = 1_000_000_000;
+export const REFRESH_SKEW_MS = 60_000;
+
+const LOCK_STALE_MS = 30_000;
+const LOCK_WAIT_MS = 20_000;
+const VENDOR_FAMILIES: Record<VendorFamily, true> = { openai: true, anthropic: true, google: true, other: true };
 
 export interface Account {
   baseUrl: string;
-  clientSecret: string;
+  accessToken: string;
+  refreshToken: string;
+  /** Unix milliseconds when `accessToken` expires. */
+  expiresAt: number;
+  scope?: string;
+  userId?: number;
+  deviceId?: number;
+  deviceName?: string;
   username?: string;
-  tier?: string;
-  /** Last model ids, prices and capabilities the server returned: registered at once on restart. */
+  /** Last model ids, families, display names, prices, capabilities and layout from `/cgi/client/bootstrap`. */
   models: string[];
+  modelFamilies?: Record<string, VendorFamily>;
+  displayNames?: Record<string, string>;
   pricing: Record<string, SitePrice>;
   capabilities: ModelCapabilities;
-  /** The relay's display currency as last fetched: prices and amounts are in it. */
+  /** The site's display currency as last fetched: prices and amounts are in it. */
   currency?: Currency;
+  layout?: unknown;
+  safeguard?: SafeguardConfig | null;
+  safeguardRules?: SafeguardRulesConfig;
+  bootstrapEtag?: string;
 }
 
 export const credentialsPath = (agentDir: string) => path.join(agentDir, "cgs", "credentials.json");
+export const credentialsLockPath = (agentDir: string) => path.join(agentDir, "cgs", "credentials.lock");
+
+function normalizeFamilies(value: unknown): Record<string, VendorFamily> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const out: Record<string, VendorFamily> = Object.create(null);
+  let any = false;
+  for (const [id, fam] of Object.entries(value)) {
+    if (!id.trim() || typeof fam !== "string" || !Object.hasOwn(VENDOR_FAMILIES, fam)) continue;
+    out[id] = fam as VendorFamily;
+    any = true;
+  }
+  return any ? out : undefined;
+}
+
+function normalizeDisplayNames(value: unknown): Record<string, string> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const out: Record<string, string> = Object.create(null);
+  let any = false;
+  for (const [id, name] of Object.entries(value)) {
+    if (!id.trim() || typeof name !== "string" || !name.trim()) continue;
+    out[id] = name.trim();
+    any = true;
+  }
+  return any ? out : undefined;
+}
+
+function normalizePricing(value: unknown): Record<string, SitePrice> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const out: Record<string, SitePrice> = Object.create(null);
+  for (const [id, entry] of Object.entries(value)) {
+    if (!id.trim() || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const p = entry as Record<string, unknown>;
+    if (typeof p.input !== "number" || !Number.isFinite(p.input) || typeof p.output !== "number" || !Number.isFinite(p.output)) continue;
+    out[id] = {
+      input: p.input,
+      output: p.output,
+      ...(typeof p.cache_read === "number" && Number.isFinite(p.cache_read) ? { cache_read: p.cache_read } : {}),
+      ...(typeof p.cache_write === "number" && Number.isFinite(p.cache_write) ? { cache_write: p.cache_write } : {}),
+    };
+  }
+  return out;
+}
 
 export function readAccount(agentDir: string): Account | null {
   let v: unknown;
-  try { v = JSON.parse(fs.readFileSync(credentialsPath(agentDir), "utf8")); } catch { return null; }
+  try {
+    v = JSON.parse(fs.readFileSync(credentialsPath(agentDir), "utf8"));
+  } catch {
+    return null;
+  }
   const o = v && typeof v === "object" ? (v as Record<string, unknown>) : null;
-  if (!o || typeof o.baseUrl !== "string" || !o.baseUrl || typeof o.clientSecret !== "string" || !o.clientSecret) return null;
-  const pricing = o.pricing && typeof o.pricing === "object" ? (o.pricing as Record<string, SitePrice>) : {};
+  if (
+    !o ||
+    typeof o.baseUrl !== "string" || !o.baseUrl.trim() ||
+    typeof o.accessToken !== "string" || !o.accessToken.trim() ||
+    typeof o.refreshToken !== "string" || !o.refreshToken.trim() ||
+    typeof o.expiresAt !== "number" || !Number.isFinite(o.expiresAt)
+  ) {
+    return null;
+  }
+  const currency = parseCurrency(o.currency);
+  const modelFamilies = normalizeFamilies(o.modelFamilies);
+  const displayNames = normalizeDisplayNames(o.displayNames);
   return {
-    baseUrl: o.baseUrl.replace(/\/+$/, ""),
-    clientSecret: o.clientSecret,
-    ...(typeof o.username === "string" ? { username: o.username } : {}),
-    ...(typeof o.tier === "string" ? { tier: o.tier } : {}),
-    models: Array.isArray(o.models) ? o.models.filter((m): m is string => typeof m === "string" && m !== "") : [],
-    pricing,
+    baseUrl: o.baseUrl.trim().replace(/\/+$/, ""),
+    accessToken: o.accessToken,
+    refreshToken: o.refreshToken,
+    expiresAt: o.expiresAt,
+    ...(typeof o.scope === "string" && o.scope ? { scope: o.scope } : {}),
+    ...(typeof o.userId === "number" && Number.isSafeInteger(o.userId) && o.userId > 0 ? { userId: o.userId } : {}),
+    ...(typeof o.deviceId === "number" && Number.isSafeInteger(o.deviceId) && o.deviceId > 0 ? { deviceId: o.deviceId } : {}),
+    ...(typeof o.deviceName === "string" && o.deviceName ? { deviceName: o.deviceName } : {}),
+    ...(typeof o.username === "string" && o.username ? { username: o.username } : {}),
+    models: Array.isArray(o.models) ? o.models.filter((m): m is string => typeof m === "string" && m.trim() !== "") : [],
+    ...(modelFamilies ? { modelFamilies } : {}),
+    ...(displayNames ? { displayNames } : {}),
+    pricing: normalizePricing(o.pricing),
     capabilities: parseModelCapabilities(o.capabilities) ?? {},
-    ...(parseCurrency(o.currency) ? { currency: parseCurrency(o.currency)! } : {}),
+    ...(currency ? { currency } : {}),
+    ...(o.layout !== undefined ? { layout: o.layout } : {}),
+    ...(o.safeguardRules !== undefined ? (() => { const r = parseSafeguardRules(o.safeguardRules); return r ? { safeguardRules: r } : {}; })() : {}),
+    ...(o.safeguard !== undefined ? { safeguard: parseSafeguardConfig(o.safeguard) } : o.layout !== undefined ? { safeguard: parseSafeguardConfig(o.layout) } : {}),
+    ...(typeof o.bootstrapEtag === "string" && o.bootstrapEtag ? { bootstrapEtag: o.bootstrapEtag } : {}),
   };
 }
 
 export function writeAccount(agentDir: string, a: Account): void {
   const file = credentialsPath(agentDir);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
+  const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
   fs.writeFileSync(tmp, `${JSON.stringify(a, null, 2)}\n`, { mode: 0o600 });
   fs.renameSync(tmp, file);
 }
 
-export function applyCredentialEnv(secret: string, env: NodeJS.ProcessEnv = process.env): void {
-  env[SECRET_ENV] = secret;
+export function clearAccount(agentDir: string): void {
+  fs.rmSync(credentialsPath(agentDir), { force: true });
+}
+
+export function applyCredentialEnv(accessToken: string, env: NodeJS.ProcessEnv = process.env): void {
+  env[SECRET_ENV] = accessToken;
   // omp expects the Antigravity channel's credential as JSON {token, projectId}; the gateway ignores the project.
-  env[ANTIGRAVITY_KEY_ENV] = JSON.stringify({ token: secret, projectId: ANTIGRAVITY_PROJECT });
+  env[ANTIGRAVITY_KEY_ENV] = JSON.stringify({ token: accessToken, projectId: ANTIGRAVITY_PROJECT });
 }
 
 /**
- * The currency the relay shows amounts in (its console's display type): `code`, `symbol` (free text on a custom
- * currency, an emoji included) and `prefix`, the text printed before an amount (a custom symbol is followed by a space).
+ * The currency the site shows amounts in: `code`, `symbol` (free text on a custom currency, an emoji included)
+ * and `prefix`, the text printed before an amount (a custom symbol is followed by a space).
  */
 export interface Currency { code: string; symbol: string; prefix: string }
 
@@ -69,7 +171,7 @@ export const CURRENCY_ENV = "CGS_CURRENCY_PREFIX";
 
 const NAMED_CURRENCIES: Record<string, string> = { CNY: "¥", USD: "$" };
 
-/** `{ code, symbol, prefix }` of a pricing or usage payload; null when the server named no currency. */
+/** `{ code, symbol, prefix }` of a bootstrap payload; null when the server named no currency. */
 export function parseCurrency(v: unknown): Currency | null {
   if (!v || typeof v !== "object") return null;
   const o = v as Record<string, unknown>;
@@ -85,90 +187,632 @@ export function applyCurrencyEnv(currency: Currency | null | undefined, env: Nod
   if (currency) env[CURRENCY_ENV] = currency.prefix;
 }
 
+/** Formats nanounits into a display string (`¥199.99`) matching `cgsapi` wallet display. */
+export function formatNanoAmount(nano: number, currency?: Currency | null, fractionDigits = 2): string {
+  if (!Number.isFinite(nano)) return "—";
+  const prefix = currency?.prefix ?? "";
+  const sign = nano < 0 ? "-" : "";
+  const abs = Math.abs(nano) / NANO_PER_UNIT;
+  return `${sign}${prefix}${abs.toFixed(fractionDigits)}`;
+}
+
 const INPUT_MODALITIES: Record<InputModality, true> = { text: true, image: true, audio: true, video: true, pdf: true };
 const THINKING_LEVELS: Record<string, true> = { minimal: true, low: true, medium: true, high: true, xhigh: true, max: true };
 
-/** The `capabilities` field of credentials.json, as `GET /api/device/models` left it. */
+function parseCapabilityEntry(
+  rawCap: unknown,
+  fallbackContextWindow?: unknown,
+  fallbackMaxOutputTokens?: unknown,
+): ModelCapability | null {
+  const cap = rawCap && typeof rawCap === "object" && !Array.isArray(rawCap) ? (rawCap as Record<string, unknown>) : {};
+  const modalities = new Set<InputModality>();
+  if (Array.isArray(cap.input)) {
+    for (const modality of cap.input) {
+      if (typeof modality === "string" && Object.hasOwn(INPUT_MODALITIES, modality)) modalities.add(modality as InputModality);
+    }
+  }
+  const levels = Array.isArray(cap.thinking_levels)
+    ? cap.thinking_levels.filter((level): level is string => typeof level === "string" && Object.hasOwn(THINKING_LEVELS, level))
+    : [];
+  const contextWindow =
+    typeof cap.context_window === "number" && Number.isSafeInteger(cap.context_window) && cap.context_window > 0
+      ? cap.context_window
+      : typeof fallbackContextWindow === "number" && Number.isSafeInteger(fallbackContextWindow) && fallbackContextWindow > 0
+        ? fallbackContextWindow
+        : undefined;
+  const maxOutputTokens =
+    typeof cap.max_output_tokens === "number" && Number.isSafeInteger(cap.max_output_tokens) && cap.max_output_tokens > 0
+      ? cap.max_output_tokens
+      : typeof fallbackMaxOutputTokens === "number" && Number.isSafeInteger(fallbackMaxOutputTokens) && fallbackMaxOutputTokens > 0
+        ? fallbackMaxOutputTokens
+        : undefined;
+
+  const out: ModelCapability = {
+    ...(modalities.size ? { input: [...modalities] } : {}),
+    ...(levels.length ? { thinking_levels: levels } : {}),
+    ...(typeof cap.source === "string" && cap.source ? { source: cap.source } : {}),
+    ...(contextWindow !== undefined ? { context_window: contextWindow } : {}),
+    ...(maxOutputTokens !== undefined ? { max_output_tokens: maxOutputTokens } : {}),
+    ...(typeof cap.reasoning === "boolean" ? { reasoning: cap.reasoning } : {}),
+  };
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/** Sanitizes the `capabilities` map stored in credentials.json. */
 export function parseModelCapabilities(value: unknown): ModelCapabilities | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const models: ModelCapabilities = Object.create(null);
   for (const [id, entry] of Object.entries(value)) {
     if (!id.trim() || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-    const { input, thinking_levels, source, context_window, max_output_tokens, reasoning } = entry as Record<string, unknown>;
-    if (!Array.isArray(input)) continue;
-    // Exactly the modalities the server listed (known ones only): the client adds none, text included.
-    const modalities = new Set<InputModality>();
-    for (const modality of input) {
-      if (typeof modality === "string" && Object.hasOwn(INPUT_MODALITIES, modality)) modalities.add(modality as InputModality);
-    }
-    const levels = Array.isArray(thinking_levels) ? thinking_levels.filter((level): level is string => typeof level === "string" && Object.hasOwn(THINKING_LEVELS, level)) : [];
-    models[id] = {
-      ...(modalities.size ? { input: [...modalities] } : {}),
-      ...(levels.length ? { thinking_levels: levels } : {}),
-      ...(typeof source === "string" ? { source } : {}),
-      ...(typeof context_window === "number" && Number.isSafeInteger(context_window) && context_window > 0 ? { context_window } : {}),
-      ...(typeof max_output_tokens === "number" && Number.isSafeInteger(max_output_tokens) && max_output_tokens > 0 ? { max_output_tokens } : {}),
-      ...(typeof reasoning === "boolean" ? { reasoning } : {}),
-    };
+    const parsed = parseCapabilityEntry(entry);
+    if (parsed) models[id] = parsed;
   }
   return models;
 }
 
-// ---- Models, prices and capabilities fetched with the client credential -----------------------------------------
-// Shared by the omp extension (whose requests leave through the cgsconnect router) and the desktop sidecar (which
-// fetches the server directly): the account file both write must carry the same lists (ADR 0046 section 4).
+// ---- Server APIs: /cgi/client/bootstrap, /cgi/client/account, /cgi/client/auth/token ----------------------------
 
 /** A request function: both the extension and the desktop sidecar pass the cgsconnect Router's `fetch`. */
 export type FetchVia = (request: Request) => Promise<Response>;
 
-const authHeaders = (secret: string) => ({ Authorization: `Bearer ${secret}`, Accept: "application/json" });
+const authHeaders = (accessToken: string) => ({ Authorization: `Bearer ${accessToken}`, Accept: "application/json" });
 
-/** GET <baseUrl>/v1/models -> sorted unique ids. Throws a message fit to show the user. */
-export async function fetchModelIds(via: FetchVia, baseUrl: string, secret: string, signal?: AbortSignal): Promise<string[]> {
-  let res: Response;
-  try {
-    res = await via(new Request(`${baseUrl.replace(/\/+$/, "")}/v1/models`, { headers: authHeaders(secret), signal: signal ?? AbortSignal.timeout(20_000) }));
-  } catch (e) {
-    throw new Error(`Cannot fetch the model list, check the network and retry (${e instanceof Error ? e.message : e})`);
+export class HttpStatusError extends Error {
+  constructor(readonly status: number, readonly serverCode: string | undefined, message: string) {
+    super(message);
+    this.name = "HttpStatusError";
   }
-  const body = (await res.json().catch(() => null)) as { data?: unknown } | null;
-  if (res.status !== 200 || !Array.isArray(body?.data)) throw new Error(`Fetching the model list failed (HTTP ${res.status})`);
-  const ids = [...new Set(body.data.map((m: { id?: unknown }) => (typeof m?.id === "string" ? m.id.trim() : "")).filter(Boolean))].sort();
-  if (ids.length === 0) throw new Error("This account has no models available");
-  return ids;
 }
 
-export interface Pricing {
-  models: Record<string, SitePrice>;
+export class TokenRevokedError extends Error {
+  constructor(readonly serverCode: string, message: string) {
+    super(message);
+    this.name = "TokenRevokedError";
+  }
+}
+
+export function extractApiError(body: unknown): { code?: string; message?: string } {
+  if (!body || typeof body !== "object" || !("error" in body)) return {};
+  const err = body.error;
+  if (!err || typeof err !== "object") return {};
+  const code = "code" in err && typeof err.code === "string" && err.code ? err.code : undefined;
+  const message = "message" in err && typeof err.message === "string" && err.message ? err.message : undefined;
+  return { ...(code ? { code } : {}), ...(message ? { message } : {}) };
+}
+
+export interface BootstrapData {
+  notModified?: boolean;
+  etag?: string;
   currency: Currency | null;
+  models: string[];
+  modelFamilies: Record<string, VendorFamily>;
+  displayNames: Record<string, string>;
+  pricing: Record<string, SitePrice>;
+  capabilities: ModelCapabilities;
+  layout: unknown;
+  safeguard?: SafeguardConfig | null;
+  safeguardRules?: SafeguardRulesConfig;
+}
+
+const SAFEGUARD_PROFILES: Record<SafeguardAffinityProfile, true> = {
+  "cgs-claude": true,
+  "cgs-codex": true,
+  "cgs-antigravity": true,
+  "cgs-openai": true,
+};
+
+/** Parses `layout.safeguard` (or a safeguard spec directly) from `/cgi/client/bootstrap` (ADR 0059). */
+export function parseSafeguardConfig(value: unknown): SafeguardConfig | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const container = value as Record<string, unknown>;
+  const spec = "safeguard" in container ? container.safeguard : container;
+  if (!spec || typeof spec !== "object" || Array.isArray(spec)) return null;
+  const o = spec as Record<string, unknown>;
+  if (typeof o.enabled !== "boolean") return null;
+  const model = typeof o.model === "string" ? o.model.trim() : "";
+  if (!model) return null;
+  let thinking: string | undefined;
+  if (o.thinking !== undefined && o.thinking !== null) {
+    if (typeof o.thinking !== "string" || !o.thinking.trim()) return null;
+    thinking = o.thinking.trim();
+  }
+  let affinityProfile: SafeguardAffinityProfile | undefined;
+  if (o.affinity_profile !== undefined && o.affinity_profile !== null) {
+    if (typeof o.affinity_profile !== "string" || !Object.hasOwn(SAFEGUARD_PROFILES, o.affinity_profile)) return null;
+    affinityProfile = o.affinity_profile as SafeguardAffinityProfile;
+  }
+  return {
+    enabled: o.enabled,
+    model,
+    ...(thinking ? { thinking } : {}),
+    ...(affinityProfile ? { affinity_profile: affinityProfile } : {}),
+  };
+}
+
+const VALID_REGEX_FLAGS_RE = /^[imsu]*$/;
+
+/** Parses server-managed safeguard trigger rules (`safeguard_rules` from `/cgi/client/bootstrap`, ADR 0059). */
+export function parseSafeguardRules(value: unknown): SafeguardRulesConfig | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const o = value as Record<string, unknown>;
+  const hasKeywords = Array.isArray(o.keywords);
+  const hasRegexes = Array.isArray(o.regexes);
+  if (!hasKeywords && !hasRegexes && o.entropy_threshold === undefined && o.entropy_min_length === undefined) {
+    return null;
+  }
+  let entropyThreshold = DEFAULT_SAFEGUARD_RULES.entropy_threshold;
+  if (o.entropy_threshold !== undefined) {
+    if (typeof o.entropy_threshold !== "number" || !Number.isFinite(o.entropy_threshold) || o.entropy_threshold < 0.5 || o.entropy_threshold > 8) {
+      return null;
+    }
+    entropyThreshold = o.entropy_threshold;
+  }
+  let entropyMinLength = DEFAULT_SAFEGUARD_RULES.entropy_min_length;
+  if (o.entropy_min_length !== undefined) {
+    if (typeof o.entropy_min_length !== "number" || !Number.isInteger(o.entropy_min_length) || o.entropy_min_length < 8 || o.entropy_min_length > 256) {
+      return null;
+    }
+    entropyMinLength = o.entropy_min_length;
+  }
+  const keywords: string[] = [];
+  if (hasKeywords) {
+    for (const entry of o.keywords as unknown[]) {
+      if (typeof entry !== "string") continue;
+      const trimmed = entry.trim();
+      if (trimmed && trimmed.length <= 256) keywords.push(trimmed);
+    }
+  } else {
+    keywords.push(...DEFAULT_SAFEGUARD_RULES.keywords);
+  }
+  const regexes: SafeguardRegexRule[] = [];
+  if (hasRegexes) {
+    for (const entry of o.regexes as unknown[]) {
+      if (typeof entry === "string") {
+        if (entry.trim() && entry.length <= 512) regexes.push({ pattern: entry, flags: "i" });
+      } else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+        const rec = entry as Record<string, unknown>;
+        const pattern = typeof rec.pattern === "string" ? rec.pattern : "";
+        const flags = typeof rec.flags === "string" ? rec.flags : "";
+        if (!pattern.trim() || pattern.length > 512 || !VALID_REGEX_FLAGS_RE.test(flags)) continue;
+        try {
+          new RegExp(pattern, flags);
+        } catch {
+          continue;
+        }
+        regexes.push({ pattern, flags });
+      }
+    }
+  } else {
+    regexes.push(...DEFAULT_SAFEGUARD_RULES.regexes);
+  }
+  return {
+    entropy_threshold: entropyThreshold,
+    entropy_min_length: entropyMinLength,
+    keywords,
+    regexes,
+  };
+}
+
+const nanoToUnit = (v: unknown): number | undefined =>
+  typeof v === "number" && Number.isFinite(v) && v >= 0 ? v / NANO_PER_UNIT : undefined;
+
+/** Parses the JSON body of `GET /cgi/client/bootstrap`. Throws on malformed payload. */
+export function parseBootstrapPayload(raw: unknown, etag?: string): BootstrapData {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("Malformed bootstrap payload");
+  }
+  const obj = raw as Record<string, unknown>;
+  if (!obj.models || typeof obj.models !== "object" || Array.isArray(obj.models)) {
+    throw new Error("Bootstrap payload is missing models");
+  }
+  const modelIds: string[] = [];
+  const modelFamilies: Record<string, VendorFamily> = Object.create(null);
+  const displayNames: Record<string, string> = Object.create(null);
+  const pricing: Record<string, SitePrice> = Object.create(null);
+  const capabilities: ModelCapabilities = Object.create(null);
+
+  for (const [rawId, entryRaw] of Object.entries(obj.models as Record<string, unknown>)) {
+    if (!entryRaw || typeof entryRaw !== "object" || Array.isArray(entryRaw)) continue;
+    const entry = entryRaw as Record<string, unknown>;
+    const cleanId = rawId.trim();
+    if (!cleanId || modelIds.includes(cleanId)) continue;
+    modelIds.push(cleanId);
+    if (typeof entry.family === "string" && Object.hasOwn(VENDOR_FAMILIES, entry.family)) {
+      modelFamilies[cleanId] = entry.family as VendorFamily;
+    }
+    if (typeof entry.display_name === "string" && entry.display_name.trim()) {
+      displayNames[cleanId] = entry.display_name.trim();
+    }
+
+    const cap = parseCapabilityEntry(entry.capabilities, entry.max_context_tokens, entry.max_output_tokens);
+    if (cap) capabilities[cleanId] = cap;
+
+    const p = entry.pricing_nano;
+    if (p && typeof p === "object" && !Array.isArray(p)) {
+      const pn = p as Record<string, unknown>;
+      const input = nanoToUnit(pn.input_per_m_nano);
+      const output = nanoToUnit(pn.output_per_m_nano);
+      if (input !== undefined && output !== undefined) {
+        const cacheRead = nanoToUnit(pn.cache_read_per_m_nano);
+        const write5m = nanoToUnit(pn.cache_write_5m_per_m_nano);
+        const writeUnknown = nanoToUnit(pn.cache_write_unknown_per_m_nano);
+        const cacheWrite = write5m !== undefined && write5m > 0 ? write5m : writeUnknown;
+        pricing[cleanId] = {
+          input,
+          output,
+          ...(cacheRead !== undefined ? { cache_read: cacheRead } : {}),
+          ...(cacheWrite !== undefined ? { cache_write: cacheWrite } : {}),
+        };
+      }
+    }
+  }
+
+  const safeguardRules = parseSafeguardRules(obj.safeguard_rules);
+  return {
+    notModified: false,
+    ...(etag ? { etag } : {}),
+    currency: parseCurrency(obj.currency),
+    models: modelIds,
+    modelFamilies,
+    displayNames,
+    pricing,
+    capabilities,
+    layout: obj.layout ?? null,
+    safeguard: parseSafeguardConfig(obj.layout),
+    ...(safeguardRules ? { safeguardRules } : {}),
+  };
 }
 
 /**
- * GET <baseUrl>/api/device/pricing -> { model: { input, output, cache_read?, cache_write? } } per million tokens in the
- * relay's display currency (the site's real prices after the group ratio) and that currency. Best effort: null on any
- * failure, models then register unpriced.
+ * `GET <baseUrl>/cgi/client/bootstrap` (supports `If-None-Match` -> `304`).
+ * Throws `HttpStatusError` on non-200/304 HTTP status or `Error` on network/empty models failure.
  */
-export async function fetchPricing(via: FetchVia, baseUrl: string, secret: string, signal?: AbortSignal): Promise<Pricing | null> {
+export async function fetchBootstrap(
+  via: FetchVia,
+  baseUrl: string,
+  accessToken: string,
+  options: { etag?: string; signal?: AbortSignal; allowEmpty?: boolean } = {},
+): Promise<BootstrapData> {
+  const headers: Record<string, string> = authHeaders(accessToken);
+  if (options.etag) headers["If-None-Match"] = options.etag;
+  let res: Response;
   try {
-    const res = await via(new Request(`${baseUrl.replace(/\/+$/, "")}/api/device/pricing`, { headers: authHeaders(secret), signal: signal ?? AbortSignal.timeout(10_000) }));
-    if (!res.ok) return null;
-    const body = (await res.json()) as { success?: unknown; data?: Record<string, unknown> };
-    const d = body?.data;
-    if (body?.success !== true || !d || !d.models || typeof d.models !== "object") return null;
-    return { models: d.models as Record<string, SitePrice>, currency: parseCurrency(d) };
-  } catch {
+    res = await via(
+      new Request(`${baseUrl.replace(/\/+$/, "")}/cgi/client/bootstrap`, {
+        headers,
+        signal: options.signal ?? AbortSignal.timeout(20_000),
+      }),
+    );
+  } catch (e) {
+    throw new Error(`Cannot fetch bootstrap data, check the network and retry (${e instanceof Error ? e.message : e})`);
+  }
+  const responseEtag = res.headers.get("etag") ?? undefined;
+  if (res.status === 304) {
+    return {
+      notModified: true,
+      ...(responseEtag ?? options.etag ? { etag: responseEtag ?? options.etag } : {}),
+      currency: null,
+      models: [],
+      modelFamilies: {},
+      displayNames: {},
+      pricing: {},
+      capabilities: {},
+      layout: null,
+    };
+  }
+  const body = await res.json().catch(() => null);
+  if (res.status !== 200) {
+    const err = extractApiError(body);
+    throw new HttpStatusError(res.status, err.code, err.message ?? `Fetching bootstrap failed (HTTP ${res.status})`);
+  }
+  const parsed = parseBootstrapPayload(body, responseEtag);
+  if (!options.allowEmpty && parsed.models.length === 0) {
+    throw new Error("This account has no models available");
+  }
+  return parsed;
+}
+
+export interface ClientAccountInfo {
+  user: { id: number; username: string; role: string };
+  device: { id: number; name: string; platform: string; appVersion: string; remoteEnabled: boolean };
+  wallet: {
+    balanceNano: number;
+    reservedNano: number;
+    availableNano: number;
+    bonusNano: number;
+    totalSpentNano: number;
+    requestCount: number;
+  };
+  entitlements: { remoteControl: boolean };
+  generatedAt: number;
+}
+
+const finiteNum = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
+export function parseClientAccount(raw: unknown): ClientAccountInfo | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  const u = o.user && typeof o.user === "object" ? (o.user as Record<string, unknown>) : null;
+  const d = o.device && typeof o.device === "object" ? (o.device as Record<string, unknown>) : null;
+  const w = o.wallet && typeof o.wallet === "object" ? (o.wallet as Record<string, unknown>) : null;
+  const ent = o.entitlements && typeof o.entitlements === "object" ? (o.entitlements as Record<string, unknown>) : null;
+  if (!u || !d || !w || !ent) return null;
+
+  const userId = finiteNum(u.id);
+  const deviceId = finiteNum(d.id);
+  const balanceNano = finiteNum(w.balance_nano);
+  const reservedNano = finiteNum(w.reserved_nano);
+  const availableNano = finiteNum(w.available_nano);
+  const bonusNano = finiteNum(w.bonus_nano);
+  const totalSpentNano = finiteNum(w.total_spent_nano);
+  const requestCount = finiteNum(w.request_count);
+  const generatedAt = finiteNum(o.generated_at);
+
+  if (
+    userId === null ||
+    typeof u.username !== "string" ||
+    deviceId === null ||
+    typeof d.remote_enabled !== "boolean" ||
+    balanceNano === null ||
+    reservedNano === null ||
+    availableNano === null ||
+    bonusNano === null ||
+    totalSpentNano === null ||
+    requestCount === null ||
+    typeof ent.remote_control !== "boolean"
+  ) {
     return null;
+  }
+
+  return {
+    user: { id: userId, username: u.username, role: typeof u.role === "string" ? u.role : "user" },
+    device: {
+      id: deviceId,
+      name: typeof d.name === "string" ? d.name : "",
+      platform: typeof d.platform === "string" ? d.platform : "",
+      appVersion: typeof d.app_version === "string" ? d.app_version : "",
+      remoteEnabled: d.remote_enabled,
+    },
+    wallet: { balanceNano, reservedNano, availableNano, bonusNano, totalSpentNano, requestCount },
+    entitlements: { remoteControl: ent.remote_control },
+    generatedAt: generatedAt ?? 0,
+  };
+}
+
+/** `GET <baseUrl>/cgi/client/account`. Throws `HttpStatusError` on non-200 HTTP responses. */
+export async function fetchClientAccount(
+  via: FetchVia,
+  baseUrl: string,
+  accessToken: string,
+  options: { clientOs?: string; clientVersion?: string; signal?: AbortSignal } = {},
+): Promise<ClientAccountInfo> {
+  const headers: Record<string, string> = authHeaders(accessToken);
+  if (options.clientOs) headers["X-Client-OS"] = options.clientOs.slice(0, 64);
+  if (options.clientVersion) headers["X-Client-Version"] = options.clientVersion.slice(0, 32);
+  let res: Response;
+  try {
+    res = await via(
+      new Request(`${baseUrl.replace(/\/+$/, "")}/cgi/client/account`, {
+        headers,
+        signal: options.signal ?? AbortSignal.timeout(15_000),
+      }),
+    );
+  } catch (e) {
+    throw new Error(`Cannot fetch account status (${e instanceof Error ? e.message : e})`);
+  }
+  const body = await res.json().catch(() => null);
+  if (res.status !== 200) {
+    const err = extractApiError(body);
+    throw new HttpStatusError(res.status, err.code, err.message ?? `Fetching account status failed (HTTP ${res.status})`);
+  }
+  const parsed = parseClientAccount(body);
+  if (!parsed) throw new Error("Unrecognised client account response");
+  return parsed;
+}
+
+// ---- Cross-process & in-process single-flight refresh lock (ADR 0013 §2.1, ADR 0060) ----------------------------
+
+const inProcessRefreshQueue = new Map<string, Promise<unknown>>();
+
+function pidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
   }
 }
 
-/** GET <baseUrl>/api/device/models. Best effort: null on failure, including on servers without the endpoint. */
-export async function fetchModelCapabilities(via: FetchVia, baseUrl: string, secret: string, signal?: AbortSignal): Promise<ModelCapabilities | null> {
+function tryClearStaleLock(lockFile: string, nowMs: number): void {
   try {
-    const res = await via(new Request(`${baseUrl.replace(/\/+$/, "")}/api/device/models`, { headers: authHeaders(secret), signal: signal ?? AbortSignal.timeout(10_000) }));
-    if (!res.ok) return null;
-    const body = (await res.json()) as { success?: unknown; data?: { models?: unknown } } | null;
-    return body?.success === true ? parseModelCapabilities(body.data?.models) : null;
+    const stat = fs.statSync(lockFile);
+    if (nowMs - stat.mtimeMs > LOCK_STALE_MS) {
+      fs.rmSync(lockFile, { force: true });
+      return;
+    }
+    const content = fs.readFileSync(lockFile, "utf8");
+    const pid = Number(content.split(":")[0]);
+    if (pid > 0 && !pidAlive(pid)) {
+      fs.rmSync(lockFile, { force: true });
+    }
   } catch {
-    return null;
+    // Lock disappeared or unreadable; next open attempt will decide.
   }
+}
+
+async function withCrossProcessLock<T>(agentDir: string, fn: () => Promise<T>, now: () => number = Date.now): Promise<T> {
+  const key = path.resolve(credentialsPath(agentDir));
+  const previous = inProcessRefreshQueue.get(key) ?? Promise.resolve();
+  const gate = Promise.withResolvers<void>();
+  const chained = previous.catch(() => {}).then(() => gate.promise);
+  inProcessRefreshQueue.set(key, chained);
+  await previous.catch(() => {});
+
+  const lockFile = credentialsLockPath(agentDir);
+  const nonce = `${process.pid}:${now()}:${randomUUID()}`;
+  const deadline = now() + LOCK_WAIT_MS;
+  fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+  let acquired = false;
+  try {
+    while (!acquired) {
+      try {
+        const fd = fs.openSync(lockFile, "wx", 0o600);
+        try {
+          fs.writeFileSync(fd, `${nonce}\n`, "utf8");
+        } finally {
+          fs.closeSync(fd);
+        }
+        acquired = true;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+        tryClearStaleLock(lockFile, now());
+        if (now() >= deadline) {
+          fs.rmSync(lockFile, { force: true });
+          const fd = fs.openSync(lockFile, "wx", 0o600);
+          try {
+            fs.writeFileSync(fd, `${nonce}\n`, "utf8");
+          } finally {
+            fs.closeSync(fd);
+          }
+          acquired = true;
+          break;
+        }
+        const wait = Promise.withResolvers<void>();
+        setTimeout(wait.resolve, 15 + Math.floor(Math.random() * 25));
+        await wait.promise;
+      }
+    }
+    return await fn();
+  } finally {
+    if (acquired) {
+      try {
+        if (fs.readFileSync(lockFile, "utf8").trim() === nonce) {
+          fs.rmSync(lockFile, { force: true });
+        }
+      } catch {
+        // Already removed or absent.
+      }
+    }
+    if (inProcessRefreshQueue.get(key) === chained) inProcessRefreshQueue.delete(key);
+    gate.resolve();
+  }
+}
+
+export interface RefreshAccountOptions {
+  agentDir: string;
+  via: FetchVia;
+  /** Override origin to send the refresh call to (e.g. Bootstrap-chosen origin). Defaults to `account.baseUrl`. */
+  trafficBase?: string;
+  /** When set, skips network refresh if another process already rotated `credentials.json` away from this token. */
+  failedAccessToken?: string;
+  signal?: AbortSignal;
+  now?: () => number;
+  skewMs?: number;
+  env?: NodeJS.ProcessEnv;
+  onRevoked?: () => void;
+}
+
+/**
+ * Single-flight, cross-process locked refresh of `cgr_` via `POST /cgi/client/auth/token`.
+ * Re-reads `credentials.json` under the lock so concurrent processes never submit a consumed `cgr_` (which would trigger
+ * `refresh_token_reused` family revocation on `cgsapi`).
+ */
+export async function refreshAccount(o: RefreshAccountOptions): Promise<Account | null> {
+  const now = o.now ?? Date.now;
+  const skew = o.skewMs ?? REFRESH_SKEW_MS;
+  return withCrossProcessLock(
+    o.agentDir,
+    async () => {
+      const current = readAccount(o.agentDir);
+      if (!current) return null;
+      const nowMs = now();
+      const stillFresh = current.expiresAt > nowMs + skew;
+      if (o.failedAccessToken !== undefined) {
+        if (current.accessToken !== o.failedAccessToken && stillFresh) {
+          applyCredentialEnv(current.accessToken, o.env);
+          return current;
+        }
+      } else if (stillFresh) {
+        applyCredentialEnv(current.accessToken, o.env);
+        return current;
+      }
+
+      const targetBase = (o.trafficBase ?? current.baseUrl).replace(/\/+$/, "");
+      let res: Response;
+      try {
+        res = await o.via(
+          new Request(`${targetBase}/cgi/client/auth/token`, {
+            method: "POST",
+            headers: { "content-type": "application/json", Accept: "application/json" },
+            body: JSON.stringify({ grant_type: "refresh_token", refresh_token: current.refreshToken }),
+            signal: o.signal ?? AbortSignal.timeout(15_000),
+          }),
+        );
+      } catch (e) {
+        throw new Error(`Token refresh unreachable (${e instanceof Error ? e.message : e})`);
+      }
+
+      const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+      if (res.status === 401 || res.status === 403) {
+        const err = extractApiError(body);
+        const code = err.code ?? "invalid_refresh_token";
+        clearAccount(o.agentDir);
+        o.onRevoked?.();
+        throw new TokenRevokedError(code, err.message ?? "Session revoked or expired; sign in again");
+      }
+      if (!res.ok) {
+        const err = extractApiError(body);
+        throw new HttpStatusError(res.status, err.code, err.message ?? `Token refresh failed (HTTP ${res.status})`);
+      }
+
+      const accessToken = typeof body?.access_token === "string" ? body.access_token : "";
+      const refreshToken = typeof body?.refresh_token === "string" ? body.refresh_token : "";
+      const expiresIn = typeof body?.expires_in === "number" && Number.isFinite(body.expires_in) && body.expires_in > 0 ? body.expires_in : 0;
+      if (!accessToken || !refreshToken || !expiresIn) {
+        throw new Error("Unrecognised token refresh response");
+      }
+
+      const next: Account = {
+        ...current,
+        accessToken,
+        refreshToken,
+        expiresAt: now() + expiresIn * 1000,
+        ...(typeof body?.scope === "string" && body.scope ? { scope: body.scope } : {}),
+        ...(typeof body?.user_id === "number" && Number.isSafeInteger(body.user_id) ? { userId: body.user_id } : {}),
+        ...(typeof body?.device_id === "number" && Number.isSafeInteger(body.device_id) ? { deviceId: body.device_id } : {}),
+        ...(typeof body?.device_name === "string" && body.device_name ? { deviceName: body.device_name } : {}),
+      };
+      writeAccount(o.agentDir, next);
+      applyCredentialEnv(next.accessToken, o.env);
+      return next;
+    },
+    now,
+  );
+}
+
+/** Returns a non-expired `Account`, refreshing via `refreshAccount` when within `skewMs` of expiry. */
+export async function getFreshAccount(o: RefreshAccountOptions): Promise<Account | null> {
+  const now = o.now ?? Date.now;
+  const skew = o.skewMs ?? REFRESH_SKEW_MS;
+  const current = readAccount(o.agentDir);
+  if (!current) return null;
+  if (current.expiresAt > now() + skew) return current;
+  return refreshAccount(o);
+}
+
+export interface TokenManager {
+  getAccount(): Promise<Account | null>;
+  refreshAfter401(failedAccessToken: string): Promise<Account | null>;
+}
+
+/**
+ * Coordinates fresh `cgc_` tokens for long-lived components (`ProviderHub`, `DeviceRelay`, `AccountPoller`).
+ * When backed by `agentDir`, every refresh coordinates across processes on `credentials.json`.
+ */
+export function createTokenManager(o: Omit<RefreshAccountOptions, "failedAccessToken">): TokenManager {
+  return {
+    getAccount: () => getFreshAccount(o),
+    refreshAfter401: (failedAccessToken) => refreshAccount({ ...o, failedAccessToken }),
+  };
 }

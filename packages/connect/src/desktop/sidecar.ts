@@ -90,7 +90,7 @@ function sessionCommand(argv: readonly string[]): string[] {
 function childEnv(account: Account, source: NodeJS.ProcessEnv): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(source)) if (value !== undefined) env[key] = value;
-  applyCredentialEnv(account.clientSecret, env);
+  applyCredentialEnv(account.accessToken, env);
   applyCurrencyEnv(account.currency, env);
   return env;
 }
@@ -149,8 +149,14 @@ class Sidecar {
     this.#agentDir = resolveAgentDir(this.#env);
     this.#applyLayout =
       host.applyLayout ??
-      ((account, agentDir, env) => applyDefaultLayout({ agentDir, baseUrl: account.baseUrl, clientSecret: account.clientSecret, fetch: trafficFor(env).fetch }));
-    this.#retryDelay = host.retryDelayMs ?? ((attempt) => Math.min(RETRY_CAP_MS, RETRY_BASE_MS * 2 ** attempt));
+      ((account, agentDir, env) =>
+        applyDefaultLayout({
+          agentDir,
+          baseUrl: account.baseUrl,
+          accessToken: account.accessToken,
+          ...(account.layout !== undefined ? { layout: account.layout } : {}),
+          fetch: trafficFor(env).fetch,
+        }));
     this.#state = { phase: "starting", protocol: SIDECAR_PROTOCOL, cli: cliVersion() };
   }
 
@@ -344,7 +350,8 @@ class Sidecar {
     }
     await port.call("configure", {
       baseUrl: account.baseUrl,
-      clientSecret: account.clientSecret,
+      accessToken: account.accessToken,
+      ...(account.deviceId !== undefined ? { deviceId: account.deviceId } : {}),
       deviceName: (os.hostname() || "unknown").slice(0, 64),
       agentDir: this.#agentDir,
       command: sessionCommand(this.#argv),

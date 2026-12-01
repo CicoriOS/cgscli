@@ -3,7 +3,8 @@
 // says it moved on (`refresh`, `switched`, `rotate`), the client answers by looking like a new conversation: the next
 // requests of that channel carry a new wire session id (omp patch P9 asks `sessionIdentity` for it).
 import { createHash, randomBytes } from "node:crypto";
-import { CGSCONNECT_ORIGIN, type ChannelEvent, type IdentityEvent, type ModelCapabilities, type ProviderHub, type Router } from "../contracts.ts";
+import type { TokenManager } from "../account.ts";
+import { CGSCONNECT_ORIGIN, type ChannelEvent, type IdentityEvent, type ModelCapabilities, type ProviderHub, type Router, type VendorFamily } from "../contracts.ts";
 import { buildManifest, CHANNEL_API, channelOfPath, type Channel, type SitePrice } from "./channels.ts";
 import { ChannelTracker, parseUpstream, transientFailure, UPSTREAM_HEADER, type Upstream } from "./upstream.ts";
 
@@ -12,12 +13,22 @@ export interface ProviderHubOptions {
   models?: string[];
   pricing?: Record<string, SitePrice>;
   capabilities?: ModelCapabilities;
+  families?: Record<string, VendorFamily>;
+  displayNames?: Record<string, string>;
   /** Secret of this machine; `device_id` is derived from it. Random per process when omitted. */
   deviceSeed?: string;
+  /** Cross-process token manager: ensures fresh `cgc_` Bearer token and refreshes once on `401`. */
+  tokenManager?: TokenManager;
 }
 
 export interface ProviderHubImpl extends ProviderHub {
-  setModels(ids: string[], pricing?: Record<string, SitePrice>, capabilities?: ModelCapabilities): void;
+  setModels(
+    ids: string[],
+    pricing?: Record<string, SitePrice>,
+    capabilities?: ModelCapabilities,
+    families?: Record<string, VendorFamily>,
+    displayNames?: Record<string, string>,
+  ): void;
   /** Serves requests addressed to CGSCONNECT_ORIGIN (manifest, provider traffic); reached by direct call, never a socket. */
   fetch(req: Request): Promise<Response>;
 }
@@ -61,11 +72,12 @@ export function createProviderHub(o: ProviderHubOptions): ProviderHubImpl {
   let models = o.models ?? [];
   let pricing = o.pricing ?? {};
   let capabilities = o.capabilities ?? {};
+  let families = o.families ?? {};
+  let displayNames = o.displayNames ?? {};
 
   const base = CGSCONNECT_ORIGIN;
   const epochOf = (provider: string) => epochs.get(provider) ?? 0;
-  const manifest = () => buildManifest(base, models, pricing, capabilities);
-
+  const manifest = () => buildManifest(base, models, pricing, capabilities, families, displayNames);
   /**
    * A new identity for `provider`. `startEpoch` is the epoch the signalling request was sent under: a signal from a
    * request that predates the latest switch is stale (several in-flight requests all hear the same news).
@@ -95,12 +107,45 @@ export function createProviderHub(o: ProviderHubOptions): ProviderHubImpl {
     if (!target) return new Response("not found", { status: 404 });
     const { channel, rest } = target;
     const startEpoch = epochOf(channel);
-    let body: BodyInit | null = req.body;
-    if (req.method === "POST" && rest === "/v1/messages" && CHANNEL_API[channel].api === "anthropic-messages") {
-      const text = await req.text();
-      body = completeUserId(text, deviceId(channel, startEpoch)) ?? text;
+    let bodyBytes: Uint8Array | string | undefined;
+    if (req.body) {
+      if (req.method === "POST" && rest === "/v1/messages" && CHANNEL_API[channel].api === "anthropic-messages") {
+        const text = await req.text();
+        bodyBytes = completeUserId(text, deviceId(channel, startEpoch)) ?? text;
+      } else {
+        bodyBytes = new Uint8Array(await req.arrayBuffer());
+      }
     }
-    const upstream = await o.router.fetch(new Request(`http://local${rest}${u.search}`, { method: req.method, headers: req.headers, body, signal: req.signal, ...(body ? { duplex: "half" } : {}) } as RequestInit));
+    let usedToken: string | undefined;
+    const sendUpstream = async (tokenOverride?: string): Promise<Response> => {
+      const headers = new Headers(req.headers);
+      const acct = tokenOverride ? null : await o.tokenManager?.getAccount().catch(() => null);
+      const activeToken = tokenOverride ?? acct?.accessToken;
+      if (activeToken) {
+        usedToken = activeToken;
+        headers.set("Authorization", `Bearer ${activeToken}`);
+      }
+      return o.router.fetch(
+        new Request(`http://local${rest}${u.search}`, {
+          method: req.method,
+          headers,
+          body: bodyBytes,
+          signal: req.signal,
+        }),
+      );
+    };
+    let upstream = await sendUpstream();
+    if (upstream.status === 401 && usedToken && o.tokenManager && !req.signal.aborted) {
+      try {
+        const refreshed = await o.tokenManager.refreshAfter401(usedToken);
+        if (refreshed?.accessToken && refreshed.accessToken !== usedToken) {
+          await upstream.body?.cancel().catch(() => {});
+          upstream = await sendUpstream(refreshed.accessToken);
+        }
+      } catch {
+        // Refresh failed or revoked; return original 401 upstream response.
+      }
+    }
     const info = parseUpstream(upstream.headers.get(UPSTREAM_HEADER));
     if (info) observe(channel, info, startEpoch);
     if (info?.rotate && upstream.status >= 400) {
@@ -124,7 +169,7 @@ export function createProviderHub(o: ProviderHubOptions): ProviderHubImpl {
     onChannel: (cb) => void channelListeners.push(cb),
     lastChannel: (p) => tracker.lastChannel(p as Channel),
     manifest,
-    setModels(ids, p, c = {}) { models = ids; if (p) pricing = p; capabilities = c; },
+    setModels(ids, p, c = {}, f = {}, d = {}) { models = ids; if (p) pricing = p; capabilities = c; families = f; displayNames = d; },
     fetch: handle,
   };
 }

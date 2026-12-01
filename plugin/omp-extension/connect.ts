@@ -354,7 +354,8 @@ export function createConnect(o: ConnectOptions): Connect {
     for (const [k, v] of Object.entries(env)) if (v !== undefined) childEnv[k] = v;
     await port.call("configure", {
       baseUrl,
-      clientSecret: a.clientSecret,
+      accessToken: a.accessToken,
+      ...(a.deviceId !== undefined ? { deviceId: a.deviceId } : {}),
       deviceName: (o.deviceName ?? os.hostname() ?? "unknown").slice(0, 64),
       agentDir: o.agentDir,
       command: [...(o.execPath !== undefined ? [o.execPath] : selfCommand()), "--mode", "rpc-ui", ...inheritedArgs(o.argv ?? process.argv)],

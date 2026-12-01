@@ -11,7 +11,7 @@ afterEach(() => { for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true
 function agentDir(): string {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), "connect-"));
   dirs.push(d);
-  writeAccount(d, { baseUrl: "https://cgs.example", clientSecret: "secret", models: [], pricing: {}, capabilities: {} });
+  writeAccount(d, { baseUrl: "https://cgs.example", accessToken: "secret", refreshToken: "r", expiresAt: Date.now() + 60_000, deviceId: 7, models: [], pricing: {}, capabilities: {} });
   return d;
 }
 
@@ -63,7 +63,7 @@ test("the first /connect checks the entitlement, asks the password twice masked,
   expect(unit.methods()).toEqual(["configure", "status", "entitlement", "setPassword", "enable"]);
   expect(u.asked.every((a) => a.secret === true)).toBe(true);
   expect(unit.calls[3]!.params).toEqual({ password: "correct horse" });
-  expect(unit.calls[0]!.params).toMatchObject({ baseUrl: "https://cgs.example", clientSecret: "secret", deviceName: "Laptop", command: ["/bin/cgs", "--mode", "rpc-ui", "-e", "/x/index.ts"] });
+  expect(unit.calls[0]!.params).toMatchObject({ baseUrl: "https://cgs.example", accessToken: "secret", deviceId: 7, deviceName: "Laptop", command: ["/bin/cgs", "--mode", "rpc-ui", "-e", "/x/index.ts"] });
   expect(u.notes.at(-1)).toContain("🦊 🌲");
 });
 
@@ -71,7 +71,7 @@ test("the unit is configured with the origin the router selected, not the accoun
   const unit = fakeUnit(status());
   const c = createConnect({ agentDir: agentDir(), openUnit: async () => unit.port, env: {}, origin: async () => "https://reachable.example" });
   await c.run("", ui(["pw pw pw pw", "pw pw pw pw"]).ctx);
-  expect(unit.calls[0]!.params).toMatchObject({ baseUrl: "https://reachable.example", clientSecret: "secret" });
+  expect(unit.calls[0]!.params).toMatchObject({ baseUrl: "https://reachable.example", accessToken: "secret", deviceId: 7 });
 });
 
 test("an account without the entitlement gets a refusal and no password prompt", async () => {

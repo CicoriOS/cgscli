@@ -13,7 +13,7 @@ beforeAll(async () => {
   verifier = await createPasswordVerifier(PASSWORD);
 });
 
-const CFG: Configure = { baseUrl: "https://relay.example", clientSecret: "cgc_test", deviceName: "Test PC", agentDir: "/agent", command: ["cgs"], env: {} };
+const CFG: Configure = { baseUrl: "https://relay.example", accessToken: "cgc_test", deviceId: 1, deviceName: "Test PC", agentDir: "/agent", command: ["cgs"], env: {} };
 
 class MemoryStore implements BrowserStore {
   saved: SavedBrowser | null = null;

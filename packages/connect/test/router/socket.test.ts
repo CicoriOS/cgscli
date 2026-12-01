@@ -41,7 +41,7 @@ function world(o: { upstream: string[]; env?: NodeJS.ProcessEnv; down?: string[]
     env: o.env ?? {},
     directFetch: async (req) => {
       const u = new URL(req.url);
-      if (u.pathname === "/api/tunnel/health") {
+      if (u.pathname === "/cgi/tunnel/health") {
         healthChecks.push(u.host);
         const seen = healthChecks.filter((h) => h === u.host).length;
         for (const p of probeWaiters) if (p.host === u.host && p.count === seen) p.done();
@@ -83,8 +83,8 @@ function world(o: { upstream: string[]; env?: NodeJS.ProcessEnv; down?: string[]
 
 test("the socket goes to the API origin the Router chose, carrying the headers it is given", async () => {
   const w = world({ upstream: ["https://a.example", "https://b.example"] });
-  const ws = (await w.router.socket("/relay", { Authorization: "Bearer s" })) as unknown as FakeSocket;
-  expect(ws.url).toBe("wss://a.example/relay");
+  const ws = (await w.router.socket("/cgi/relay", { Authorization: "Bearer s" })) as unknown as FakeSocket;
+  expect(ws.url).toBe("wss://a.example/cgi/relay");
   expect(ws.init).toEqual({ headers: { Authorization: "Bearer s" } });
   w.router.stop();
 });
@@ -92,47 +92,47 @@ test("the socket goes to the API origin the Router chose, carrying the headers i
 test("the socket leaves through the proxy the environment names, judged against the node's own host", async () => {
   const env = { PI_PROXY: "http://127.0.0.1:7890", NO_PROXY: "b.example" };
   const viaProxy = world({ upstream: ["https://a.example"], env });
-  expect(((await viaProxy.router.socket("/relay", {})) as unknown as FakeSocket).init.proxy).toBe("http://127.0.0.1:7890");
+  expect(((await viaProxy.router.socket("/cgi/relay", {})) as unknown as FakeSocket).init.proxy).toBe("http://127.0.0.1:7890");
   const skipped = world({ upstream: ["https://b.example"], env });
-  expect(((await skipped.router.socket("/relay", {})) as unknown as FakeSocket).init.proxy).toBeUndefined();
+  expect(((await skipped.router.socket("/cgi/relay", {})) as unknown as FakeSocket).init.proxy).toBeUndefined();
   viaProxy.router.stop();
   skipped.router.stop();
 });
 
 test("on a pinned Cloudflare IP the socket dials the address and still names the host for the certificate", async () => {
   const w = world({ upstream: ["https://blocked.example", "https://apia.example"], down: ["blocked.example", "apia.example"], cloudflare: true, probe: async (host, ip) => (host === "apia.example" && ip === "9.9.9.9" ? 30 : null) });
-  const ws = (await w.router.socket("/relay", { Authorization: "Bearer s" })) as unknown as FakeSocket;
-  expect(ws.url).toBe("wss://9.9.9.9/relay");
+  const ws = (await w.router.socket("/cgi/relay", { Authorization: "Bearer s" })) as unknown as FakeSocket;
+  expect(ws.url).toBe("wss://9.9.9.9/cgi/relay");
   expect(ws.init).toEqual({ headers: { Authorization: "Bearer s", Host: "apia.example" }, tls: { serverName: "apia.example" } });
   w.router.stop();
 });
 
 test("the socket keeps its node when HTTP moves to another one", async () => {
   const w = world({ upstream: ["https://a.example", "https://b.example"] });
-  const first = (await w.router.socket("/relay", {})) as unknown as FakeSocket;
-  expect(first.url).toBe("wss://a.example/relay");
+  const first = (await w.router.socket("/cgi/relay", {})) as unknown as FakeSocket;
+  expect(first.url).toBe("wss://a.example/cgi/relay");
   w.down.add("a.example");
   expect((await w.router.fetch(new Request("https://logical.invalid/api/status"))).status).toBe(204);
   expect(w.router.upstream()).toBe("https://b.example");
-  expect(((await w.router.socket("/relay", {})) as unknown as FakeSocket).url).toBe("wss://a.example/relay");
+  expect(((await w.router.socket("/cgi/relay", {})) as unknown as FakeSocket).url).toBe("wss://a.example/cgi/relay");
   w.router.stop();
 });
 
 test("a node that keeps refusing handshakes and fails the health test is left for the next candidate", async () => {
   const w = world({ upstream: ["https://a.example", "https://b.example"] });
-  const sockets = [await w.router.socket("/relay", {}), await w.router.socket("/relay", {}), await w.router.socket("/relay", {})] as unknown as FakeSocket[];
+  const sockets = [await w.router.socket("/cgi/relay", {}), await w.router.socket("/cgi/relay", {}), await w.router.socket("/cgi/relay", {})] as unknown as FakeSocket[];
   w.down.add("a.example");
   const moved = w.logged("moving to b.example");
   for (const s of sockets) s.refuse();
   await moved;
-  expect(((await w.router.socket("/relay", {})) as unknown as FakeSocket).url).toBe("wss://b.example/relay");
+  expect(((await w.router.socket("/cgi/relay", {})) as unknown as FakeSocket).url).toBe("wss://b.example/cgi/relay");
   w.router.stop();
 });
 
 test("a node that still answers the health test keeps the device, however often its handshakes fail", async () => {
   const w = world({ upstream: ["https://a.example", "https://b.example"] });
   const refuse = async (n: number) => {
-    for (let i = 0; i < n; i++) ((await w.router.socket("/relay", {})) as unknown as FakeSocket).refuse();
+    for (let i = 0; i < n; i++) ((await w.router.socket("/cgi/relay", {})) as unknown as FakeSocket).refuse();
   };
   const probes = () => w.healthChecks.filter((h) => h === "a.example").length;
   const bootstrapProbes = probes();
@@ -145,7 +145,7 @@ test("a node that still answers the health test keeps the device, however often 
   // The count started again after that probe, so a second probe needs three more; it can only come if the node was kept.
   await refuse(3);
   await w.probed("a.example", bootstrapProbes + 2);
-  expect(((await w.router.socket("/relay", {})) as unknown as FakeSocket).url).toBe("wss://a.example/relay");
+  expect(((await w.router.socket("/cgi/relay", {})) as unknown as FakeSocket).url).toBe("wss://a.example/cgi/relay");
   expect(w.logs.some((m) => m.includes("moving to"))).toBe(false);
   // Only the node itself was asked: the other candidates were not probed again, as choosing anew would have done.
   expect(otherProbes()).toBe(bootstrapOther);
@@ -156,7 +156,7 @@ test("a connection that was open does not count against its node when it drops",
   const w = world({ upstream: ["https://a.example", "https://b.example"] });
   const bootstrapProbes = w.healthChecks.length;
   for (let i = 0; i < 5; i++) {
-    const ws = (await w.router.socket("/relay", {})) as unknown as FakeSocket;
+    const ws = (await w.router.socket("/cgi/relay", {})) as unknown as FakeSocket;
     ws.open();
     ws.drop();
   }

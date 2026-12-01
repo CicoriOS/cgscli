@@ -11,7 +11,7 @@ function api(o: { delayMs?: number; marker?: boolean; status?: number } = {}) {
     await Bun.sleep(o.delayMs ?? 0);
     const h: Record<string, string> = o.marker === false ? {} : { "x-cgs-origin": "1" };
     const u = new URL(req.url);
-    return new Response(u.pathname === "/api/tunnel/health" ? "ok" : `hit ${u.pathname}`, { status: o.status ?? 200, headers: h });
+    return new Response(u.pathname === "/cgi/tunnel/health" ? "ok" : `hit ${u.pathname}`, { status: o.status ?? 200, headers: h });
   } });
   servers.push(s);
   return `http://127.0.0.1:${s.port}`;
@@ -44,8 +44,8 @@ test("Bootstrap probes and requests leave through the proxy named by PI_PROXY (a
   expect(r.upstream()).toBe("http://a.invalid");
   const res = await r.fetch(new Request("http://x.invalid/api/status"));
   expect(res.status).toBe(200);
-  expect(seen).toContain("http://a.invalid/api/tunnel/health");
-  expect(seen).toContain("http://b.invalid/api/tunnel/health");
+  expect(seen).toContain("http://a.invalid/cgi/tunnel/health");
+  expect(seen).toContain("http://b.invalid/cgi/tunnel/health");
   expect(seen.some((u) => u.startsWith("http://a.invalid/api/status"))).toBe(true);
   r.stop();
   const local = api();
@@ -68,7 +68,7 @@ test("router sends requests (login included) to the Bootstrap winner, and fails 
   const r = createRouter({ upstream: [a, b] });
   await r.ready();
   expect(r.upstream()).toBe(new URL(a).origin);
-  expect(await (await r.fetch(new Request("http://x.invalid/api/device/sessions"))).text()).toBe("hit /api/device/sessions");
+  expect(await (await r.fetch(new Request("http://x.invalid/cgi/client/auth/device-codes"))).text()).toBe("hit /cgi/client/auth/device-codes");
 
   stopA.stop(true);
   const res = await r.fetch(new Request("http://x.invalid/api/status"));
@@ -79,7 +79,7 @@ test("router sends requests (login included) to the Bootstrap winner, and fails 
 
 test("a non-idempotent request is never replayed on another candidate after the first one failed", async () => {
   let hits = 0;
-  const a = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch(req) { if (new URL(req.url).pathname === "/api/tunnel/health") return new Response("ok", { headers: { "x-cgs-origin": "1" } }); hits++; return new Response("", { status: 502 }); } });
+  const a = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch(req) { if (new URL(req.url).pathname === "/cgi/tunnel/health") return new Response("ok", { headers: { "x-cgs-origin": "1" } }); hits++; return new Response("", { status: 502 }); } });
   servers.push(a);
   const b = api({ delayMs: 60 });
   const r = createRouter({ upstream: [`http://127.0.0.1:${a.port}`, b] });

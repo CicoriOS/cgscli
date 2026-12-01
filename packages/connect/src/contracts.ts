@@ -10,9 +10,10 @@ export interface Router {
 }
 
 export type InputModality = "text" | "image" | "audio" | "video" | "pdf";
+export type VendorFamily = "openai" | "anthropic" | "google" | "other";
 /**
- * What the CGS server declares about one model (`GET /api/device/models`, ADR 0043). A field the server does not declare
- * is absent, and the client never supplies a value of its own for it.
+ * What the CGS server declares about one model (`GET /cgi/client/bootstrap`, ADR 0043, ADR 0056, ADR 0060).
+ * A field the server does not declare is absent, and the client never supplies a value of its own for it.
  */
 export interface ModelCapability {
   input?: InputModality[];
@@ -32,12 +33,32 @@ export interface ModelEntry {
   price?: { input: number; output: number; cacheRead?: number; cacheWrite?: number };
 }
 export interface ModelManifest { providers: { id: string; channel: string; baseUrl: string; models: ModelEntry[] }[] }
-/** NewAPI moved on (`refresh`, `switched` or `rotate`): the channel's requests now carry a new wire session id. */
+/** cgsapi moved on (`refresh`, `switched` or `rotate`): the channel's requests now carry a new wire session id. */
 export interface IdentityEvent { provider: string; epoch: number; reason: string }
-/** NewAPI reported a different channel than before (`from` -> `to` are channel ids). Observed, never requested. */
+/** cgsapi reported a different channel than before (`from` -> `to` are channel ids). Observed, never requested. */
 export interface ChannelEvent { provider: string; kind: "switched" | "refreshed"; from?: number; to: number }
 /** Virtual origin of cgsconnect's HTTP surface. Nothing listens on it: the extension hands requests to it by direct call (service.ts). */
 export const CGSCONNECT_ORIGIN = "http://cgsconnect.invalid";
+
+export type SafeguardAffinityProfile = "cgs-claude" | "cgs-codex" | "cgs-antigravity" | "cgs-openai";
+
+/** Server-declared safeguard reviewer configuration (`layout.safeguard` in `GET /cgi/client/bootstrap`, ADR 0059). */
+export interface SafeguardConfig {
+  enabled: boolean;
+  model: string;
+  thinking?: string;
+  affinity_profile?: SafeguardAffinityProfile;
+}
+
+export type SafeguardRegexRule = string | { pattern: string; flags?: string };
+
+/** Server-managed pre-filter trigger ruleset (`safeguard_rules` in `GET /cgi/client/bootstrap`, ADR 0059). */
+export interface SafeguardRulesConfig {
+  entropy_threshold: number;
+  entropy_min_length: number;
+  keywords: string[];
+  regexes: SafeguardRegexRule[];
+}
 
 export interface ProviderHub {
   origin(): string;

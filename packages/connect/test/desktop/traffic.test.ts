@@ -19,9 +19,9 @@ function mirrorOnly() {
 test("a request for the server's own name leaves through the candidate that answers from here", async () => {
   const net = mirrorOnly();
   const traffic = createTraffic({}, { directFetch: net.directFetch, cloudflare: { enabled: false }, dataDir: undefined });
-  const res = await traffic.fetch(new Request(`${BLOCKED}/api/device/usage?x=1`, { headers: { Authorization: "Bearer k" } }));
+  const res = await traffic.fetch(new Request(`${BLOCKED}/cgi/client/account?x=1`, { headers: { Authorization: "Bearer k" } }));
   expect(res.status).toBe(200);
-  expect(net.seen.at(-1)).toBe(`${MIRROR}/api/device/usage?x=1`);
+  expect(net.seen.at(-1)).toBe(`${MIRROR}/cgi/client/account?x=1`);
   expect(await traffic.origin()).toBe(MIRROR);
 });
 

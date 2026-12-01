@@ -121,7 +121,7 @@ test("when no candidate answers on the normal route the router pins the fastest 
   });
   await r.ready();
   expect(r.upstream()).toBe("https://apia.example");
-  expect(await (await r.fetch(new Request("http://x.invalid/api/device/sessions"))).text()).toBe("via /api/device/sessions");
+  expect(await (await r.fetch(new Request("http://x.invalid/cgi/client/auth/device-codes"))).text()).toBe("via /cgi/client/auth/device-codes");
   expect(pinnedTo.every((p) => p === "apia.example@2606:4700::1111")).toBe(true);
   r.stop();
 });

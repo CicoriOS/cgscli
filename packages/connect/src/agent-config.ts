@@ -7,8 +7,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import * as YAML from "yaml";
+import { fetchBootstrap } from "./account.ts";
 import { CONFIG_DIR_NAME } from "./profile.ts";
-
 /** Providers omp probes or offers on its own: local model servers, Apple's on-device model, and the keyless web services. */
 export const DISABLED_PROVIDERS = ["ollama", "llama.cpp", "lm-studio", "apple", "local", "web"];
 
@@ -81,7 +81,7 @@ export function seedDistributionDefaults(agentDir: string, extensionPath?: strin
   saveDoc(file, doc, text);
 }
 
-// ---- server default layout (GET /api/device/layout) -----------------------------------------------------------
+// ---- server default layout (GET /cgi/client/bootstrap -> layout, ADR 0028, ADR 0060) -------------------------
 
 const THINKING = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"];
 const AGENT_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
@@ -89,6 +89,11 @@ const AGENT_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 export interface Layout { orchestrator: string; agents: { name: string; selector: string }[]; webModel: string }
 
 function selector(entry: unknown, what: string): string {
+  if (typeof entry === "string") {
+    const trimmed = entry.trim();
+    if (!trimmed || /\s/.test(trimmed)) throw new Error(`${what}: invalid selector "${trimmed}"`);
+    return trimmed;
+  }
   const e = entry && typeof entry === "object" ? (entry as Record<string, unknown>) : {};
   const model = typeof e.model === "string" ? e.model.trim() : "";
   const thinking = typeof e.thinking === "string" ? e.thinking : "";
@@ -97,7 +102,11 @@ function selector(entry: unknown, what: string): string {
   return model && thinking ? `${model}:${thinking}` : model;
 }
 
-/** The `data` of GET /api/device/layout -> validated layout, or null when unusable. */
+/**
+ * The `layout` object from `GET /cgi/client/bootstrap` -> validated layout, or null when unusable.
+ * Deliberately ignores `layout.safeguard` (ADR 0059): safeguard stays isolated from `modelRoles`,
+ * `task.agentModelOverrides`, and `layoutTakeover`.
+ */
 export function normalizeLayout(data: unknown): Layout | null {
   if (!data || typeof data !== "object") return null;
   const d = data as Record<string, unknown>;
@@ -118,7 +127,6 @@ export function normalizeLayout(data: unknown): Layout | null {
     return { orchestrator, agents, webModel };
   } catch { return null; }
 }
-
 /**
  * Pure: write a layout into `doc`. The orchestrator becomes `modelRoles.default`, each agent
  * `task.agentModelOverrides.<name>` (the keys omp's task tool reads, the same ones /agents edits), and the web model
@@ -167,28 +175,28 @@ function writeState(agentDir: string, patch: Record<string, unknown>): void {
 interface LayoutState { hash: string; applied: Layout; snapshot: Managed }
 
 async function fetchLayout(o: ApplyLayoutOptions): Promise<Layout | null> {
+  if (o.layout !== undefined) return normalizeLayout(o.layout);
   try {
-    const r = await o.fetch(new Request(`${o.baseUrl.replace(/\/+$/, "")}/api/device/layout`, {
-      headers: { Authorization: `Bearer ${o.clientSecret}`, Accept: "application/json" },
-      signal: o.signal ?? AbortSignal.timeout(15_000),
-    }));
-    const body = r.status === 200 ? ((await r.json().catch(() => null)) as { success?: unknown; data?: unknown } | null) : null;
-    return body?.success === true ? normalizeLayout(body.data) : null;
-  } catch { return null; }
+    const boot = await fetchBootstrap(o.fetch, o.baseUrl, o.accessToken, { signal: o.signal, allowEmpty: true });
+    return normalizeLayout(boot.layout);
+  } catch {
+    return null;
+  }
 }
 
 export interface ApplyLayoutOptions {
   agentDir: string;
   baseUrl: string;
-  clientSecret: string;
+  accessToken: string;
   fetch: (req: Request) => Promise<Response>;
+  /** Pre-fetched `layout` object from `/cgi/client/bootstrap`; avoids a redundant request when provided. */
+  layout?: unknown;
   signal?: AbortSignal;
   /** `/agents layout sync`: apply the cloud layout over whatever config.yml says and clear any takeover, then follow again. */
   force?: boolean;
 }
 
 export type LayoutResult = "applied" | "updated" | "up-to-date" | "user-managed" | "unavailable";
-
 /**
  * Keep the config's model layout in step with the server's (ADR 0028). Until the user changes any layout-managed role in
  * config.yml (a model role, an agent override, the web fallback chain) every login or start applies what the cloud now

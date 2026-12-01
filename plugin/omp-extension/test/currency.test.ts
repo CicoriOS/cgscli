@@ -2,10 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { applyCurrencyEnv, CURRENCY_ENV, fetchPricing, parseCurrency, readAccount, writeAccount } from "../account.ts";
-
-const pricingBody = (data: object) => async () => Response.json({ success: true, data });
-const models = { "claude-haiku-5-5": { input: 1.2, output: 6 } };
+import { NANO_PER_UNIT, applyCurrencyEnv, CURRENCY_ENV, fetchBootstrap, formatNanoAmount, parseCurrency, readAccount, writeAccount } from "../account.ts";
 
 afterEach(() => {
   delete process.env[CURRENCY_ENV];
@@ -26,13 +23,25 @@ test("a server that sends only a currency code: yuan and dollars are named, anyt
   expect(parseCurrency(null)).toBeNull();
 });
 
-test("pricing follows the relay's currency, whatever it is", async () => {
+test("bootstrap pricing follows the relay's currency and converts *_per_m_nano", async () => {
   const cat = { code: "CUSTOM", symbol: "🐱", prefix: "🐱 " };
-  const p = await fetchPricing(pricingBody({ currency: "CUSTOM", symbol: "🐱", prefix: "🐱 ", unit: "per_million_tokens", models }), "http://s", "k");
-  expect(p).toEqual({ models, currency: cat });
-  const old = await fetchPricing(pricingBody({ currency: "CNY", unit: "per_million_tokens", models }), "http://s", "k");
-  expect(old!.currency).toEqual({ code: "CNY", symbol: "¥", prefix: "¥" });
-  expect(await fetchPricing(async () => new Response("x", { status: 500 }), "http://s", "k")).toBeNull();
+  const p = await fetchBootstrap(
+    async () =>
+      Response.json({
+        models: {
+          "claude-haiku-5-5": {
+            family: "anthropic",
+            pricing_nano: { input_per_m_nano: 1.2 * NANO_PER_UNIT, output_per_m_nano: 6 * NANO_PER_UNIT },
+          },
+        },
+        currency: cat,
+      }),
+    "http://s",
+    "k",
+  );
+  expect(p.currency).toEqual(cat);
+  expect(p.pricing["claude-haiku-5-5"]).toEqual({ input: 1.2, output: 6 });
+  expect(formatNanoAmount(12_340_000_000, cat)).toBe("🐱 12.34");
 });
 
 test("omp is told the prefix, and only when the relay named a currency", () => {
@@ -45,9 +54,26 @@ test("omp is told the prefix, and only when the relay named a currency", () => {
 
 test("the stored account keeps the currency, so the first screen after a restart already uses it", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cgs-cur-"));
-  writeAccount(dir, { baseUrl: "http://s", clientSecret: "k", models: [], pricing: {}, capabilities: {}, currency: { code: "CUSTOM", symbol: "🐱", prefix: "🐱 " } });
+  writeAccount(dir, {
+    baseUrl: "http://s",
+    accessToken: "cgc_k",
+    refreshToken: "cgr_k",
+    expiresAt: Date.now() + 60_000,
+    models: [],
+    pricing: {},
+    capabilities: {},
+    currency: { code: "CUSTOM", symbol: "🐱", prefix: "🐱 " },
+  });
   expect(readAccount(dir)!.currency).toEqual({ code: "CUSTOM", symbol: "🐱", prefix: "🐱 " });
-  writeAccount(dir, { baseUrl: "http://s", clientSecret: "k", models: [], pricing: {}, capabilities: {} });
+  writeAccount(dir, {
+    baseUrl: "http://s",
+    accessToken: "cgc_k",
+    refreshToken: "cgr_k",
+    expiresAt: Date.now() + 60_000,
+    models: [],
+    pricing: {},
+    capabilities: {},
+  });
   expect(readAccount(dir)!.currency).toBeUndefined();
   fs.rmSync(dir, { recursive: true, force: true });
 });

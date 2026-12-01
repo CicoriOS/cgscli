@@ -1,26 +1,43 @@
-// Login, email registration and sign-out for the desktop sidecar (local-channel.md section 6.1, ADR 0046 section 4).
-// The device and registration flows are the ones the omp extension uses (../login.ts); the account file and the model
-// list are written exactly as the extension writes them (../account.ts), so a child omp the Host starts can use CGS
-// models at once. `login.start` returns before the device approval: progress reaches the page as `event login`, which
-// keeps the sidecar's stdio loop free to take `login.cancel` while the flow waits.
+// OAuth login and sign-out for the desktop sidecar (local-channel.md §6.1, ADR 0046 §4, ADR 0060).
+// Uses unified OAuth (`oauthLogin`, PKCE loopback default) against `/cgi/client/auth/*` and fetches
+// `/cgi/client/bootstrap` + `/cgi/client/account` so child omp processes and the sidecar unit share credentials.json.
 import fs from "node:fs";
-import { applyCredentialEnv, applyCurrencyEnv, credentialsPath, fetchModelCapabilities, fetchModelIds, fetchPricing, readAccount, writeAccount, type Account } from "../account.ts";
+import {
+  applyCredentialEnv,
+  applyCurrencyEnv,
+  clearAccount,
+  createTokenManager,
+  credentialsPath,
+  fetchBootstrap,
+  fetchClientAccount,
+  readAccount,
+  writeAccount,
+  type Account,
+} from "../account.ts";
 import { applyDefaultLayout } from "../agent-config.ts";
 import { logicalOrigin } from "../defaults.ts";
-import { completeRegister, deviceLogin, LoginError, requestRegisterCode, revokeDeviceClient, type DeviceLoginResult, type LoginErrorCode } from "../login.ts";
-import { CallError, type CallHandlers } from "./calls.ts";
+import {
+  LoginError,
+  oauthLogin,
+  revokeDeviceClient,
+  type LoginErrorCode,
+  type OAuthFlowMode,
+  type OAuthTokenResult,
+} from "../login.ts";
+import type { CallHandlers } from "./calls.ts";
 import type { SidecarContext } from "./context.ts";
 import { createTraffic, trafficFor } from "./traffic.ts";
 
-/** Progress and outcome of one browser login (local-channel.md section 6.1). */
-export type LoginPhase = "creating" | "solving" | "waiting" | "done" | "failed";
+/** Progress and outcome of one browser OAuth login (local-channel.md §6.1). */
+export type LoginPhase = "creating" | "waiting" | "done" | "failed";
 
 export interface LoginEvent {
   phase: LoginPhase;
+  mode?: "pkce" | "device_code";
   verificationUrl?: string;
+  userCode?: string;
   expiresAt?: number;
   username?: string;
-  tier?: string;
   error?: { code: string; message: string };
 }
 
@@ -30,6 +47,9 @@ export interface LoginDeps {
   env?: NodeJS.ProcessEnv;
   now?: () => number;
   pollIntervalMs?: number;
+  mode?: OAuthFlowMode;
+  pkcePort?: number;
+  pkceTimeoutMs?: number;
   appVersion?: string;
   deviceName?: string;
   platform?: string;
@@ -38,9 +58,6 @@ export interface LoginDeps {
 }
 
 const CONFIGURE_ATTEMPTS = 3;
-const CODE_LIKE = /^[a-z][a-z0-9_]*$/;
-
-const trimmed = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
 
 /** A login failure's stable code; `aborted` is the page's `cancelled`. */
 function codeOf(error: unknown): { code: string; message: string } {
@@ -55,7 +72,9 @@ function codeOf(error: unknown): { code: string; message: string } {
 export function createHandlers(ctx: SidecarContext, deps: LoginDeps = {}): CallHandlers {
   const env = deps.env ?? process.env;
   // Server requests leave through the cgsconnect Router (traffic.ts); a test's fetch stands in for its direct transport.
-  const traffic = deps.fetch ? createTraffic(env, { directFetch: (request) => (deps.fetch as typeof fetch)(request), cloudflare: { enabled: false } }) : trafficFor(env);
+  const traffic = deps.fetch
+    ? createTraffic(env, { directFetch: (request) => (deps.fetch as typeof fetch)(request), cloudflare: { enabled: false }, dataDir: undefined })
+    : trafficFor(env);
   const via = traffic.fetch;
   const f = ((input: string | URL | Request, init?: RequestInit) => via(new Request(input, init))) as typeof fetch;
   const now = deps.now ?? Date.now;
@@ -92,41 +111,59 @@ export function createHandlers(ctx: SidecarContext, deps: LoginDeps = {}): CallH
   }
 
   /**
-   * Fetches the account's models (required), prices and capabilities (best effort) and writes credentials.json; the
-   * same shape and the same server calls the extension makes after a login (`syncAccount` in plugin/omp-extension).
+   * Fetches `/cgi/client/bootstrap` (required for model catalog) and `/cgi/client/account` (best effort for username)
+   * and writes credentials.json; matches `syncAccount` in `plugin/omp-extension`.
    */
-  async function persistAccount(trafficBase: string, result: DeviceLoginResult, signal?: AbortSignal): Promise<Account> {
-    applyCredentialEnv(result.clientSecret, env);
-    let models: string[];
+  async function persistAccount(trafficBase: string, tokens: OAuthTokenResult, signal?: AbortSignal): Promise<Account> {
+    applyCredentialEnv(tokens.accessToken, env);
+    let boot;
     try {
-      models = await fetchModelIds(via, trafficBase, result.clientSecret, signal);
+      boot = await fetchBootstrap(via, trafficBase, tokens.accessToken, { signal });
     } catch (error) {
       if (error instanceof LoginError) throw error;
       throw new LoginError("models", error instanceof Error ? error.message : String(error));
     }
-    const [pricing, capabilities] = await Promise.all([
-      fetchPricing(via, trafficBase, result.clientSecret, signal),
-      fetchModelCapabilities(via, trafficBase, result.clientSecret, signal),
-    ]);
+    const acctInfo = await fetchClientAccount(via, trafficBase, tokens.accessToken, {
+      ...(deps.platform !== undefined ? { clientOs: deps.platform } : {}),
+      clientVersion: appVersion,
+      signal,
+    }).catch(() => null);
     if (signal?.aborted) throw new LoginError("aborted", "cancelled");
-    // A failed capabilities fetch (null) keeps what the server last declared for this site; an answer replaces it.
-    const prior = readAccount(ctx.agentDir);
+
     const baseUrl = logicalOrigin(env);
+    const prior = readAccount(ctx.agentDir);
+    const sameSite = prior?.baseUrl === baseUrl.replace(/\/+$/, "");
+    const capabilities = Object.keys(boot.capabilities).length > 0 ? boot.capabilities : sameSite ? prior.capabilities : boot.capabilities;
+    const currency = boot.currency ?? (sameSite ? prior?.currency : undefined);
     const account: Account = {
       baseUrl,
-      clientSecret: result.clientSecret,
-      ...(result.username ? { username: result.username } : {}),
-      ...(result.tier ? { tier: result.tier } : {}),
-      models,
-      pricing: pricing?.models ?? {},
-      capabilities: capabilities ?? (prior?.baseUrl === baseUrl.replace(/\/+$/, "") ? prior.capabilities : {}),
-      ...(pricing?.currency ? { currency: pricing.currency } : {}),
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      expiresAt: tokens.expiresAt,
+      scope: tokens.scope,
+      userId: tokens.userId,
+      deviceId: tokens.deviceId,
+      ...(tokens.deviceName ? { deviceName: tokens.deviceName } : {}),
+      ...(acctInfo?.user.username ? { username: acctInfo.user.username } : {}),
+      models: boot.models,
+      modelFamilies: boot.modelFamilies,
+      displayNames: boot.displayNames,
+      pricing: boot.pricing,
+      capabilities,
+      ...(currency ? { currency } : {}),
+      ...(boot.layout !== undefined ? { layout: boot.layout } : {}),
+      ...(boot.etag ? { bootstrapEtag: boot.etag } : {}),
     };
     writeAccount(ctx.agentDir, account);
-    // The server's default model layout (orchestrator, subagents, web model), once per login like the extension does at its start.
     // Best effort: a failure leaves config.yml as it was and the next start of an omp child (or the agents page) tries again.
-    await applyDefaultLayout({ agentDir: ctx.agentDir, baseUrl: trafficBase, clientSecret: result.clientSecret, fetch: via, ...(signal ? { signal } : {}) }).catch(() => {});
-    // omp's own process environment too, as the extension does at startup; the unit's child env comes from ctx.configure().
+    await applyDefaultLayout({
+      agentDir: ctx.agentDir,
+      baseUrl: trafficBase,
+      accessToken: tokens.accessToken,
+      layout: boot.layout,
+      fetch: via,
+      ...(signal ? { signal } : {}),
+    }).catch(() => {});
     applyCurrencyEnv(account.currency, env);
     return account;
   }
@@ -136,26 +173,37 @@ export function createHandlers(ctx: SidecarContext, deps: LoginDeps = {}): CallH
     try {
       emit({ phase: "creating" });
       const trafficBase = await trafficOrigin();
-      const result = await deviceLogin({
+      const tokens = await oauthLogin({
         baseUrl: trafficBase,
         fetch: f,
         signal,
         now,
+        env,
+        mode: deps.mode ?? "pkce",
         ...(deps.pollIntervalMs !== undefined ? { pollIntervalMs: deps.pollIntervalMs } : {}),
+        ...(deps.pkcePort !== undefined ? { port: deps.pkcePort } : {}),
+        ...(deps.pkceTimeoutMs !== undefined ? { timeoutMs: deps.pkceTimeoutMs } : {}),
         appVersion,
         ...(deps.deviceName !== undefined ? { deviceName: deps.deviceName } : {}),
         ...(deps.platform !== undefined ? { platform: deps.platform } : {}),
         onProgress: (progress) => {
-          if (progress.phase === "waiting") emit({ phase: "waiting", verificationUrl: progress.verificationUrl, expiresAt: progress.expiresAt });
-          else emit({ phase: progress.phase });
+          if (progress.phase === "waiting") {
+            emit({
+              phase: "waiting",
+              mode: progress.mode,
+              verificationUrl: progress.verificationUrl,
+              ...(progress.userCode ? { userCode: progress.userCode } : {}),
+              expiresAt: progress.expiresAt,
+            });
+          } else {
+            emit({ phase: progress.phase });
+          }
         },
       });
-      // Once the credentials are on disk the login succeeded; a cancel that arrives while saving is too late to undo it.
-      const account = await persistAccount(trafficBase, result, signal);
-      emit({ phase: "done", ...(account.username ? { username: account.username } : {}), ...(account.tier ? { tier: account.tier } : {}) });
+      const account = await persistAccount(trafficBase, tokens, signal);
+      emit({ phase: "done", ...(account.username ? { username: account.username } : {}) });
       await configureUnit();
     } catch (error) {
-      // A cancel already emitted its failure; a superseded flow must not report.
       if (signal.aborted) return;
       emit({ phase: "failed", error: codeOf(error) });
     }
@@ -181,60 +229,23 @@ export function createHandlers(ctx: SidecarContext, deps: LoginDeps = {}): CallH
       emit({ phase: "failed", error: { code: "cancelled", message: "cancelled" } });
       return { cancelled: true };
     },
-    "register.requestCode": async (params) => {
-      const email = trimmed((params as { email?: unknown } | null)?.email);
-      if (!email) throw new CallError("email_invalid");
-      const trafficBase = await trafficOrigin();
-      try {
-        const sent = await requestRegisterCode({
-          baseUrl: trafficBase,
-          email,
-          fetch: f,
-          now,
-          appVersion,
-          ...(deps.deviceName !== undefined ? { deviceName: deps.deviceName } : {}),
-          ...(deps.platform !== undefined ? { platform: deps.platform } : {}),
-        });
-        return { sessionId: sent.sessionId, expiresAt: sent.expiresAt, resendAt: sent.resendAt };
-      } catch (error) {
-        const { code } = codeOf(error);
-        throw new CallError(CODE_LIKE.test(code) ? code : "internal");
-      }
-    },
-    "register.complete": async (params) => {
-      const p = (params ?? {}) as { sessionId?: unknown; code?: unknown; password?: unknown };
-      const sessionId = trimmed(p.sessionId);
-      const code = trimmed(p.code);
-      const password = typeof p.password === "string" ? p.password : "";
-      if (!sessionId) throw new CallError("session_expired");
-      if (!/^\d{6}$/.test(code)) throw new CallError("code_invalid");
-      if ([...password].length < 8 || [...password].length > 128) throw new CallError("password_invalid");
-      const trafficBase = await trafficOrigin();
-      let result: DeviceLoginResult;
-      try {
-        result = await completeRegister({ baseUrl: trafficBase, sessionId, code, password, fetch: f });
-      } catch (error) {
-        const { code: errorCode } = codeOf(error);
-        throw new CallError(CODE_LIKE.test(errorCode) ? errorCode : "internal");
-      }
-      // The account exists from here on: a local save or model-list failure is not a failed registration.
-      try {
-        await persistAccount(trafficBase, result);
-      } catch {
-        throw new CallError("account_created");
-      }
-      await configureUnit();
-      return { username: result.username, tier: result.tier };
-    },
     logout: async () => {
       running?.controller.abort();
       running = null;
       const account = readAccount(ctx.agentDir);
       if (account) {
-        // Best effort: signing out locally must not depend on the server or the network.
-        await revokeDeviceClient({ baseUrl: account.baseUrl, clientSecret: account.clientSecret, fetch: f });
+        let accessToken = account.accessToken;
+        try {
+          const fresh = await createTokenManager({ agentDir: ctx.agentDir, via, env }).getAccount();
+          if (fresh) accessToken = fresh.accessToken;
+        } catch {
+          // Best effort: still try logout with the token we have or clear locally if already revoked.
+        }
+        if (fs.existsSync(credentialsPath(ctx.agentDir))) {
+          await revokeDeviceClient({ baseUrl: account.baseUrl, accessToken, fetch: f });
+        }
       }
-      fs.rmSync(credentialsPath(ctx.agentDir), { force: true });
+      clearAccount(ctx.agentDir);
       try {
         await ctx.unit.call("unconfigure");
       } catch {

@@ -11,7 +11,7 @@ import { makeHost, sandbox, teardown } from "../../../src/remote/host/test/helpe
 import { RemoteUnit, type Configure, type LiveSessions, type UnitDeps } from "../../../src/remote/daemon/unit.ts";
 import type { PasswordVerifier } from "../../../src/remote/wire/index.ts";
 
-const CFG: Configure = { baseUrl: "https://relay.example", clientSecret: "cgc_test", deviceName: "Test PC", agentDir: "/agent", command: ["cgs"], env: {} };
+const CFG: Configure = { baseUrl: "https://relay.example", accessToken: "cgc_test", deviceId: 1, deviceName: "Test PC", agentDir: "/agent", command: ["cgs"], env: {} };
 
 const TIMERS: AccountTimers = { setInterval: () => 1, clearInterval: () => {} };
 

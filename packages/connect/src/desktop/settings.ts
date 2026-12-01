@@ -8,7 +8,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import * as YAML from "yaml";
-import { readAccount, type Account } from "../account.ts";
+import { createTokenManager, fetchBootstrap, readAccount, type Account } from "../account.ts";
 import { applyLayoutToDocument, normalizeLayout, type Layout } from "../agent-config.ts";
 import { channelForModel } from "../providers/channels.ts";
 import { displayName } from "../providers/display-name.ts";
@@ -76,7 +76,7 @@ async function agentsView(ctx: SidecarContext): Promise<AgentsView> {
   const config = loadConfig(ctx.agentDir);
   const names = await agentNames(ctx.agentDir);
   const layout = withBuiltIns(layoutOf(config.doc), names);
-  const fetched = await fetchDefaults(account);
+  const fetched = await fetchDefaults(ctx.agentDir, account);
   const base = fetched ? layoutOfLayout(fetched) : layout;
   return { models: modelOptions(account), layout, defaults: withBuiltIns(base, names) };
 }
@@ -147,10 +147,11 @@ function modelOptions(account: Account | null): ModelOption[] {
     const id = raw.trim();
     if (!id || seen.has(id)) continue;
     seen.add(id);
-    const channel = channelForModel(id);
+    const channel = channelForModel(id, account.modelFamilies?.[id]);
     if (!channel) continue; // image, embedding, …: not selectable for a role
     const levels = (account.capabilities[id]?.thinking_levels ?? []).filter((level) => Object.hasOwn(THINKING_LEVELS, level));
-    out.push({ id: `${channel}/${id}`, label: displayName(id), thinking: levels });
+    const label = account.displayNames?.[id]?.trim() || displayName(id);
+    out.push({ id: `${channel}/${id}`, label, thinking: levels });
   }
   return out;
 }
@@ -231,7 +232,7 @@ function layoutOf(doc: YAML.Document): Orchestration {
   return { main: parseSelector(plain(doc.getIn(["modelRoles", "default"]))), agents, web: typeof web === "string" ? web.trim() : "" };
 }
 
-/** The layout the server distributes (`GET /api/device/layout`, ADR 0028). */
+/** The layout the server distributes (`GET /cgi/client/bootstrap`, ADR 0028, ADR 0060). */
 function layoutOfLayout(layout: Layout): Orchestration {
   return {
     main: parseSelector(layout.orchestrator),
@@ -276,32 +277,20 @@ async function agentNames(agentDir: string): Promise<string[]> {
   return names;
 }
 
-/** The server's default layout, or null when there is no account or it cannot be fetched (nothing to restore). */
-async function fetchDefaults(account: Account | null): Promise<Layout | null> {
+/** The server's default layout from `/cgi/client/bootstrap`, falling back to cached `account.layout` or null. */
+async function fetchDefaults(agentDir: string, account: Account | null): Promise<Layout | null> {
   if (!account) return null;
+  const via = trafficFor().fetch;
   try {
-    const res = await trafficFor().fetch(
-      new Request(`${account.baseUrl.replace(/\/+$/, "")}/api/device/layout`, {
-        headers: { Authorization: `Bearer ${account.clientSecret}`, Accept: "application/json" },
-        signal: AbortSignal.timeout(15_000),
-      }),
-    );
-    const body: unknown = res.status === 200 ? await res.json().catch(() => null) : null;
-    const reply = objectOf(body);
-    if (reply.success !== true) return null;
-    // The endpoint names a role's selector as `provider/model[:level]`; normalizeLayout validates `{model, thinking}`,
-    // so the string is parsed here first (a newer server shape with objects is accepted too).
-    const data = objectOf(reply.data);
-    return normalizeLayout({
-      orchestrator: selectorOf(data.orchestrator),
-      agents: Array.isArray(data.agents)
-        ? data.agents.map((agent) => ({ name: objectOf(agent).name, ...selectorOf(agent) }))
-        : [],
-      web_model: data.web_model,
-    });
+    const fresh = await createTokenManager({ agentDir, via }).getAccount().catch(() => account);
+    const token = fresh?.accessToken ?? account.accessToken;
+    const boot = await fetchBootstrap(via, account.baseUrl, token, { allowEmpty: true });
+    const normalized = normalizeLayout(boot.layout);
+    if (normalized) return normalized;
   } catch {
-    return null;
+    // Fall back to the cached layout from the last bootstrap sync if offline.
   }
+  return normalizeLayout(account.layout);
 }
 
 /** A layout role as a selector: the server's string form, or an object with `model` and `thinking`. */

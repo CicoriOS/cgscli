@@ -1,31 +1,30 @@
-// The account a desktop client shows: tier, balance and subscriptions of the signed-in CGS account. The device's unit
-// polls it once for every client (DESKTOP ADR 0046 section 4): tier every 30 minutes, usage every 5, keeping the last
-// value marked `stale` when a refresh fails. Ported from the legacy src/cgs/controller.js + tier.js + usage.js.
+// The account a desktop client shows: wallet balance & usage of the signed-in CGS account (ADR 0060). The device's
+// unit polls `/cgi/client/bootstrap` + `/cgi/client/tunnel` every 30 minutes and `/cgi/client/account` every 5 minutes,
+// keeping the last value marked `stale` when a refresh fails.
 import os from "node:os";
-import { normalizeUsage, type Usage } from "../../router/poller.ts";
+import {
+  extractApiError,
+  fetchBootstrap,
+  fetchClientAccount,
+  formatNanoAmount,
+  HttpStatusError,
+  readAccount,
+  TokenRevokedError,
+  writeAccount,
+  type Currency,
+  type TokenManager,
+} from "../../account.ts";
 
-export const TIER_INTERVAL_MS = 30 * 60_000;
-export const USAGE_INTERVAL_MS = 5 * 60_000;
+export const SYNC_INTERVAL_MS = 30 * 60_000;
+export const ACCOUNT_INTERVAL_MS = 5 * 60_000;
 const REQUEST_TIMEOUT_MS = 15_000;
 
-export type AccountTier = "free" | "go" | "pro" | "dedicated";
-
-/** One subscription as the host normalises `GET /api/device/usage` (docs: desktop/account-billing.md). */
-export interface AccountSubscription {
-  id: number;
-  planTitle: string;
-  /** No total amount: the plan is unlimited. */
-  unlimited: boolean;
-  amountUsed: number;
-  amountTotal: number;
-  /** Display strings come from the server, formatted as in its console. */
-  usedDisplay: string;
-  totalDisplay: string;
-  resetPeriod: "never" | "daily" | "weekly" | "monthly" | "custom";
-  /** Unix seconds; 0 when none. */
-  nextResetAt: number;
-  /** Unix seconds; 0 when it does not expire. */
-  endTime: number;
+export interface AccountWalletSummary {
+  balance: string;
+  bonus: string;
+  available: string;
+  totalSpent: string;
+  requestCount: number;
 }
 
 /** `GET /api/account` and `invoke("account")`: the account as the desktop renders it, with no credential in it. */
@@ -34,10 +33,9 @@ export interface AccountSnapshot {
   avatarUrl?: string;
   /** The service's website (the origin the account signed in to): where the account's profile page lives. */
   siteUrl: string;
-  tier: AccountTier;
-  /** The balance as the server displays it, e.g. `¥199.99`. */
+  /** The available balance as the site displays it, e.g. `¥199.99`. */
   balance: string;
-  subscriptions: AccountSubscription[];
+  wallet?: AccountWalletSummary;
   /** The host could not refresh; this is the last value it has. */
   stale: boolean;
   /** Unix milliseconds. */
@@ -59,7 +57,11 @@ const SYSTEM_TIMERS: AccountTimers = {
   clearInterval: (id) => clearInterval(id as ReturnType<typeof setInterval>),
 };
 
-export interface AccountCredentials { baseUrl: string; clientSecret: string }
+export interface AccountCredentials {
+  baseUrl: string;
+  accessToken: string;
+  agentDir?: string;
+}
 
 /** The account requests need only a Request; tests pass a plain function. */
 export type AccountFetch = (request: Request) => Promise<Response>;
@@ -67,15 +69,16 @@ export type AccountFetch = (request: Request) => Promise<Response>;
 export interface AccountPollerOptions {
   /** The signed-in account; null when there is none (polling then stops and the snapshot is null). */
   credentials(): AccountCredentials | null;
+  tokenManager?: TokenManager;
   fetch?: AccountFetch;
   now?: () => number;
   timers?: AccountTimers;
-  tierIntervalMs?: number;
-  usageIntervalMs?: number;
+  syncIntervalMs?: number;
+  accountIntervalMs?: number;
   /** What the server's Clients page records; omitted headers are not sent. */
   client?: { os?: string; version?: string };
   /**
-   * The server's relay-tunnel bundle after each tier check, or null when it declares none (the poll of router/poller.ts):
+   * The server's relay-tunnel bundle after each sync check, or null when it declares none:
    * the Router verifies it against its own roots, so a bundle it rejects throws here and is ignored.
    */
   onTunnel?(bundle: unknown | null): void;
@@ -83,47 +86,22 @@ export interface AccountPollerOptions {
   onChange?(snapshot: AccountSnapshot | null): void;
 }
 
-const TIERS: Record<AccountTier, true> = { free: true, go: true, pro: true, dedicated: true };
-
-function normalizeTier(value: unknown): AccountTier {
-  return typeof value === "string" && Object.hasOwn(TIERS, value) ? (value as AccountTier) : "free";
-}
-
-const str = (value: unknown): string => (typeof value === "string" ? value : "");
-const obj = (value: unknown): Record<string, unknown> => (value && typeof value === "object" ? (value as Record<string, unknown>) : {});
-
-function subscriptionsOf(usage: Usage | null): AccountSubscription[] {
-  if (!usage) return [];
-  return usage.subscriptions.map((s) => ({
-    id: s.id,
-    planTitle: s.planTitle,
-    unlimited: s.unlimited,
-    amountUsed: s.amountUsed,
-    amountTotal: s.amountTotal,
-    usedDisplay: s.usedDisplay,
-    totalDisplay: s.totalDisplay,
-    resetPeriod: (["never", "daily", "weekly", "monthly", "custom"].includes(s.resetPeriod) ? s.resetPeriod : "never") as AccountSubscription["resetPeriod"],
-    nextResetAt: s.nextResetAt,
-    endTime: s.endTime,
-  }));
-}
-
-interface Reply { status: number; data: unknown }
-
 export class AccountPoller {
   readonly #o: AccountPollerOptions;
-  #tier: AccountTier = "free";
   #username = "";
-  #usage: Usage | null = null;
+  #balance = "";
+  #wallet: AccountWalletSummary | undefined;
+  #currency: Currency | null = null;
+  #bootstrapEtag: string | undefined;
   #stale = false;
   #fetchedAt = 0;
-  /** The server rejected the credential (401): behave as signed out until the unit is configured again. */
+  /** The server rejected the credential (401/revoked): behave as signed out until the unit is configured again. */
   #revoked = false;
   #lastEmitted: string | null = null;
-  #tierTimer: unknown = null;
-  #usageTimer: unknown = null;
-  #tierInflight: Promise<void> | null = null;
-  #usageInflight: Promise<void> | null = null;
+  #syncTimer: unknown = null;
+  #accountTimer: unknown = null;
+  #syncInflight: Promise<void> | null = null;
+  #accountInflight: Promise<void> | null = null;
 
   constructor(options: AccountPollerOptions) {
     this.#o = options;
@@ -133,14 +111,12 @@ export class AccountPoller {
   snapshot(): AccountSnapshot | null {
     const credentials = this.#o.credentials();
     if (this.#revoked || !credentials) return null;
-    // Nothing heard from the server yet: a card with no name and no balance would only show empty fields.
-    if (!this.#username && !this.#usage) return null;
+    if (!this.#username && !this.#balance) return null;
     return {
       username: this.#username,
       siteUrl: credentials.baseUrl.replace(/\/+$/, ""),
-      tier: this.#tier,
-      balance: this.#usage?.balance.display ?? "",
-      subscriptions: subscriptionsOf(this.#usage),
+      balance: this.#balance,
+      ...(this.#wallet ? { wallet: this.#wallet } : {}),
       stale: this.#stale,
       fetchedAt: this.#fetchedAt,
     };
@@ -149,25 +125,29 @@ export class AccountPoller {
   /** One check of each kind now, then on their intervals. */
   start(): void {
     this.#schedule();
-    void this.refreshTier();
-    void this.refreshUsage();
+    void this.refreshSync();
+    void this.refreshAccount();
   }
 
   stop(): void {
-    this.#timers.clearInterval(this.#tierTimer);
-    this.#timers.clearInterval(this.#usageTimer);
-    this.#tierTimer = null;
-    this.#usageTimer = null;
+    this.#timers.clearInterval(this.#syncTimer);
+    this.#timers.clearInterval(this.#accountTimer);
+    this.#syncTimer = null;
+    this.#accountTimer = null;
   }
 
-  refreshTier(): Promise<void> {
-    this.#tierInflight ??= this.#runTier().finally(() => { this.#tierInflight = null; });
-    return this.#tierInflight;
+  refreshSync(): Promise<void> {
+    this.#syncInflight ??= this.#runSync().finally(() => {
+      this.#syncInflight = null;
+    });
+    return this.#syncInflight;
   }
 
-  refreshUsage(): Promise<void> {
-    this.#usageInflight ??= this.#runUsage().finally(() => { this.#usageInflight = null; });
-    return this.#usageInflight;
+  refreshAccount(): Promise<void> {
+    this.#accountInflight ??= this.#runAccount().finally(() => {
+      this.#accountInflight = null;
+    });
+    return this.#accountInflight;
   }
 
   get #timers(): AccountTimers {
@@ -175,48 +155,122 @@ export class AccountPoller {
   }
 
   #schedule(): void {
-    if (this.#tierTimer !== null || this.#revoked) return;
-    this.#tierTimer = this.#timers.setInterval(() => void this.refreshTier(), this.#o.tierIntervalMs ?? TIER_INTERVAL_MS);
-    this.#usageTimer = this.#timers.setInterval(() => void this.refreshUsage(), this.#o.usageIntervalMs ?? USAGE_INTERVAL_MS);
+    if (this.#syncTimer !== null || this.#revoked) return;
+    this.#syncTimer = this.#timers.setInterval(() => void this.refreshSync(), this.#o.syncIntervalMs ?? SYNC_INTERVAL_MS);
+    this.#accountTimer = this.#timers.setInterval(() => void this.refreshAccount(), this.#o.accountIntervalMs ?? ACCOUNT_INTERVAL_MS);
   }
 
-  async #get(credentials: AccountCredentials, pathname: string): Promise<Reply | null> {
-    const client = this.#o.client ?? { os: osVersion() };
-    const headers: Record<string, string> = { Authorization: `Bearer ${credentials.clientSecret}`, Accept: "application/json" };
-    if (client.os) headers["X-Client-OS"] = client.os.slice(0, 64);
-    if (client.version) headers["X-Client-Version"] = client.version.slice(0, 32);
+  async #resolveCreds(): Promise<AccountCredentials | null> {
+    const staticCreds = this.#o.credentials();
+    if (!staticCreds) return null;
+    if (this.#o.tokenManager) {
+      const fresh = await this.#o.tokenManager.getAccount();
+      if (!fresh) return null;
+      this.#currency ??= fresh.currency ?? null;
+      this.#bootstrapEtag ??= fresh.bootstrapEtag;
+      return { baseUrl: staticCreds.baseUrl, accessToken: fresh.accessToken, agentDir: staticCreds.agentDir };
+    }
+    if (staticCreds.agentDir) {
+      const stored = readAccount(staticCreds.agentDir);
+      if (stored) {
+        this.#currency ??= stored.currency ?? null;
+        this.#bootstrapEtag ??= stored.bootstrapEtag;
+        return { baseUrl: staticCreds.baseUrl, accessToken: stored.accessToken, agentDir: staticCreds.agentDir };
+      }
+    }
+    return staticCreds;
+  }
+
+  async #withAuth<T>(run: (creds: AccountCredentials) => Promise<T>): Promise<{ ok: true; value: T } | { ok: false; kind: "revoked" | "signed_out" | "error" }> {
+    let creds: AccountCredentials | null;
     try {
-      const res = await (this.#o.fetch ?? fetch)(new Request(`${credentials.baseUrl.replace(/\/+$/, "")}${pathname}`, { headers, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }));
-      const body: unknown = await res.json().catch(() => null);
-      return { status: res.status, data: obj(body).success === true ? obj(body).data : null };
-    } catch {
-      return null;
+      creds = await this.#resolveCreds();
+    } catch (e) {
+      return { ok: false, kind: e instanceof TokenRevokedError ? "revoked" : "error" };
+    }
+    if (!creds) return { ok: false, kind: "signed_out" };
+    try {
+      return { ok: true, value: await run(creds) };
+    } catch (e) {
+      if (e instanceof HttpStatusError && e.status === 401) {
+        if (this.#o.tokenManager) {
+          try {
+            const refreshed = await this.#o.tokenManager.refreshAfter401(creds.accessToken);
+            if (refreshed) {
+              return { ok: true, value: await run({ ...creds, accessToken: refreshed.accessToken }) };
+            }
+          } catch (re) {
+            if (re instanceof TokenRevokedError || (re instanceof HttpStatusError && re.status === 401)) {
+              return { ok: false, kind: "revoked" };
+            }
+            return { ok: false, kind: "error" };
+          }
+        }
+        return { ok: false, kind: "revoked" };
+      }
+      return { ok: false, kind: "error" };
     }
   }
 
-  async #runTier(): Promise<void> {
+  async #runSync(): Promise<void> {
     if (this.#revoked) return;
-    const credentials = this.#o.credentials();
-    if (!credentials) return this.#signOut();
-    const reply = await this.#get(credentials, "/api/device/tier");
-    if (!reply) return;
-    if (reply.status === 401) return this.#revoke();
-    const data = obj(reply.data);
-    if (reply.status !== 200 || !str(data.tier)) return;
-    await this.#syncTunnel(credentials);
-    const tier = normalizeTier(data.tier);
-    const username = str(data.username);
-    if (tier === this.#tier && username === this.#username) return;
-    this.#tier = tier;
-    if (username) this.#username = username;
-    this.#emit();
+    const f = this.#o.fetch ?? fetch;
+    const bootRes = await this.#withAuth((creds) =>
+      fetchBootstrap(f, creds.baseUrl, creds.accessToken, { etag: this.#bootstrapEtag, allowEmpty: true }),
+    );
+    if (!bootRes.ok) {
+      if (bootRes.kind === "signed_out") return this.#signOut();
+      if (bootRes.kind === "revoked") return this.#revoke();
+    } else {
+      const boot = bootRes.value;
+      if (boot.etag) this.#bootstrapEtag = boot.etag;
+      if (!boot.notModified && boot.currency) {
+        this.#currency = boot.currency;
+      }
+      const agentDir = this.#o.credentials()?.agentDir;
+      if (!boot.notModified && agentDir) {
+        const stored = readAccount(agentDir);
+        if (stored) {
+          writeAccount(agentDir, {
+            ...stored,
+            models: boot.models.length ? boot.models : stored.models,
+            modelFamilies: Object.keys(boot.modelFamilies).length ? boot.modelFamilies : stored.modelFamilies,
+            displayNames: Object.keys(boot.displayNames).length ? boot.displayNames : stored.displayNames,
+            pricing: Object.keys(boot.pricing).length ? boot.pricing : stored.pricing,
+            capabilities: boot.capabilities,
+            ...(boot.currency ? { currency: boot.currency } : {}),
+            ...(boot.layout !== undefined ? { layout: boot.layout } : {}),
+            ...(boot.etag ? { bootstrapEtag: boot.etag } : {}),
+          });
+        }
+      }
+    }
+
+    await this.#syncTunnel();
   }
 
-  async #syncTunnel(credentials: AccountCredentials): Promise<void> {
-    if (!this.#o.onTunnel) return;
-    const reply = await this.#get(credentials, "/api/device/tunnel");
-    if (!reply || reply.status !== 200) return;
-    const data = obj(reply.data);
+  async #syncTunnel(): Promise<void> {
+    if (!this.#o.onTunnel || this.#revoked) return;
+    const f = this.#o.fetch ?? fetch;
+    const client = this.#o.client ?? { os: osVersion() };
+    const reply = await this.#withAuth(async (creds) => {
+      const headers: Record<string, string> = { Authorization: `Bearer ${creds.accessToken}`, Accept: "application/json" };
+      if (client.os) headers["X-Client-OS"] = client.os.slice(0, 64);
+      if (client.version) headers["X-Client-Version"] = client.version.slice(0, 32);
+      const res = await f(new Request(`${creds.baseUrl.replace(/\/+$/, "")}/cgi/client/tunnel`, { headers, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }));
+      const body = await res.json().catch(() => null);
+      if (res.status !== 200) {
+        const err = extractApiError(body);
+        throw new HttpStatusError(res.status, err.code, err.message ?? `HTTP ${res.status}`);
+      }
+      return body as Record<string, unknown> | null;
+    });
+    if (!reply.ok) {
+      if (reply.kind === "revoked") this.#revoke();
+      return;
+    }
+    const data = reply.value;
+    if (!data) return;
     try {
       this.#o.onTunnel(data.enabled && data.bundle ? data.bundle : null);
     } catch {
@@ -224,37 +278,55 @@ export class AccountPoller {
     }
   }
 
-  async #runUsage(): Promise<void> {
+  async #runAccount(): Promise<void> {
     if (this.#revoked) return;
-    const credentials = this.#o.credentials();
-    if (!credentials) return this.#signOut();
-    const reply = await this.#get(credentials, "/api/device/usage");
-    if (reply?.status === 401) return this.#revoke();
-    const usage = reply && reply.status === 200 ? normalizeUsage(reply.data) : null;
-    if (usage) {
-      this.#usage = usage;
-      this.#stale = false;
-      this.#fetchedAt = (this.#o.now ?? Date.now)();
-      if (usage.username) this.#username = usage.username;
-      if (usage.tier && Object.hasOwn(TIERS, usage.tier)) this.#tier = usage.tier as AccountTier;
-    } else if (this.#usage) {
-      // A failed refresh keeps the last value; the page shows it as stale instead of blanking the card.
-      this.#stale = true;
-    } else {
+    const f = this.#o.fetch ?? fetch;
+    const client = this.#o.client ?? { os: osVersion() };
+    const reply = await this.#withAuth((creds) =>
+      fetchClientAccount(f, creds.baseUrl, creds.accessToken, {
+        clientOs: client.os,
+        clientVersion: client.version,
+      }),
+    );
+    if (!reply.ok) {
+      if (reply.kind === "signed_out") return this.#signOut();
+      if (reply.kind === "revoked") return this.#revoke();
+      if (this.#username || this.#balance) {
+        this.#stale = true;
+        this.#emit();
+      }
       return;
     }
+
+    const acct = reply.value;
+    const currency = this.#currency;
+    this.#username = acct.user.username;
+    this.#balance = formatNanoAmount(acct.wallet.availableNano, currency);
+    this.#wallet = {
+      balance: formatNanoAmount(acct.wallet.balanceNano, currency),
+      bonus: formatNanoAmount(acct.wallet.bonusNano, currency),
+      available: this.#balance,
+      totalSpent: formatNanoAmount(acct.wallet.totalSpentNano, currency),
+      requestCount: acct.wallet.requestCount,
+    };
+    this.#stale = false;
+    this.#fetchedAt = (this.#o.now ?? Date.now)();
     this.#emit();
   }
 
   #signOut(): void {
-    this.#usage = null;
+    this.#username = "";
+    this.#balance = "";
+    this.#wallet = undefined;
     this.#stale = false;
     this.#emit();
   }
 
   #revoke(): void {
     this.#revoked = true;
-    this.#usage = null;
+    this.#username = "";
+    this.#balance = "";
+    this.#wallet = undefined;
     this.#stale = false;
     this.stop();
     this.#emit();

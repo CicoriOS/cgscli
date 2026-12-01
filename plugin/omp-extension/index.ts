@@ -1,8 +1,35 @@
 import os from "node:os";
 import path from "node:path";
-import { ANTIGRAVITY_KEY_ENV, applyCredentialEnv, applyCurrencyEnv, fetchModelCapabilities, fetchModelIds, fetchPricing, readAccount, SECRET_ENV, writeAccount } from "./account.ts";
-import { deviceLogin } from "./login.ts";
-import { applyDefaultLayout, CGSCONNECT_ORIGIN, CHANNELS, createConnect, resolveAgentDir, type LayoutResult, type ModelManifest, type ProviderHubImpl } from "@cgscli/connect";
+import {
+  ANTIGRAVITY_KEY_ENV,
+  HttpStatusError,
+  SECRET_ENV,
+  applyCredentialEnv,
+  applyCurrencyEnv,
+  createTokenManager,
+  fetchBootstrap,
+  fetchClientAccount,
+  getFreshAccount,
+  parseSafeguardConfig,
+  readAccount,
+  refreshAccount,
+  writeAccount,
+  type SafeguardConfig,
+  type SafeguardRulesConfig,
+  type TokenManager,
+} from "./account.ts";
+import { oauthLogin, type OAuthFlowMode } from "./login.ts";
+import {
+  CGSCONNECT_ORIGIN,
+  CHANNELS,
+  applyDefaultLayout,
+  createConnect,
+  resolveAgentDir,
+  type LayoutResult,
+  type ModelManifest,
+  type ProviderHubImpl,
+  type VendorFamily,
+} from "@cgscli/connect";
 import { candidatesFrom, cloudflareFrom, logicalOrigin } from "./defaults.ts";
 import { createUsageProvider } from "./usage.ts";
 import { registerConnectCommand, type ConnectExtensionApi } from "./connect.ts";
@@ -11,11 +38,7 @@ import { registerUnknownToolGuidance } from "./unknown-tool.ts";
 // omp extension: registers the CGS channels from the manifest of cgsconnect, which runs inside the omp process as a
 // library (ADR 0014): provider traffic is handed to its router by direct call, so our providers leave through the
 // cgsconnect router (direct first, relay tunnel on failure) and nothing listens on a port. Loaded with
-// `omp -e <this file>` (profile.ts); replaces the legacy plugin/omp-cgs. No credentials polling: credentials arrive through `oauth`.
-//
-// Source: ProviderConfig / oauth shapes read from can1357/oh-my-pi @76b7d84
-// (packages/coding-agent/src/extensibility/extensions/types.ts). With `oauth` registered, a stored login credential
-// takes precedence over `apiKey` (docs/extensions.md), which is what lets omp rotate between sibling slots.
+// `omp -e <this file>` (profile.ts).
 
 interface OAuthCredentials { refresh: string; access: string; expires: number }
 
@@ -32,7 +55,6 @@ const API: Record<string, string> = {
   "cgs-codex": "openai-codex-responses",
   "cgs-openai": "openai-completions",
 };
-const LONG_LIVED_MS = 365 * 24 * 3600 * 1000;
 const ACCOUNT_SYNC_INTERVAL_MS = 30 * 60_000;
 
 async function getJson(via: FetchFn, url: string): Promise<unknown> {
@@ -58,27 +80,102 @@ interface CgsCredentials extends OAuthCredentials { enterpriseUrl?: string; emai
 /** The part of cgsconnect login needs: the Bootstrap-selected origin and a fetch that leaves through the router. */
 export interface LoginRoute { ready(): Promise<void>; upstream(): string; fetch(req: Request): Promise<Response> }
 
+export interface CgsLoginProviderOptions {
+  agentDir?: string;
+  mode?: OAuthFlowMode;
+}
+
 /**
- * `/login` -> Cicori Good Service: device flow (page approval + polling) through the router. No server prompt (ADR 0015).
- * `onLoggedIn` syncs the account after approval; its error fails the login with a readable message.
+ * `/login` -> Cicori Good Service: unified OAuth (PKCE loopback by default, Device Code fallback in SSH/headless)
+ * through the router. Single-use `cgr_` refresh tokens coordinate through `refreshAccount` when `agentDir` is set.
  */
-export function cgsLoginProvider(route: LoginRoute, env: NodeJS.ProcessEnv = process.env, onLoggedIn?: (a: LoggedIn) => Promise<unknown>) {
+export function cgsLoginProvider(
+  route: LoginRoute,
+  env: NodeJS.ProcessEnv = process.env,
+  onLoggedIn?: (a: LoggedIn) => Promise<unknown>,
+  options: CgsLoginProviderOptions = {},
+) {
+  const via = ((i: string | URL | Request, init?: RequestInit) => route.fetch(new Request(i, init))) as typeof fetch;
   return {
     name: "Cicori Good Service",
     async login(cb: LoginCallbacks): Promise<CgsCredentials> {
       await route.ready();
-      const r = await deviceLogin({
-        baseUrl: route.upstream(), signal: cb.signal, fetch: ((i: string | URL | Request, init?: RequestInit) => route.fetch(new Request(i, init))) as typeof fetch,
-        onProgress: (e) => { if (e.phase === "waiting") cb.onAuth({ url: e.verificationUrl, instructions: "Approve this device in your browser, then return here." }); else cb.onProgress?.(e.phase === "solving" ? "Solving security check…" : "Creating login session…"); },
+      const trafficBase = route.upstream();
+      const tokens = await oauthLogin({
+        baseUrl: trafficBase,
+        signal: cb.signal,
+        env,
+        ...(options.mode ? { mode: options.mode } : {}),
+        fetch: via,
+        onProgress: (e) => {
+          if (e.phase === "waiting") {
+            const instructions =
+              e.mode === "device_code" && e.userCode
+                ? `Approve this device in your browser. Enter code: ${e.userCode}`
+                : "Approve this device in your browser, then return here.";
+            cb.onAuth({ url: e.verificationUrl, instructions });
+          } else {
+            cb.onProgress?.("Creating login session…");
+          }
+        },
       });
       // The credential records the logical origin, not the mirror Bootstrap happened to pick on this network.
       const baseUrl = logicalOrigin(env);
       cb.onProgress?.("Fetching models and prices…");
-      await onLoggedIn?.({ baseUrl, clientSecret: r.clientSecret, username: r.username, tier: r.tier });
-      return { access: r.clientSecret, refresh: r.clientSecret, expires: Date.now() + LONG_LIVED_MS, enterpriseUrl: baseUrl, email: r.username };
+      await onLoggedIn?.({
+        baseUrl,
+        trafficBase,
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+        expiresAt: tokens.expiresAt,
+        scope: tokens.scope,
+        userId: tokens.userId,
+        deviceId: tokens.deviceId,
+        deviceName: tokens.deviceName,
+      });
+      const stored = options.agentDir ? readAccount(options.agentDir) : null;
+      const access = stored?.accessToken ?? tokens.accessToken;
+      const refresh = stored?.refreshToken ?? tokens.refreshToken;
+      const expires = stored?.expiresAt ?? tokens.expiresAt;
+      return {
+        access,
+        refresh,
+        expires,
+        enterpriseUrl: baseUrl,
+        ...(stored?.username ? { email: stored.username } : {}),
+      };
     },
-    // The client credential does not expire client-side; a 401 from the server is handled by logging in again.
-    refreshToken: async (c: CgsCredentials) => ({ ...c, expires: Date.now() + LONG_LIVED_MS }),
+    async refreshToken(c: CgsCredentials): Promise<CgsCredentials> {
+      await route.ready();
+      if (options.agentDir) {
+        const next = await refreshAccount({
+          agentDir: options.agentDir,
+          via: (r) => route.fetch(r),
+          trafficBase: route.upstream(),
+          failedAccessToken: c.access,
+          env,
+        });
+        if (next) {
+          return { ...c, access: next.accessToken, refresh: next.refreshToken, expires: next.expiresAt };
+        }
+      }
+      const res = await via(`${route.upstream().replace(/\/+$/, "")}/cgi/client/auth/token`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ grant_type: "refresh_token", refresh_token: c.refresh }),
+      });
+      if (!res.ok) throw new Error(`CGS token refresh failed (HTTP ${res.status})`);
+      const body = (await res.json()) as { access_token?: unknown; refresh_token?: unknown; expires_in?: unknown };
+      if (typeof body.access_token !== "string" || typeof body.refresh_token !== "string" || typeof body.expires_in !== "number") {
+        throw new Error("CGS token refresh returned invalid payload");
+      }
+      return {
+        ...c,
+        access: body.access_token,
+        refresh: body.refresh_token,
+        expires: Date.now() + body.expires_in * 1000,
+      };
+    },
     getApiKey: (c: CgsCredentials) => c.access,
   };
 }
@@ -87,8 +184,7 @@ type FetchFn = (input: string | URL | Request, init?: RequestInit) => Promise<Re
 
 /**
  * Registers the CGS channels served by cgsconnect; every request to cgsconnect goes through `via` (a direct call into
- * cgsconnect in production). Credentials: `apiKey` names an environment variable that holds the client credential. The
- * relay alone chooses the upstream account, so there are no per-channel credentials (ADR 0022).
+ * cgsconnect in production). Credentials: `apiKey` names an environment variable that holds the client access token.
  * Channels the manifest no longer has are unregistered.
  */
 export async function registerChannels(pi: ExtensionApi, via: FetchFn): Promise<void> {
@@ -125,50 +221,150 @@ export function divert(via: FetchFn): () => void {
   return () => { globalThis.fetch = orig; };
 }
 
-/** What a completed login hands to the account sync. */
-export interface LoggedIn { baseUrl: string; clientSecret: string; username?: string; tier?: string }
+/** What a completed login or background sync hands to `syncAccount`. */
+export interface LoggedIn {
+  baseUrl: string;
+  trafficBase?: string;
+  accessToken: string;
+  refreshToken: string;
+  expiresAt: number;
+  scope?: string;
+  userId?: number;
+  deviceId?: number;
+  deviceName?: string;
+  username?: string;
+}
 
 export interface AccountSyncOptions {
   pi: ExtensionApi;
   connect: { router: { fetch(req: Request): Promise<Response> }; hub: ProviderHubImpl; fetch(req: Request): Promise<Response> };
   agentDir: string;
+  tokenManager?: TokenManager;
   /** Test seam; production uses applyDefaultLayout from @cgscli/connect. */
   applyLayout?: typeof applyDefaultLayout;
 }
 
-let loggedMissingCapabilities = false;
-
 /**
- * After login, at startup and periodically: fetch the account's models, prices and capabilities, then re-register the
- * channels from the updated hub manifest. Store the account and follow the server's layout unless the user took over.
- * Capabilities (input modalities) take effect at the next start or new session, not in a session already running.
- * Throws a message fit to show the user when no model list can be had.
+ * After login, at startup and periodically: fetch `/cgi/client/bootstrap` (and `/cgi/client/account` for username),
+ * then re-register the channels from the updated hub manifest. Store the account and follow the server's layout
+ * unless the user took over.
  */
 export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<string[]> {
   const via = (r: Request) => o.connect.router.fetch(r);
-  applyCredentialEnv(a.clientSecret);
-  const [ids, pricing, declaredCapabilities] = await Promise.all([
-    fetchModelIds(via, a.baseUrl, a.clientSecret),
-    fetchPricing(via, a.baseUrl, a.clientSecret),
-    fetchModelCapabilities(via, a.baseUrl, a.clientSecret),
-  ]);
+  const apiBase = (a.trafficBase ?? a.baseUrl).replace(/\/+$/, "");
   const prior = readAccount(o.agentDir);
-  // A failed fetch (null) changes nothing: the last declaration the server made for this site stays in force. A
-  // successful answer, even an empty one, replaces it: the server no longer declares what it left out.
-  const lastDeclared = prior?.baseUrl === a.baseUrl.replace(/\/+$/, "") ? prior.capabilities : {};
-  const capabilities = declaredCapabilities ?? lastDeclared;
-  if (declaredCapabilities === null && !loggedMissingCapabilities) {
-    process.stderr.write(`cgs: model capabilities unavailable from /api/device/models; keeping the last declared ones (${Object.keys(lastDeclared).length} models)\n`);
-    loggedMissingCapabilities = true;
+  const sameSite = prior?.baseUrl === a.baseUrl.replace(/\/+$/, "");
+  const useEtag = sameSite && prior?.models.length ? prior.bootstrapEtag : undefined;
+
+  let activeToken = a.accessToken;
+  let activeRefresh = a.refreshToken;
+  let activeExpires = a.expiresAt;
+
+  if (o.tokenManager && sameSite) {
+    const fresh = await o.tokenManager.getAccount();
+    if (fresh) {
+      activeToken = fresh.accessToken;
+      activeRefresh = fresh.refreshToken;
+      activeExpires = fresh.expiresAt;
+    }
   }
-  const prices = pricing?.models ?? prior?.pricing ?? {};
-  // Prices and amounts are in the relay's display currency; omp prints it for the cgs-* models.
-  const currency = pricing?.currency ?? prior?.currency;
+  applyCredentialEnv(activeToken);
+
+  const callWithRefresh = async <T>(fn: (token: string) => Promise<T>): Promise<T> => {
+    try {
+      return await fn(activeToken);
+    } catch (e) {
+      if (e instanceof HttpStatusError && e.status === 401 && o.tokenManager) {
+        const refreshed = await o.tokenManager.refreshAfter401(activeToken);
+        if (refreshed && refreshed.accessToken !== activeToken) {
+          activeToken = refreshed.accessToken;
+          activeRefresh = refreshed.refreshToken;
+          activeExpires = refreshed.expiresAt;
+          applyCredentialEnv(activeToken);
+          return await fn(activeToken);
+        }
+      }
+      throw e;
+    }
+  };
+
+  const boot = await callWithRefresh((token) => fetchBootstrap(via, apiBase, token, { etag: useEtag }));
+  const acctInfo = await callWithRefresh((token) => fetchClientAccount(via, apiBase, token)).catch(() => null);
+
+  let ids: string[];
+  let families: Record<string, VendorFamily>;
+  let displayNames: Record<string, string>;
+  let prices: Record<string, { input: number; output: number; cache_read?: number; cache_write?: number }>;
+  let capabilities: ReturnType<typeof parseAccountCaps>;
+  let currency: ReturnType<typeof parseAccountCurrency>;
+  let layout: unknown;
+  let safeguard: SafeguardConfig | null | undefined;
+  let safeguardRules: SafeguardRulesConfig | undefined;
+  let bootstrapEtag: string | undefined;
+  function parseAccountCaps() {
+    return prior?.capabilities ?? {};
+  }
+  function parseAccountCurrency() {
+    return prior?.currency;
+  }
+
+  if (boot.notModified && prior && sameSite) {
+    ids = prior.models;
+    families = prior.modelFamilies ?? {};
+    displayNames = prior.displayNames ?? {};
+    prices = prior.pricing;
+    capabilities = prior.capabilities;
+    currency = prior.currency;
+    layout = prior.layout;
+    safeguard = prior.safeguard ?? parseSafeguardConfig(prior.layout);
+    safeguardRules = prior.safeguardRules;
+    bootstrapEtag = boot.etag ?? prior.bootstrapEtag;
+  } else {
+    ids = boot.models;
+    families = boot.modelFamilies;
+    displayNames = boot.displayNames;
+    prices = Object.keys(boot.pricing).length > 0 ? boot.pricing : sameSite ? prior?.pricing ?? {} : {};
+    capabilities = Object.keys(boot.capabilities).length > 0 ? boot.capabilities : sameSite ? prior?.capabilities ?? {} : boot.capabilities;
+    currency = boot.currency ?? (sameSite ? prior?.currency : undefined);
+    layout = boot.layout;
+    safeguard = boot.safeguard ?? parseSafeguardConfig(boot.layout);
+    safeguardRules = boot.safeguardRules;
+    bootstrapEtag = boot.etag;
+  }
   applyCurrencyEnv(currency);
-  o.connect.hub.setModels(ids, prices, capabilities);
+  o.connect.hub.setModels(ids, prices, capabilities, families, displayNames);
   await registerChannels(o.pi, (i, init) => o.connect.fetch(new Request(i, init)));
-  writeAccount(o.agentDir, { ...a, models: ids, pricing: prices, capabilities, ...(currency ? { currency } : {}) });
-  await (o.applyLayout ?? applyDefaultLayout)({ agentDir: o.agentDir, baseUrl: a.baseUrl, clientSecret: a.clientSecret, fetch: via });
+  const username = acctInfo?.user.username ?? a.username ?? (sameSite ? prior?.username : undefined);
+
+  writeAccount(o.agentDir, {
+    baseUrl: a.baseUrl.replace(/\/+$/, ""),
+    accessToken: activeToken,
+    refreshToken: activeRefresh,
+    expiresAt: activeExpires,
+    ...(a.scope ?? prior?.scope ? { scope: a.scope ?? prior?.scope } : {}),
+    ...(a.userId ?? prior?.userId ? { userId: a.userId ?? prior?.userId } : {}),
+    ...(a.deviceId ?? prior?.deviceId ? { deviceId: a.deviceId ?? prior?.deviceId } : {}),
+    ...(a.deviceName ?? prior?.deviceName ? { deviceName: a.deviceName ?? prior?.deviceName } : {}),
+    ...(username ? { username } : {}),
+    models: ids,
+    modelFamilies: families,
+    displayNames,
+    pricing: prices,
+    capabilities,
+    ...(currency ? { currency } : {}),
+    ...(layout !== undefined ? { layout } : {}),
+    ...(safeguard !== undefined ? { safeguard } : {}),
+    ...(safeguardRules !== undefined ? { safeguardRules } : {}),
+    ...(bootstrapEtag ? { bootstrapEtag } : {}),
+  });
+
+  await (o.applyLayout ?? applyDefaultLayout)({
+    agentDir: o.agentDir,
+    baseUrl: apiBase,
+    accessToken: activeToken,
+    layout,
+    fetch: via,
+  });
   return ids;
 }
 
@@ -181,17 +377,25 @@ const LAYOUT_SYNC_REPORT: Record<LayoutResult, [string, "info" | "warning" | "er
 };
 
 /**
- * `/agents layout sync (bare /agents stays omp's hub: the builtin takes no arguments, so only the argument form reaches us)`: apply the cloud layout over the user's own edits and follow the cloud again (ADR 0028). Roles the
- * user added that the cloud does not know are left alone.
+ * `/agents layout sync`: apply the cloud layout over the user's own edits and follow the cloud again (ADR 0028).
  */
-export function registerAgentCommand(pi: ExtensionApi, o: { agentDir: string; fetch: (req: Request) => Promise<Response>; applyLayout?: typeof applyDefaultLayout }): void {
+export function registerAgentCommand(
+  pi: ExtensionApi,
+  o: { agentDir: string; fetch: (req: Request) => Promise<Response>; tokenManager?: TokenManager; applyLayout?: typeof applyDefaultLayout },
+): void {
   pi.registerCommand("agents", {
     description: "layout sync: force the cloud's default model layout onto this machine",
     handler: async (args, ctx) => {
       if (args.trim().replace(/\s+/g, " ") !== "layout sync") return ctx.ui.notify("usage: /agents layout sync", "warning");
-      const account = readAccount(o.agentDir);
+      const account = (o.tokenManager ? await o.tokenManager.getAccount().catch(() => null) : null) ?? readAccount(o.agentDir);
       if (!account) return ctx.ui.notify("Not logged in to CGS: use /login first.", "error");
-      const result = await (o.applyLayout ?? applyDefaultLayout)({ agentDir: o.agentDir, baseUrl: account.baseUrl, clientSecret: account.clientSecret, fetch: o.fetch, force: true });
+      const result = await (o.applyLayout ?? applyDefaultLayout)({
+        agentDir: o.agentDir,
+        baseUrl: account.baseUrl,
+        accessToken: account.accessToken,
+        fetch: o.fetch,
+        force: true,
+      });
       ctx.ui.notify(...LAYOUT_SYNC_REPORT[result]);
     },
   });
@@ -201,45 +405,74 @@ const SESSION_IDENTITY_HOOK = Symbol.for("cgscli.sessionIdentity");
 
 export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionApi): Promise<void> {
   const home = process.env.CGSCLI_HOME?.trim() || path.join(os.homedir(), ".cgs");
-  const connect = createConnect({ upstream: candidatesFrom(), cloudflare: cloudflareFrom(), dataDir: path.join(home, "connect") });
+  const agentDir = resolveAgentDir();
+  let routerFetch: (r: Request) => Promise<Response> = () => {
+    throw new Error("cgsconnect router not initialized");
+  };
+  const tokenManager = createTokenManager({
+    agentDir,
+    via: (r) => routerFetch(r),
+    env: process.env,
+  });
+  const connect = createConnect({
+    upstream: candidatesFrom(),
+    cloudflare: cloudflareFrom(),
+    dataDir: path.join(home, "connect"),
+    tokenManager,
+  });
+  routerFetch = (r) => connect.router.fetch(r);
+
   // omp patch P9 asks here for the wire session id of every cgs-* request (ADR 0022); a stock omp never asks.
   Reflect.set(globalThis, SESSION_IDENTITY_HOOK, (provider: string, sessionId: string) => connect.hub.sessionIdentity(provider, sessionId));
   registerUnknownToolGuidance();
-  const agentDir = resolveAgentDir();
   let pendingSync: Promise<string[]> | undefined;
   async function sync(a: LoggedIn) {
     // A login must not be overwritten by a still-running refresh of the previous account.
-    const current = (pendingSync ?? Promise.resolve()).catch(() => {}).then(() => syncAccount({ pi, connect, agentDir }, a));
+    const current = (pendingSync ?? Promise.resolve()).catch(() => {}).then(() => syncAccount({ pi, connect, agentDir, tokenManager }, a));
     pendingSync = current;
     try {
       const ids = await current;
       void remote.resume().catch((e) => process.stderr.write(`cgs: remote access: ${e instanceof Error ? e.message : e}\n`));
       return ids;
+    } finally {
+      if (pendingSync === current) pendingSync = undefined;
     }
-    finally { if (pendingSync === current) pendingSync = undefined; }
   }
   function refresh(account: LoggedIn | null) {
     if (account && !pendingSync) {
       void sync(account).catch((e) => process.stderr.write(`cgs: ${e instanceof Error ? e.message : e}\n`));
     }
   }
-  // One /usage card for the account (its balance and subscriptions are not per channel), on the login provider; read at call time.
-  const usage = createUsageProvider("cgs", (r) => connect.router.fetch(r), () => readAccount(agentDir));
-  pi.registerProvider("cgs", { oauth: cgsLoginProvider(connect.router, process.env, sync), usage });
+
+  const usage = createUsageProvider("cgs", (r) => connect.router.fetch(r), () => readAccount(agentDir), tokenManager);
+  pi.registerProvider("cgs", { oauth: cgsLoginProvider(connect.router, process.env, sync, { agentDir }), usage });
   const remote = registerConnectCommand(pi, { agentDir, origin: async () => { await connect.router.ready(); return connect.router.upstream(); } });
-  registerAgentCommand(pi, { agentDir, fetch: (r) => connect.router.fetch(r) });
+  registerAgentCommand(pi, { agentDir, fetch: (r) => connect.router.fetch(r), tokenManager });
   divert((i, init) => connect.fetch(new Request(i, init)));
+
   // Register cached models and metadata immediately, then refresh them in the background.
   const account = readAccount(agentDir);
   if (account) {
-    applyCredentialEnv(account.clientSecret);
+    applyCredentialEnv(account.accessToken);
     applyCurrencyEnv(account.currency);
-    connect.hub.setModels(account.models, account.pricing, account.capabilities);
+    connect.hub.setModels(account.models, account.pricing, account.capabilities, account.modelFamilies, account.displayNames);
     await registerChannels(pi, (i, init) => connect.fetch(new Request(i, init)));
-    refresh(account);
+    void getFreshAccount({ agentDir, via: routerFetch, env: process.env })
+      .then((fresh) => refresh(fresh ?? account))
+      .catch((e) => process.stderr.write(`cgs: ${e instanceof Error ? e.message : e}\n`));
     void remote.resume().catch((e) => process.stderr.write(`cgs: remote access: ${e instanceof Error ? e.message : e}\n`));
   }
-  const timer = setInterval(() => refresh(readAccount(agentDir)), ACCOUNT_SYNC_INTERVAL_MS);
+
+  const timer = setInterval(() => {
+    const cur = readAccount(agentDir);
+    if (!cur) return;
+    void getFreshAccount({ agentDir, via: routerFetch, env: process.env })
+      .then((fresh) => refresh(fresh))
+      .catch((e) => process.stderr.write(`cgs: ${e instanceof Error ? e.message : e}\n`));
+  }, ACCOUNT_SYNC_INTERVAL_MS);
   timer.unref();
-  process.once("exit", () => { clearInterval(timer); connect.stop(); });
+  process.once("exit", () => {
+    clearInterval(timer);
+    connect.stop();
+  });
 }

@@ -7,14 +7,32 @@ function router(): Router {
   return { fetch: async () => new Response(""), status: () => ({ version: 0, mode: "direct" }), subscribe: () => () => {}, setTunnel() {}, clearTunnel() {} };
 }
 
-test("channel routing and manifest: non-chat ids dropped, prices mapped, base URLs carry the channel prefix", () => {
+test("channel routing and manifest: VendorFamily overrides regex, displayNames override heuristics, non-chat ids dropped", () => {
   expect(channelForModel("claude-sonnet-4")).toBe("cgs-claude");
   expect(channelForModel("gemini-3-pro")).toBe("cgs-antigravity");
   expect(channelForModel("gpt-5-codex")).toBe("cgs-codex");
   expect(channelForModel("deepseek-v4")).toBe("cgs-openai");
   expect(channelForModel("text-embedding-3")).toBeNull();
-  const m = buildManifest("http://x", ["claude-a", "gpt-5", "whisper-1", "glm-5"], { "claude-a": { input: 21, output: 105, cache_read: 2 } });
-  expect(m.providers.map((p) => [p.id, p.baseUrl])).toEqual([["cgs-claude", "http://x/_cgsconnect/c/cgs-claude"], ["cgs-codex", "http://x/_cgsconnect/c/cgs-codex/v1"], ["cgs-openai", "http://x/_cgsconnect/c/cgs-openai/v1"]]);
+  // Server-declared VendorFamily maps custom/unrecognized names directly, while GPT/Codex keeps cgs-codex split.
+  expect(channelForModel("custom-opus", "anthropic")).toBe("cgs-claude");
+  expect(channelForModel("custom-flash", "google")).toBe("cgs-antigravity");
+  expect(channelForModel("gpt-5.2", "openai")).toBe("cgs-codex");
+  expect(channelForModel("deepseek-v4", "openai")).toBe("cgs-openai");
+  expect(channelForModel("qwen-3-max", "other")).toBe("cgs-openai");
+  const m = buildManifest(
+    "http://x",
+    ["claude-a", "gpt-5", "whisper-1", "glm-5"],
+    { "claude-a": { input: 21, output: 105, cache_read: 2 } },
+    {},
+    { "claude-a": "anthropic", "glm-5": "other" },
+    { "claude-a": "Claude Server Name" },
+  );
+  expect(m.providers.map((p) => [p.id, p.baseUrl])).toEqual([
+    ["cgs-claude", "http://x/_cgsconnect/c/cgs-claude"],
+    ["cgs-codex", "http://x/_cgsconnect/c/cgs-codex/v1"],
+    ["cgs-openai", "http://x/_cgsconnect/c/cgs-openai/v1"],
+  ]);
+  expect(m.providers[0]!.models[0]!.name).toBe("Claude Server Name");
   expect(m.providers[0]!.models[0]!.price).toEqual({ input: 21, output: 105, cacheRead: 2, cacheWrite: 0 });
 });
 
