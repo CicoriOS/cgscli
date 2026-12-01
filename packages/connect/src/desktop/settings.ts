@@ -8,15 +8,22 @@
 import fs from "node:fs";
 import path from "node:path";
 import * as YAML from "yaml";
-import { createTokenManager, fetchBootstrap, readAccount, type Account } from "../account.ts";
-import { applyLayoutToDocument, normalizeLayout, type Layout } from "../agent-config.ts";
+import { createTokenManager, fetchBootstrap, readAccount, type Account, type FetchVia } from "../account.ts";
+import {
+  APPROVAL_MODES,
+  applyLayoutToDocument,
+  DEFAULT_APPROVAL_MODE,
+  normalizeApprovalMode,
+  normalizeLayout,
+  type ApprovalMode,
+  type Layout,
+} from "../agent-config.ts";
 import { channelForModel } from "../providers/channels.ts";
 import { displayName } from "../providers/display-name.ts";
 import { CallError, type CallHandlers } from "./calls.ts";
 import type { SidecarContext } from "./context.ts";
 import { trafficFor } from "./traffic.ts";
-import { collectUsage, type UsageReport } from "./usage.ts";
-
+import { collectServerUsage, collectUsage, type UsageReport } from "./usage.ts";
 /** Levels a model can be declared with; `auto` is a mode a selector may also name, not a model capability. */
 const THINKING_LEVELS: Record<string, true> = { off: true, minimal: true, low: true, medium: true, high: true, xhigh: true, max: true };
 const SELECTOR_LEVELS: Record<string, true> = { ...THINKING_LEVELS, auto: true };
@@ -40,6 +47,14 @@ export interface DevicePayload {
   /** This device's mark for pairing: the table emoji of its key, with their names (ADR 0036). */
   fingerprint: { emoji: string[]; zh: string[]; en: string[] };
 }
+export interface SafetyPayload {
+  approvalMode: ApprovalMode;
+}
+
+export interface SettingsHandlerOptions {
+  /** Test seam for server calls (`/cgi/billing/usage`, `/cgi/client/bootstrap`). */
+  fetch?: FetchVia;
+}
 
 interface UnitStatus { enabled?: unknown; hasPassword?: unknown; fingerprint?: unknown }
 
@@ -47,23 +62,60 @@ interface UnitStatus { enabled?: unknown; hasPassword?: unknown; fingerprint?: u
 const MIN_PASSWORD = 8;
 
 /** The handler map the sidecar's registry picks up (`factoryOf` in sidecar.ts). */
-export function createHandlers(ctx: SidecarContext): CallHandlers {
+export function createHandlers(ctx: SidecarContext, options: SettingsHandlerOptions = {}): CallHandlers {
   // One scan at a time: the page may retry while a large history is still being read.
   let scanning: Promise<UsageReport> | null = null;
   const usage = (): Promise<UsageReport> => {
-    scanning ??= collectUsage(ctx.agentDir, usageOptions(ctx)).finally(() => {
+    scanning ??= loadUsageReport(ctx, options.fetch).finally(() => {
       scanning = null;
     });
     return scanning;
   };
   return {
     "settings.usage": () => usage(),
+    "settings.safety.read": () => readSafety(ctx),
+    "settings.safety.save": (params) => saveSafety(ctx, params),
     "settings.agents.read": () => agentsView(ctx),
     "settings.agents.save": (params) => saveAgents(ctx, params),
     "settings.device.read": async () => devicePayload(ctx, await ctx.unit.call<UnitStatus>("status")),
     "settings.device.setRemote": (params) => setRemote(ctx, params),
     "settings.device.setPassword": (params) => setPassword(ctx, params),
   };
+}
+
+async function loadUsageReport(ctx: SidecarContext, viaOverride?: FetchVia): Promise<UsageReport> {
+  const opts = usageOptions(ctx);
+  const account = readAccount(ctx.agentDir);
+  const [local, server] = await Promise.all([
+    collectUsage(ctx.agentDir, opts),
+    account
+      ? collectServerUsage(ctx.agentDir, { via: viaOverride ?? trafficFor().fetch })
+      : Promise.resolve({ entries: [], status: "unavailable" as const }),
+  ]);
+  return {
+    ...local,
+    ...(server.status === "ok" || server.entries.length > 0 ? { serverEntries: server.entries } : {}),
+    serverStatus: server.status,
+  };
+}
+
+async function readSafety(ctx: SidecarContext): Promise<SafetyPayload> {
+  const { doc } = loadConfig(ctx.agentDir);
+  const raw = plain(doc.getIn(["tools", "approvalMode"]));
+  return { approvalMode: normalizeApprovalMode(raw) ?? DEFAULT_APPROVAL_MODE };
+}
+
+async function saveSafety(ctx: SidecarContext, params: unknown): Promise<SafetyPayload> {
+  const raw = objectOf(params).approvalMode;
+  if (typeof raw !== "string" || !(APPROVAL_MODES as readonly string[]).includes(raw)) {
+    throw new CallError("invalid_approval_mode");
+  }
+  const approvalMode = raw as ApprovalMode;
+  const file = configPath(ctx.agentDir);
+  const { doc, text } = loadConfig(ctx.agentDir);
+  doc.setIn(["tools", "approvalMode"], approvalMode);
+  saveConfig(file, doc, text);
+  return { approvalMode };
 }
 
 function usageOptions(ctx: SidecarContext): { pricing: Account["pricing"]; currency: string } {

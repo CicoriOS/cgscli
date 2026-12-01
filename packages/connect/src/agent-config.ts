@@ -17,6 +17,30 @@ export const DISABLED_PROVIDERS = ["ollama", "llama.cpp", "lm-studio", "apple", 
  * `disabledProviders` + `providers.webKeyless` keep omp from probing localhost model servers (a 10 s startup stall when
  * nothing listens) and from using third-party web services the user holds no credential for.
  */
+export const APPROVAL_MODES = ["safeguard", "write", "always-ask", "yolo"] as const;
+export type ApprovalMode = (typeof APPROVAL_MODES)[number];
+export const DEFAULT_APPROVAL_MODE: ApprovalMode = "safeguard";
+
+export function normalizeApprovalMode(value: unknown): ApprovalMode | null {
+  if (typeof value !== "string") return null;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "always-ask-cached") return "always-ask";
+  return (APPROVAL_MODES as readonly string[]).includes(normalized) ? (normalized as ApprovalMode) : null;
+}
+
+/** Reads `tools.approvalMode` from `<agentDir>/config.yml`; defaults to `"safeguard"` when absent or unrecognized. */
+export function readApprovalMode(agentDir: string): ApprovalMode {
+  try {
+    const text = fs.readFileSync(configFile(agentDir), "utf8");
+    const doc = YAML.parseDocument(text);
+    if (doc.errors.length) return DEFAULT_APPROVAL_MODE;
+    const raw = doc.getIn(["tools", "approvalMode"]);
+    return normalizeApprovalMode(YAML.isScalar(raw) ? raw.value : raw) ?? DEFAULT_APPROVAL_MODE;
+  } catch {
+    return DEFAULT_APPROVAL_MODE;
+  }
+}
+
 export const DISTRIBUTION_DEFAULTS: readonly (readonly [string[], unknown])[] = [
   [["disabledProviders"], DISABLED_PROVIDERS],
   [["providers", "webKeyless"], false],
@@ -24,6 +48,7 @@ export const DISTRIBUTION_DEFAULTS: readonly (readonly [string[], unknown])[] = 
   [["lsp", "enabled"], true],
   [["task", "enableLsp"], true],
   [["defaultThinkingLevel"], "auto"],
+  [["tools", "approvalMode"], DEFAULT_APPROVAL_MODE],
   [["edit", "modelVariants"], { claude: "replace", gpt: "apply_patch" }],
 ];
 

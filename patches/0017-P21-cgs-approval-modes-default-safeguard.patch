@@ -1,0 +1,341 @@
+From 7cf50e18444e656d7fa9fe0ef9477b271cbf8a5a Mon Sep 17 00:00:00 2001
+From: cgscli <cgscli@localhost>
+Date: Tue, 1 Dec 2026 19:34:21 +0800
+Subject: [PATCH] P21: unify CGS approval modes with safeguard default
+
+Reason: CLI and CGS Desktop need a unified four-option tools.approvalMode (safeguard, write, always-ask, yolo) defaulting to safeguard, preserving safeguard across subagents and passing the live effective approvalMode on tool_call events so cgs-safeguard only audits in safeguard mode (ADR 0061).
+
+Upstream: none (CGS-specific Safeguard approval mode integration)
+
+Remove-when: upstream adds a pluggable extension-driven approval mode selectable in tools.approvalMode
+---
+ packages/coding-agent/src/cli/flag-tables.ts  | 10 +++-
+ .../coding-agent/src/commands/launch-help.ts  |  4 +-
+ .../src/extensibility/extensions/runner.ts    | 11 +++-
+ .../src/extensibility/extensions/types.ts     |  2 +
+ .../coding-agent/src/session/session-tools.ts |  5 +-
+ packages/coding-agent/src/task/executor.ts    |  8 ++-
+ packages/coding-agent/src/tools/approval.ts   |  7 ++-
+ packages/coding-agent/src/tools/settings.ts   | 37 ++++++-------
+ .../test/cgs-approval-modes.test.ts           | 55 +++++++++++++++++++
+ .../coding-agent/test/tools/approval.test.ts  |  4 +-
+ 10 files changed, 110 insertions(+), 33 deletions(-)
+ create mode 100644 packages/coding-agent/test/cgs-approval-modes.test.ts
+
+diff --git a/packages/coding-agent/src/cli/flag-tables.ts b/packages/coding-agent/src/cli/flag-tables.ts
+index bc7d2c3..fd94828 100644
+--- a/packages/coding-agent/src/cli/flag-tables.ts
++++ b/packages/coding-agent/src/cli/flag-tables.ts
+@@ -283,11 +283,17 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
+ 	"--approval-mode": (result, value) => {
+ 		// The values mirror `ApprovalMode` in ../tools/approval, which this module
+ 		// may only import as a type: that module reaches pi-utils at runtime.
+-		if (value === "always-ask" || value === "always-ask-cached" || value === "write" || value === "yolo") {
++		if (
++			value === "safeguard" ||
++			value === "always-ask" ||
++			value === "always-ask-cached" ||
++			value === "write" ||
++			value === "yolo"
++		) {
+ 			result.approvalMode = value;
+ 		} else {
+ 			result.invalidFlagValues.push(
+-				`Invalid --approval-mode value: ${JSON.stringify(value)}. Expected one of: always-ask, always-ask-cached, write, yolo.`,
++				`Invalid --approval-mode value: ${JSON.stringify(value)}. Expected one of: safeguard, write, always-ask, yolo.`,
+ 			);
+ 		}
+ 	},
+diff --git a/packages/coding-agent/src/commands/launch-help.ts b/packages/coding-agent/src/commands/launch-help.ts
+index 1fafe4f..a9175ff 100644
+--- a/packages/coding-agent/src/commands/launch-help.ts
++++ b/packages/coding-agent/src/commands/launch-help.ts
+@@ -156,8 +156,8 @@ export const launchHelp = {
+ 			description: "Auto-approve all tool calls (skip approval prompts)",
+ 		}),
+ 		"approval-mode": Flags.string({
+-			options: ["always-ask", "always-ask-cached", "write", "yolo"],
+-			description: "Override tools.approvalMode for this session (always-ask|always-ask-cached|write|yolo)",
++			options: ["safeguard", "write", "always-ask", "yolo"],
++			description: "Override tools.approvalMode for this session (safeguard|write|always-ask|yolo)",
+ 		}),
+ 	},
+ 	examples: [
+diff --git a/packages/coding-agent/src/extensibility/extensions/runner.ts b/packages/coding-agent/src/extensibility/extensions/runner.ts
+index 3f7dc0b..f1dc594 100644
+--- a/packages/coding-agent/src/extensibility/extensions/runner.ts
++++ b/packages/coding-agent/src/extensibility/extensions/runner.ts
+@@ -44,6 +44,7 @@ import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/age
+ import { MAIN_AGENT_ID } from "../../registry/agent-registry";
+ import type { SessionManager } from "../../session/session-manager";
+ import type { ApprovalRecordSink } from "../../session/tool-approval-records";
++import { resolveApprovalFromContext } from "../../tools/approval";
+ import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
+ import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
+ import { accumulateToolCallResult, buildAggregatedToolCallResult } from "../shared-events";
+@@ -2522,6 +2523,14 @@ export class ExtensionRunner {
+ 		agent?: ExtensionAgentIdentity,
+ 	): Promise<ToolCallEventResult | undefined> {
+ 		const ctx = this.createContext(undefined, undefined, agent);
++		const effectiveEvent: ToolCallEvent =
++			event.approvalMode !== undefined
++				? event
++				: {
++						...event,
++						approvalMode: resolveApprovalFromContext(this.settings ? { settings: this.settings } : undefined)
++							.approvalMode,
++					};
+ 		const timeoutMs = normalizeHandlerTimeout(
+ 			(this.settings ? cfgExtensionHandlersToolCallTimeoutMs.get(this.settings) : undefined) ??
+ 				extensionHandlerTimeoutMs,
+@@ -2536,7 +2545,7 @@ export class ExtensionRunner {
+ 			for (const handler of handlers) {
+ 				const handlerResult = (await this.#runHandlerWithTimeout(
+ 					handler,
+-					event,
++					effectiveEvent,
+ 					ctx,
+ 					ext,
+ 					timeoutMs,
+diff --git a/packages/coding-agent/src/extensibility/extensions/types.ts b/packages/coding-agent/src/extensibility/extensions/types.ts
+index 024ebe5..ddb7b7b 100644
+--- a/packages/coding-agent/src/extensibility/extensions/types.ts
++++ b/packages/coding-agent/src/extensibility/extensions/types.ts
+@@ -1590,6 +1590,8 @@ interface ToolEventIdentity {
+ 
+ interface ToolCallEventBase extends ToolEventIdentity {
+ 	type: "tool_call";
++	/** Effective approval mode for this call (`safeguard`, `write`, `always-ask`, `yolo`, ...). */
++	approvalMode?: ApprovalMode;
+ }
+ 
+ export interface BashToolCallEvent extends ToolCallEventBase {
+diff --git a/packages/coding-agent/src/session/session-tools.ts b/packages/coding-agent/src/session/session-tools.ts
+index b7e209e..0e06777 100644
+--- a/packages/coding-agent/src/session/session-tools.ts
++++ b/packages/coding-agent/src/session/session-tools.ts
+@@ -1279,7 +1279,10 @@ export class SessionTools {
+ 							autoApprove: this.#autoApprove,
+ 							settings: this.#host.settings,
+ 						});
+-						const mode = approvalMode === "yolo" && !explicitAutoApprove ? "always-ask" : approvalMode;
++						const mode =
++							(approvalMode === "yolo" || approvalMode === "safeguard") && !explicitAutoApprove
++								? "always-ask"
++								: approvalMode;
+ 						const resolved = resolveApproval(
+ 							target,
+ 							args,
+diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
+index 8554f4c..41f324a 100644
+--- a/packages/coding-agent/src/task/executor.ts
++++ b/packages/coding-agent/src/task/executor.ts
+@@ -108,6 +108,7 @@ import {
+ import { type ConfiguredThinkingLevel } from "../utils/render-utils";
+ import type { ContextFileEntry, ToolSession } from "../tools";
+ import { resolveEvalBackends } from "../tools/eval-backends";
++import { cfgToolsApprovalMode } from "../tools/settings";
+ import { isIrcEnabled } from "../irc/messaging";
+ import { LIST_STATUS_ORDER } from "../irc/irc-types";
+ import { DEFAULT_PEER_ROSTER_LIMIT } from "../irc/irc-types";
+@@ -1306,9 +1307,10 @@ export function createSubagentSettings(
+ 			// race-free (previously both were force-disabled here).
+ 
+ 			// Subagents run headless — there is no UI to confirm prompts against, so
+-			// the parent task approval is the authorization boundary. Use yolo mode
+-			// to preserve unattended subagent execution. User `tools.approval` policies still apply.
+-			"tools.approvalMode": "yolo",
++			// the parent task approval is the authorization boundary. Preserve `safeguard`
++			// so cgs-safeguard continues auditing subagent bash/eval calls via the root UI;
++			// otherwise use yolo mode. User `tools.approval` policies still apply.
++			"tools.approvalMode": cfgToolsApprovalMode.get(baseSettings) === "safeguard" ? "safeguard" : "yolo",
+ 			// Subagents run unadvised by default; runSubprocess opts a spawn back in
+ 			// per agent (frontmatter `advisor` / `task.agentAdvisor`) via overrides.
+ 			"advisor.enabled": false,
+diff --git a/packages/coding-agent/src/tools/approval.ts b/packages/coding-agent/src/tools/approval.ts
+index 6bfb702..4477b70 100644
+--- a/packages/coding-agent/src/tools/approval.ts
++++ b/packages/coding-agent/src/tools/approval.ts
+@@ -40,7 +40,7 @@ export type { ToolApproval, ToolApprovalDecision, ToolTier } from "@oh-my-pi/pi-
+ export type ApprovalPolicy = "allow" | "deny" | "prompt";
+ 
+ /** Every approval mode: the type below and `isApprovalMode` read from one list. */
+-const APPROVAL_MODES = ["always-ask", "always-ask-cached", "write", "yolo"] as const;
++const APPROVAL_MODES = ["safeguard", "always-ask", "always-ask-cached", "write", "yolo"] as const;
+ export type ApprovalMode = (typeof APPROVAL_MODES)[number];
+ 
+ /** The slice of `AgentToolContext` that approval resolution actually reads. */
+@@ -106,7 +106,7 @@ export function resolveApprovalFromContext(context?: ApprovalContextSource | nul
+ 	}
+ 	const configured: unknown = cfgToolsApprovalMode.get(settings);
+ 	return {
+-		approvalMode: isApprovalMode(configured) ? configured : "yolo",
++		approvalMode: isApprovalMode(configured) ? configured : "safeguard",
+ 		userPolicies: asPolicyMap(cfgToolsApproval.get(settings)),
+ 	};
+ }
+@@ -153,6 +153,7 @@ const APPROVAL_MODE_MAX_TIER: Record<ApprovalMode, ToolTier> = {
+ 	"always-ask": "read",
+ 	"always-ask-cached": "read",
+ 	write: "write",
++	safeguard: "exec",
+ 	yolo: "exec",
+ };
+ 
+@@ -425,7 +426,7 @@ function resolvePolicy(
+ 		};
+ 	}
+ 
+-	if (mode === "yolo") {
++	if (mode === "yolo" || mode === "safeguard") {
+ 		if (decision.policy) {
+ 			return {
+ 				policy: decision.policy,
+diff --git a/packages/coding-agent/src/tools/settings.ts b/packages/coding-agent/src/tools/settings.ts
+index caa3d20..c6231af 100644
+--- a/packages/coding-agent/src/tools/settings.ts
++++ b/packages/coding-agent/src/tools/settings.ts
+@@ -305,45 +305,44 @@ export const cfgToolsApproval = register({
+ });
+ 
+ // Default tool approval mode (interaction tab, but governs the tool wrapper).
+-//   "always-ask"        — auto-approves read-tier tools only; prompts for write/exec.
+-//   "always-ask-cached" — like always-ask, but file reads and writes can be approved
+-//                         for a file or folder, this session or across sessions.
++//   "safeguard"         — auto-approves read/write tools; Safeguard audits sensitive exec tools (default).
+ //   "write"             — auto-approves read and write-tier tools; prompts for exec.
+-//   "yolo"              — auto-approves every tier.
++//   "always-ask"        — auto-approves read-only tools; prompts for write and exec.
++//   "yolo"              — auto-approves every tier without confirmation or Safeguard execution audit.
+ export const cfgToolsApprovalMode = register({
+ 	id: "tools.approvalMode",
+ 	type: "enum",
+-	values: ["always-ask", "always-ask-cached", "write", "yolo"] as const,
+-	default: "yolo",
++	values: ["safeguard", "write", "always-ask", "yolo", "always-ask-cached"] as const,
++	default: "safeguard",
+ 	ui: {
+ 		tab: "interaction",
+ 		group: "Approvals",
+ 		label: "Tool Approval",
+ 		description:
+-			"Default approval behavior for tool calls. 'Always ask' auto-approves read-only tools only. 'Ask and remember' also asks before file reads, and can remember a file or folder. 'Write' auto-approves read and workspace-write tools. 'Yolo' auto-approves all tiers; user policy may still prompt or block.",
++			"Default approval behavior for tool calls. 'Safeguard' (default) auto-approves read/write tools and lets Safeguard audit sensitive shell/eval commands. 'Edits only' auto-approves file edits and prompts for exec tools. 'Ask every time' prompts for write and exec tools. 'YOLO' auto-approves all tools without Safeguard execution audit.",
+ 		options: [
+ 			{
+-				value: "always-ask",
+-				label: "Always ask",
+-				description: "Auto-approve read-only tools; require confirmation for write and exec tools.",
+-			},
+-			{
+-				value: "always-ask-cached",
+-				label: "Ask and remember",
++				value: "safeguard",
++				label: "Safeguard",
+ 				description:
+-					"Ask before reading or writing a file, with answers that remember the file or its folder for this session or every session; require confirmation for exec tools.",
++					"Default; auto-approve read and write tools, with Safeguard pre-execution audit for sensitive shell/eval commands.",
+ 			},
+ 			{
+ 				value: "write",
+-				label: "Write",
++				label: "Edits only",
+ 				description:
+-					"Auto-approve read-only and write tools; require confirmation for exec tools such as bash, eval, browser, and task.",
++					"Auto-approve read-only and file edit/write tools; require confirmation for exec tools such as bash, eval, browser, and task.",
++			},
++			{
++				value: "always-ask",
++				label: "Ask every time",
++				description: "Auto-approve read-only tools; require confirmation for write and exec tools.",
+ 			},
+ 			{
+ 				value: "yolo",
+-				label: "Yolo",
++				label: "YOLO",
+ 				description:
+-					"Auto-approve read, write, and exec tools. User policy can still require confirmation or block calls.",
++					"Auto-approve read, write, and exec tools without Safeguard execution audit. User policy can still require confirmation or block calls.",
+ 			},
+ 		],
+ 	},
+diff --git a/packages/coding-agent/test/cgs-approval-modes.test.ts b/packages/coding-agent/test/cgs-approval-modes.test.ts
+new file mode 100644
+index 0000000..00f6d3f
+--- /dev/null
++++ b/packages/coding-agent/test/cgs-approval-modes.test.ts
+@@ -0,0 +1,55 @@
++import { expect, test } from "bun:test";
++import { parseArgs } from "../src/cli/args";
++import { Settings } from "../src/config/settings";
++import { createSubagentSettings } from "../src/task/executor";
++import { resolveApproval, resolveApprovalFromContext } from "../src/tools/approval";
++import { cfgToolsApprovalMode } from "../src/tools/settings";
++
++test("tools.approvalMode defaults to safeguard and exposes the four CGS options", () => {
++	const settings = Settings.isolated({});
++	expect(cfgToolsApprovalMode.get(settings)).toBe("safeguard");
++	expect(resolveApprovalFromContext({ settings }).approvalMode).toBe("safeguard");
++	expect(cfgToolsApprovalMode.ui?.options?.map(option => option.value)).toEqual([
++		"safeguard",
++		"write",
++		"always-ask",
++		"yolo",
++	]);
++});
++
++test("--approval-mode accepts safeguard, write, always-ask, and yolo", () => {
++	for (const mode of ["safeguard", "write", "always-ask", "yolo"] as const) {
++		const parsed = parseArgs([`--approval-mode=${mode}`]);
++		expect(parsed.approvalMode).toBe(mode);
++		expect(parsed.invalidFlagValues).toEqual([]);
++	}
++	const invalid = parseArgs(["--approval-mode=unknown"]);
++	expect(invalid.invalidFlagValues).toHaveLength(1);
++	expect(invalid.invalidFlagValues[0]).toContain("safeguard, write, always-ask, yolo");
++});
++
++test("resolveApproval allows exec and defers critical overrides to cgs-safeguard in safeguard mode", () => {
++	const bashTool = {
++		name: "bash",
++		approval: () => ({ tier: "exec" as const, override: true, reason: "Critical pattern detected" }),
++	};
++	expect(resolveApproval(bashTool, { command: "rm -rf /tmp/x" }, "safeguard").policy).toBe("allow");
++	expect(resolveApproval(bashTool, { command: "rm -rf /tmp/x" }, "write").policy).toBe("prompt");
++	expect(resolveApproval(bashTool, { command: "rm -rf /tmp/x" }, "always-ask").policy).toBe("prompt");
++	expect(resolveApproval(bashTool, { command: "rm -rf /tmp/x" }, "yolo").policy).toBe("allow");
++
++	// Explicit deny/prompt user policies still apply in safeguard mode.
++	expect(resolveApproval(bashTool, { command: "echo ok" }, "safeguard", { bash: "deny" }).policy).toBe("deny");
++	expect(resolveApproval(bashTool, { command: "echo ok" }, "safeguard", { bash: "prompt" }).policy).toBe("prompt");
++});
++
++test("subagents preserve safeguard approval mode when parent runs in safeguard mode", () => {
++	const safeguardParent = Settings.isolated({ "tools.approvalMode": "safeguard" });
++	expect(cfgToolsApprovalMode.get(createSubagentSettings(safeguardParent))).toBe("safeguard");
++
++	const yoloParent = Settings.isolated({ "tools.approvalMode": "yolo" });
++	expect(cfgToolsApprovalMode.get(createSubagentSettings(yoloParent))).toBe("yolo");
++
++	const writeParent = Settings.isolated({ "tools.approvalMode": "write" });
++	expect(cfgToolsApprovalMode.get(createSubagentSettings(writeParent))).toBe("yolo");
++});
+diff --git a/packages/coding-agent/test/tools/approval.test.ts b/packages/coding-agent/test/tools/approval.test.ts
+index a24ba63..d02dd8b 100644
+--- a/packages/coding-agent/test/tools/approval.test.ts
++++ b/packages/coding-agent/test/tools/approval.test.ts
+@@ -1436,9 +1436,9 @@ describe("resolveApprovalFromContext fail-closed default", () => {
+ 		});
+ 	});
+ 
+-	it("keeps the schema default yolo when settings exist but approvalMode is unset", () => {
++	it("keeps the schema default safeguard when settings exist but approvalMode is unset", () => {
+ 		expect(resolveApprovalFromContext({ settings: Settings.isolated() })).toEqual({
+-			approvalMode: "yolo",
++			approvalMode: "safeguard",
+ 			userPolicies: {},
+ 		});
+ 	});
+-- 
+2.47.3
+

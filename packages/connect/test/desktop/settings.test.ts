@@ -7,8 +7,8 @@ import { afterEach, expect, test } from "bun:test";
 import * as YAML from "yaml";
 import { CallError, createCalls } from "../../src/desktop/calls.ts";
 import type { SidecarContext } from "../../src/desktop/context.ts";
-import { createHandlers, type AgentsView, type Orchestration } from "../../src/desktop/settings.ts";
-import { collectUsage } from "../../src/desktop/usage.ts";
+import { createHandlers, type AgentsView, type Orchestration, type SafetyPayload } from "../../src/desktop/settings.ts";
+import { collectServerUsage, collectUsage } from "../../src/desktop/usage.ts";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -359,4 +359,116 @@ test("changing the password goes to the unit and keeps the switch as it was", as
   await expect(handlers["settings.device.setPassword"]!({ password: "1234567" }, ctx)).rejects.toThrow("password_too_short");
   await expect(handlers["settings.device.setPassword"]!({ password: "new-password-2" }, ctx)).resolves.toMatchObject({ remote: true, hasPassword: true });
   expect(unit.passwords).toEqual(["new-password-2"]);
+});
+
+test("settings.safety reads safeguard by default, persists all four modes, preserves comments, and rejects invalid modes", async () => {
+  const agentDir = tempDir();
+  write(path.join(agentDir, "config.yml"), "# keep comment\nfoo: bar\n");
+  const ctx = context(agentDir);
+  const handlers = createHandlers(ctx);
+
+  await expect(handlers["settings.safety.read"]!(undefined, ctx)).resolves.toEqual({ approvalMode: "safeguard" });
+
+  for (const mode of ["yolo", "write", "always-ask", "safeguard"] as const) {
+    const saved = (await handlers["settings.safety.save"]!({ approvalMode: mode }, ctx)) as SafetyPayload;
+    expect(saved).toEqual({ approvalMode: mode });
+    await expect(handlers["settings.safety.read"]!(undefined, ctx)).resolves.toEqual({ approvalMode: mode });
+  }
+
+  const text = fs.readFileSync(path.join(agentDir, "config.yml"), "utf8");
+  expect(text).toContain("# keep comment");
+  expect(text).toContain("foo: bar");
+  expect(YAML.parse(text).tools.approvalMode).toBe("safeguard");
+
+  // Legacy always-ask-cached maps safely to always-ask on read.
+  write(path.join(agentDir, "config.yml"), "tools:\n  approvalMode: always-ask-cached\n");
+  await expect(handlers["settings.safety.read"]!(undefined, ctx)).resolves.toEqual({ approvalMode: "always-ask" });
+
+  await expect(handlers["settings.safety.save"]!({ approvalMode: "invalid" }, ctx)).rejects.toBeInstanceOf(CallError);
+  await expect(handlers["settings.safety.save"]!({ approvalMode: "invalid" }, ctx)).rejects.toThrow("invalid_approval_mode");
+});
+
+test("settings.usage fetches API server usage history incrementally and tolerates server failure", async () => {
+  const agentDir = tempDir();
+  const now = Date.parse("2026-12-01T12:00:00.000Z");
+  credentials(agentDir, {
+    baseUrl: "https://api.cgs.example",
+    accessToken: "cgc_valid",
+    refreshToken: "cgr_valid",
+    expiresAt: now + 3600_000,
+    userId: 7,
+    models: ["claude-sonnet-4-5"],
+    pricing: PRICING,
+    currency: { code: "CNY", symbol: "¥", prefix: "¥" },
+  });
+  sessionFile(agentDir, "2026-12-01_local.jsonl", [
+    JSON.stringify(header("/work/app")),
+    JSON.stringify(assistant("loc1", "2026-12-01T08:00:00.000Z", "gpt-5", { input: 1000, output: 200 })),
+  ]);
+
+  const requests: string[] = [];
+  let failServer = false;
+  const via = async (req: Request): Promise<Response> => {
+    requests.push(req.url);
+    expect(req.headers.get("authorization")).toBe("Bearer cgc_valid");
+    if (failServer) return new Response("unavailable", { status: 503 });
+    const url = new URL(req.url);
+    expect(url.pathname).toBe("/cgi/billing/usage");
+    const beforeId = url.searchParams.get("before_id");
+    if (!beforeId) {
+      return Response.json({
+        items: [
+          {
+            id: 20,
+            created_at: "2026-12-01T10:00:00Z",
+            model_name: "claude-opus-4.5",
+            input_tokens: 2000,
+            output_tokens: 500,
+            cache_read_tokens: 4000,
+            total_cost_nano: 2_500_000_000,
+            pricing_snapshot_json: { input_per_m_nano: 30_000_000_000, cache_read_per_m_nano: 3_000_000_000, fallback_multiplier: 1 },
+          },
+        ],
+        next_cursor: { before_created_at: "2026-12-01T10:00:00Z", before_id: 20 },
+      });
+    }
+    return Response.json({
+      items: [
+        {
+          id: 19,
+          created_at: "2026-11-30T09:00:00Z",
+          model_name: "gpt-5",
+          input_tokens: 500,
+          output_tokens: 100,
+          cache_read_tokens: 0,
+          total_cost_nano: 1_000_000_000,
+          pricing_snapshot_json: {},
+        },
+      ],
+      next_cursor: null,
+    });
+  };
+
+  const first = await collectServerUsage(agentDir, { via, now: () => now });
+  expect(first.status).toBe("ok");
+  expect(requests).toHaveLength(2);
+  expect(first.entries).toHaveLength(2);
+  expect(first.entries[0]).toMatchObject({ model: "GPT-5", cost: 1 });
+  expect(first.entries[1]).toMatchObject({ model: "Opus 4.5", cost: 2.5, cacheRead: 4000 });
+  expect(first.entries[1]!.cacheSavings).toBeCloseTo((4000 * 27) / 1e6, 10);
+
+  // Second sync stops at cached id=20 after a single request.
+  const second = await collectServerUsage(agentDir, { via, now: () => now });
+  expect(second.status).toBe("ok");
+  expect(requests).toHaveLength(3);
+  expect(second.entries).toHaveLength(2);
+
+  // Server error falls back to cached server entries without failing settings.usage.
+  failServer = true;
+  const ctx = context(agentDir);
+  const handlers = createHandlers(ctx, { fetch: via });
+  const report = (await handlers["settings.usage"]!(undefined, ctx)) as { entries: unknown[]; serverEntries?: unknown[]; serverStatus?: string };
+  expect(report.entries).toHaveLength(1);
+  expect(report.serverEntries).toHaveLength(2);
+  expect(report.serverStatus).toBe("error");
 });

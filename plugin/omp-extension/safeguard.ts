@@ -6,10 +6,13 @@
 // 3. 10-slot in-memory secret vault (`sensitive_input` tool + `CGS_SLOT_1..10` execution env).
 
 import { randomUUID } from "node:crypto";
- import {
+import {
   CGSCONNECT_ORIGIN,
   CHANNEL_API,
   channelForModel,
+  normalizeApprovalMode,
+  readApprovalMode,
+  type ApprovalMode,
   type Channel,
   type ProviderHubImpl,
   type SafeguardAffinityProfile,
@@ -151,6 +154,7 @@ export interface RegisterSafeguardOptions {
   readAccount?: () => Account | null;
   getSafeguardConfig?: () => SafeguardConfig | null;
   getSafeguardRules?: () => SafeguardRulesConfig | null;
+  getApprovalMode?: () => ApprovalMode;
   completeSimple?: CompleteSimpleFn;
   vault?: SlotVault;
   confirmTimeoutMs?: number;
@@ -618,9 +622,14 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
     const toolName = typeof event?.toolName === "string" ? event.toolName : "";
     if (!Object.hasOwn(AUDITED_TOOLS, toolName)) return undefined;
 
+    const effectiveApprovalMode =
+      normalizeApprovalMode(event?.approvalMode) ??
+      options.getApprovalMode?.() ??
+      readApprovalMode(options.agentDir);
+    if (effectiveApprovalMode !== "safeguard") return undefined;
+
     const cfg = getConfig();
     if (!cfg?.enabled) return undefined;
-
     const acct = getAccount();
     const rawPayload = previewPayload(toolName, event?.input);
     const secrets = vault.activeSecrets();

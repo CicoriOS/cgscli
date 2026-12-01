@@ -8,9 +8,9 @@
 import type { Dirent } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { createTokenManager, HttpStatusError, NANO_PER_UNIT, readAccount, type Account, type FetchVia } from "../account.ts";
 import type { SitePrice } from "../providers/channels.ts";
 import { displayName } from "../providers/display-name.ts";
-
 export interface UsageEntry {
   /** Epoch milliseconds of the model call. */
   at: number;
@@ -27,11 +27,15 @@ export interface UsageEntry {
   cacheSavings: number;
 }
 
+export type ServerUsageStatus = "ok" | "unavailable" | "error";
+
 export interface UsageReport {
   currency: string;
   entries: UsageEntry[];
+  /** Account-wide historical usage read from API server `GET /cgi/billing/usage` (ADR 0061). */
+  serverEntries?: UsageEntry[];
+  serverStatus?: ServerUsageStatus;
 }
-
 export interface UsageOptions {
   /** Prices per million tokens, keyed by model id (credentials.json `pricing`). */
   pricing?: Record<string, SitePrice>;
@@ -307,4 +311,301 @@ async function writeCache(file: string, cache: UsageCache): Promise<void> {
   const tmp = `${file}.${process.pid}.tmp`;
   await fs.writeFile(tmp, `${JSON.stringify(cache)}\n`, { mode: 0o600 });
   await fs.rename(tmp, file);
+}
+
+// ---- API server historical usage (`GET /cgi/billing/usage`, ADR 0061) -------------------------------------------
+
+const SERVER_CACHE_VERSION = 1;
+const SERVER_PAGE_LIMIT = 100;
+const SERVER_MAX_PAGES = 40;
+const SERVER_BACKFILL_DAYS = 95;
+const SERVER_TIMEOUT_MS = 12_000;
+
+interface ServerCachedRecord extends UsageEntry {
+  id: number;
+  createdAt: string;
+}
+
+interface ServerUsageCache {
+  v: number;
+  baseUrl: string;
+  userId?: number;
+  reachedEnd: boolean;
+  records: ServerCachedRecord[];
+}
+
+interface ServerUsageCursor {
+  before_created_at: string;
+  before_id: number;
+}
+
+export interface ServerUsageOptions {
+  via: FetchVia;
+  account?: Account | null;
+  now?: () => number;
+  maxAgeDays?: number;
+  backfillDays?: number;
+  maxEntries?: number;
+  maxPages?: number;
+  cacheFile?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface ServerUsageResult {
+  entries: UsageEntry[];
+  status: ServerUsageStatus;
+}
+
+/** `<agentDir>/cgs/server-usage-cache.json`. */
+export const serverUsageCacheFile = (agentDir: string): string => path.join(agentDir, "cgs", "server-usage-cache.json");
+
+function nonNegNum(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function parseServerUsageRow(raw: unknown): ServerCachedRecord | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const row = raw as Record<string, unknown>;
+  const id = typeof row.id === "number" && Number.isSafeInteger(row.id) && row.id > 0 ? row.id : null;
+  const createdAt = typeof row.created_at === "string" ? row.created_at : "";
+  const at = createdAt ? Date.parse(createdAt) : Number.NaN;
+  const modelRaw = typeof row.model_name === "string" ? row.model_name.trim() : "";
+  if (id === null || !Number.isFinite(at) || !modelRaw) return null;
+  const input = nonNegNum(row.input_tokens);
+  const cacheRead = nonNegNum(row.cache_read_tokens);
+  const output = nonNegNum(row.output_tokens);
+  const costNano = nonNegNum(row.total_cost_nano);
+  if (input + cacheRead + output === 0 && costNano === 0) return null;
+
+  let cacheSavings = 0;
+  const snap = row.pricing_snapshot_json;
+  if (cacheRead > 0 && snap && typeof snap === "object" && !Array.isArray(snap)) {
+    const s = snap as Record<string, unknown>;
+    const inputPerM = nonNegNum(s.input_per_m_nano);
+    const readPerM = nonNegNum(s.cache_read_per_m_nano);
+    const mult = nonNegNum(s.fallback_multiplier) || 1;
+    if (inputPerM > readPerM) {
+      cacheSavings = ((cacheRead * (inputPerM - readPerM)) / (1_000_000 * NANO_PER_UNIT)) * mult;
+    }
+  }
+
+  return {
+    id,
+    createdAt,
+    at,
+    model: displayName(modelRaw.replace(/^.*\//, "")),
+    project: "",
+    input,
+    cacheRead,
+    output,
+    cost: costNano / NANO_PER_UNIT,
+    cacheSavings,
+  };
+}
+
+function parseCursor(raw: unknown): ServerUsageCursor | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const c = raw as Record<string, unknown>;
+  if (typeof c.before_created_at !== "string" || !c.before_created_at) return null;
+  if (typeof c.before_id !== "number" || !Number.isSafeInteger(c.before_id) || c.before_id <= 0) return null;
+  return { before_created_at: c.before_created_at, before_id: c.before_id };
+}
+
+function isCachedServerRecord(value: unknown): value is ServerCachedRecord {
+  if (!value || typeof value !== "object") return false;
+  const r = value as Record<string, unknown>;
+  return (
+    typeof r.id === "number" &&
+    Number.isSafeInteger(r.id) &&
+    r.id > 0 &&
+    typeof r.createdAt === "string" &&
+    typeof r.at === "number" &&
+    Number.isFinite(r.at) &&
+    typeof r.model === "string" &&
+    typeof r.input === "number" &&
+    typeof r.cacheRead === "number" &&
+    typeof r.output === "number" &&
+    typeof r.cost === "number" &&
+    typeof r.cacheSavings === "number"
+  );
+}
+
+async function readServerCache(file: string, baseUrl: string, userId?: number): Promise<ServerUsageCache> {
+  try {
+    const parsed: unknown = JSON.parse(await fs.readFile(file, "utf8"));
+    if (!parsed || typeof parsed !== "object") return { v: SERVER_CACHE_VERSION, baseUrl, userId, reachedEnd: false, records: [] };
+    const c = parsed as Partial<ServerUsageCache>;
+    if (c.v !== SERVER_CACHE_VERSION || c.baseUrl !== baseUrl || c.userId !== userId || !Array.isArray(c.records)) {
+      return { v: SERVER_CACHE_VERSION, baseUrl, userId, reachedEnd: false, records: [] };
+    }
+    return {
+      v: SERVER_CACHE_VERSION,
+      baseUrl,
+      userId,
+      reachedEnd: c.reachedEnd === true,
+      records: c.records.filter(isCachedServerRecord),
+    };
+  } catch {
+    return { v: SERVER_CACHE_VERSION, baseUrl, userId, reachedEnd: false, records: [] };
+  }
+}
+
+async function writeServerCache(file: string, cache: ServerUsageCache): Promise<void> {
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  await fs.writeFile(tmp, `${JSON.stringify(cache)}\n`, { mode: 0o600 });
+  await fs.rename(tmp, file);
+}
+
+function toUsageEntry(record: ServerCachedRecord): UsageEntry {
+  return {
+    at: record.at,
+    model: record.model,
+    project: record.project,
+    input: record.input,
+    cacheRead: record.cacheRead,
+    output: record.output,
+    cost: record.cost,
+    cacheSavings: record.cacheSavings,
+  };
+}
+
+/**
+ * Fetches account-wide usage history directly from `GET /cgi/billing/usage` using the signed-in device token
+ * (`console` scope, ADR 0013 §2.2 / ADR 0061), incrementally cached in `<agentDir>/cgs/server-usage-cache.json`.
+ * Offline or HTTP failures return any cached entries with `status: "error"` so local usage remains usable.
+ */
+export async function collectServerUsage(agentDir: string, options: ServerUsageOptions): Promise<ServerUsageResult> {
+  const initialAccount = options.account !== undefined ? options.account : readAccount(agentDir);
+  if (!initialAccount) return { entries: [], status: "unavailable" };
+
+  const now = (options.now ?? Date.now)();
+  const retentionCutoff = now - (options.maxAgeDays ?? MAX_AGE_DAYS) * 86_400_000;
+  const backfillCutoff = now - (options.backfillDays ?? SERVER_BACKFILL_DAYS) * 86_400_000;
+  const maxEntries = options.maxEntries ?? MAX_ENTRIES;
+  const maxPages = Math.max(1, options.maxPages ?? SERVER_MAX_PAGES);
+  const baseUrl = initialAccount.baseUrl.replace(/\/+$/, "");
+  const cacheFile = options.cacheFile ?? serverUsageCacheFile(agentDir);
+  const cached = await readServerCache(cacheFile, baseUrl, initialAccount.userId);
+
+  const byId = new Map<number, ServerCachedRecord>();
+  for (const r of cached.records) {
+    if (r.at >= retentionCutoff && r.at <= now + 86_400_000) byId.set(r.id, r);
+  }
+  const knownIds = new Set(byId.keys());
+
+  const tokenManager = options.account === undefined ? createTokenManager({ agentDir, via: options.via, env: options.env }) : null;
+  const freshAccount = tokenManager ? await tokenManager.getAccount().catch(() => initialAccount) : initialAccount;
+  let activeToken = freshAccount?.accessToken ?? initialAccount.accessToken;
+
+  const fetchPage = async (cursor?: ServerUsageCursor): Promise<{ items: ServerCachedRecord[]; nextCursor: ServerUsageCursor | null }> => {
+    const params = new URLSearchParams({ limit: String(SERVER_PAGE_LIMIT) });
+    if (cursor) {
+      params.set("before_created_at", cursor.before_created_at);
+      params.set("before_id", String(cursor.before_id));
+    }
+    const url = `${baseUrl}/cgi/billing/usage?${params.toString()}`;
+    const run = async (token: string): Promise<Response> =>
+      options.via(
+        new Request(url, {
+          headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+          signal: AbortSignal.timeout(SERVER_TIMEOUT_MS),
+        }),
+      );
+    let res = await run(activeToken);
+    if (res.status === 401 && tokenManager) {
+      const refreshed = await tokenManager.refreshAfter401(activeToken);
+      if (refreshed && refreshed.accessToken !== activeToken) {
+        activeToken = refreshed.accessToken;
+        res = await run(activeToken);
+      }
+    }
+    const body = (await res.json().catch(() => null)) as { items?: unknown; next_cursor?: unknown } | null;
+    if (res.status !== 200 || !body || !Array.isArray(body.items)) {
+      throw new HttpStatusError(res.status, undefined, `GET /cgi/billing/usage failed (HTTP ${res.status})`);
+    }
+    const items: ServerCachedRecord[] = [];
+    for (const raw of body.items) {
+      const parsed = parseServerUsageRow(raw);
+      if (parsed) items.push(parsed);
+    }
+    return { items, nextCursor: parseCursor(body.next_cursor) };
+  };
+
+  let pages = 0;
+  let reachedEnd = cached.reachedEnd;
+  let changed = false;
+  let status: ServerUsageStatus = "ok";
+
+  try {
+    // 1. Fetch newest pages until we hit a previously cached id, backfillCutoff, or end of history.
+    let cursor: ServerUsageCursor | undefined;
+    let hitKnown = false;
+    while (pages < maxPages) {
+      const page = await fetchPage(cursor);
+      pages++;
+      let oldestInPage = Number.POSITIVE_INFINITY;
+      for (const item of page.items) {
+        if (item.at < oldestInPage) oldestInPage = item.at;
+        if (knownIds.has(item.id)) hitKnown = true;
+        if (item.at >= retentionCutoff && item.at <= now + 86_400_000 && !byId.has(item.id)) {
+          byId.set(item.id, item);
+          changed = true;
+        }
+      }
+      if (!page.nextCursor) {
+        reachedEnd = true;
+        changed = true;
+        break;
+      }
+      if (hitKnown || oldestInPage < backfillCutoff) break;
+      cursor = page.nextCursor;
+    }
+
+    // 2. If we met cached records before reaching backfillCutoff and haven't reached end, continue backfilling older pages.
+    if (!reachedEnd && pages < maxPages && byId.size > 0) {
+      let oldest: ServerCachedRecord | null = null;
+      for (const r of byId.values()) {
+        if (!oldest || r.at < oldest.at || (r.at === oldest.at && r.id < oldest.id)) oldest = r;
+      }
+      let backCursor: ServerUsageCursor | null =
+        oldest && oldest.at >= backfillCutoff ? { before_created_at: oldest.createdAt, before_id: oldest.id } : null;
+      while (backCursor && pages < maxPages) {
+        const page = await fetchPage(backCursor);
+        pages++;
+        let oldestInPage = Number.POSITIVE_INFINITY;
+        for (const item of page.items) {
+          if (item.at < oldestInPage) oldestInPage = item.at;
+          if (item.at >= retentionCutoff && item.at <= now + 86_400_000 && !byId.has(item.id)) {
+            byId.set(item.id, item);
+            changed = true;
+          }
+        }
+        if (!page.nextCursor) {
+          reachedEnd = true;
+          changed = true;
+          break;
+        }
+        if (oldestInPage < backfillCutoff) break;
+        backCursor = page.nextCursor;
+      }
+    }
+  } catch {
+    status = "error";
+  }
+
+  const sorted = [...byId.values()].sort((a, b) => a.at - b.at || a.id - b.id);
+  const capped = sorted.length > maxEntries ? sorted.slice(sorted.length - maxEntries) : sorted;
+  if (changed) {
+    await writeServerCache(cacheFile, {
+      v: SERVER_CACHE_VERSION,
+      baseUrl,
+      userId: initialAccount.userId,
+      reachedEnd,
+      records: capped,
+    }).catch(() => {
+      // Best-effort cache write; report still succeeds.
+    });
+  }
+  return { entries: capped.map(toUsageEntry), status };
 }
