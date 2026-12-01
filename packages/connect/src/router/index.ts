@@ -352,7 +352,7 @@ export function createRouter(o: RouterOptions): RouterImpl {
   /** No candidate answers on the plain route: pin the fastest Cloudflare IP across the https candidates. */
   async function cloudflareSelect(): Promise<URL | null> {
     const hosts = [...new Set(candidates.filter((c) => c.protocol === "https:").map((c) => c.hostname))];
-    const { cidrs, source } = await loadRanges({ dir: o.dataDir, log });
+    const { cidrs, source } = await loadRanges({ dir: o.dataDir, fetch: plainDirect, log });
     log(`cloudflare ranges: ${cidrs.length} (${source})`);
     const per = await Promise.all(hosts.map(async (h) => ({ h, best: (await preferIps(h, cf!, { probe: o.cloudflareHooks?.probe, ranges: cidrs, log }))[0] })));
     const win = per.filter((x) => x.best).sort((a, b) => a.best!.ms - b.best!.ms)[0];
