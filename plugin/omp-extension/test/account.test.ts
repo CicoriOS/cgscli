@@ -50,7 +50,7 @@ function server(o: { bootstrap?: unknown | Response; account?: Response; etag?: 
     if (p === "/cgi/client/account") {
       if (o.account) return o.account;
       return Response.json({
-        user: { id: 1, username: "u", status: "active" },
+        user: { id: 1, display_name: "u", email: "u@example.com", avatar_url: null, role: "user" },
         device: { id: 9, name: "box", remote_enabled: false },
         wallet: { balance_nano: 0, reserved_nano: 0, available_nano: 0, bonus_nano: 0, total_spent_nano: 0, request_count: 0 },
         entitlements: { remote_control: true },
@@ -83,7 +83,8 @@ const login: LoggedIn = {
   expiresAt: Date.now() + 60_000,
   userId: 1,
   deviceId: 9,
-  username: "u",
+  displayName: "u",
+  email: "u@example.com",
 };
 
 test("login: models land on the right channels with prices, family routing, and inputs, the account is stored, the layout applied", async () => {

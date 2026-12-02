@@ -37,7 +37,7 @@ export interface LoginEvent {
   verificationUrl?: string;
   userCode?: string;
   expiresAt?: number;
-  username?: string;
+  displayName?: string;
   error?: { code: string; message: string };
 }
 
@@ -111,7 +111,7 @@ export function createHandlers(ctx: SidecarContext, deps: LoginDeps = {}): CallH
   }
 
   /**
-   * Fetches `/cgi/client/bootstrap` (required for model catalog) and `/cgi/client/account` (best effort for username)
+   * Fetches `/cgi/client/bootstrap` (required for model catalog) and `/cgi/client/account` (best effort for displayName/email)
    * and writes credentials.json; matches `syncAccount` in `plugin/omp-extension`.
    */
   async function persistAccount(trafficBase: string, tokens: OAuthTokenResult, signal?: AbortSignal): Promise<Account> {
@@ -144,7 +144,8 @@ export function createHandlers(ctx: SidecarContext, deps: LoginDeps = {}): CallH
       userId: tokens.userId,
       deviceId: tokens.deviceId,
       ...(tokens.deviceName ? { deviceName: tokens.deviceName } : {}),
-      ...(acctInfo?.user.username ? { username: acctInfo.user.username } : {}),
+      ...(acctInfo?.user.displayName ? { displayName: acctInfo.user.displayName } : {}),
+      ...(acctInfo?.user.email ? { email: acctInfo.user.email } : {}),
       models: boot.models,
       modelFamilies: boot.modelFamilies,
       displayNames: boot.displayNames,
@@ -201,7 +202,7 @@ export function createHandlers(ctx: SidecarContext, deps: LoginDeps = {}): CallH
         },
       });
       const account = await persistAccount(trafficBase, tokens, signal);
-      emit({ phase: "done", ...(account.username ? { username: account.username } : {}) });
+      emit({ phase: "done", ...((account.displayName || account.email) ? { displayName: account.displayName || account.email } : {}) });
       await configureUnit();
     } catch (error) {
       if (signal.aborted) return;

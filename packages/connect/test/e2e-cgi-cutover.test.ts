@@ -116,7 +116,7 @@ test("full /cgi/* stack: PKCE login, bootstrap ETag 304, single-use cgr_ rotatio
       }
       if (u.pathname === "/cgi/client/account" && req.method === "GET") {
         return Response.json({
-          user: { id: 101, username: "e2e_user", status: "active" },
+          user: { id: 101, display_name: "E2E User", email: "e2e@example.com", avatar_url: null, role: "user" },
           device: { id: 505, name: "E2E Box", remote_enabled: remoteEnabled },
           wallet: {
             balance_nano: 10 * NANO_PER_UNIT,
@@ -196,7 +196,8 @@ test("full /cgi/* stack: PKCE login, bootstrap ETag 304, single-use cgr_ rotatio
     scope: tokens.scope,
     userId: tokens.userId,
     deviceId: tokens.deviceId,
-    username: "e2e_user",
+    displayName: "E2E User",
+    email: "e2e@example.com",
     models: boot.models,
     modelFamilies: boot.modelFamilies,
     displayNames: boot.displayNames,

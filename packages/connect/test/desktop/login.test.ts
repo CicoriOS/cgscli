@@ -127,7 +127,7 @@ function fakeServer(o: { tokenSteps?: TokenStep[]; bootstrap?: Response } = {}) 
     }
     if (u.pathname === "/cgi/client/account") {
       return Response.json({
-        user: { id: 10, username: "alice", status: "active" },
+        user: { id: 10, display_name: "Alice", email: "alice@example.com", avatar_url: null, role: "user" },
         device: { id: 77, name: "box", remote_enabled: false },
         wallet: { balance_nano: 0, reserved_nano: 0, available_nano: 0, bonus_nano: 0, total_spent_nano: 0, request_count: 0 },
         entitlements: { remote_control: true },
@@ -188,7 +188,7 @@ test("PKCE loopback login receives browser callback code, exchanges /cgi/client/
       }
       if (u.pathname === "/cgi/client/account") {
         return Response.json({
-          user: { id: 10, username: "alice", status: "active" },
+          user: { id: 10, display_name: "Alice", email: "alice@example.com", avatar_url: "/cgi/avatars/deadbeef", role: "user" },
           device: { id: 77, name: "box", remote_enabled: false },
           wallet: { balance_nano: 0, reserved_nano: 0, available_nano: 0, bonus_nano: 0, total_spent_nano: 0, request_count: 0 },
           entitlements: { remote_control: true },
@@ -215,7 +215,7 @@ test("PKCE loopback login receives browser callback code, exchanges /cgi/client/
   expect(cbRes.status).toBe(200);
 
   const done = await rec.next((e) => e.phase === "done");
-  expect(done).toEqual({ phase: "done", username: "alice" });
+  expect(done).toEqual({ phase: "done", displayName: "Alice" });
   expect(tokenRequestBody).toMatchObject({
     grant_type: "authorization_code",
     code: "auth_code_123",
@@ -228,7 +228,8 @@ test("PKCE loopback login receives browser callback code, exchanges /cgi/client/
     refreshToken: "cgr_pkce",
     userId: 10,
     deviceId: 77,
-    username: "alice",
+    displayName: "Alice",
+    email: "alice@example.com",
     models: ["claude-a"],
   });
   expect(rec.configured).toBe(1);
@@ -246,7 +247,7 @@ test("device code login: authorization_pending -> 503 retry -> success writes ac
 
   await call("login.start");
   const done = await rec.next((e) => e.phase === "done");
-  expect(done).toEqual({ phase: "done", username: "alice" });
+  expect(done).toEqual({ phase: "done", displayName: "Alice" });
   expect(rec.login.find((e) => e.phase === "waiting")).toMatchObject({
     phase: "waiting",
     mode: "device_code",

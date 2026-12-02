@@ -167,7 +167,7 @@ test("hello is the first line; call/callres, events and MuxMessages follow", asy
   expect(output.find((m) => m.type === "event" && m.name === "state" && (m.data as { phase?: string }).phase === "signed-out")).toBeDefined();
 
   // A unit event and a MuxMessage both reach the main process as they are.
-  client.tunnel.push({ type: "event", name: "account", data: { username: "alice" } });
+  client.tunnel.push({ type: "event", name: "account", data: { displayName: "Alice" } });
   await output.until(() => output.find((m) => m.type === "event" && m.name === "account") !== undefined, "account event");
   input.push({ type: "req", id: "m1", path: "/api/info" });
   await output.until(() => client.tunnel.sent.length > 0, "mux forward");
@@ -183,7 +183,7 @@ test("hello is the first line; call/callres, events and MuxMessages follow", asy
 
 test("an account configures the unit: lease, state file, device name, command and credential env", async () => {
   const client = new FakeClient();
-  const dir = agentDir({ baseUrl: "https://cgs.example/", accessToken: "cgc_x", refreshToken: "cgr_x", expiresAt: Date.now() + 60_000, deviceId: 12, username: "alice", models: [] });
+  const dir = agentDir({ baseUrl: "https://cgs.example/", accessToken: "cgc_x", refreshToken: "cgr_x", expiresAt: Date.now() + 60_000, deviceId: 12, displayName: "Alice", models: [] });
   const { input, output, done } = await started(client, dir);
 
   await output.until(() => client.attached.length > 0, "attach");

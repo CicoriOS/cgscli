@@ -158,7 +158,8 @@ test("cgsLoginProvider auto-selects Device Code under SSH, stores logical origin
         expiresAt: logged.expiresAt,
         userId: logged.userId,
         deviceId: logged.deviceId,
-        username: "alice",
+        displayName: "alice",
+        email: "alice@example.com",
         models: [],
         pricing: {},
         capabilities: {},
@@ -179,7 +180,7 @@ test("cgsLoginProvider auto-selects Device Code under SSH, stores logical origin
   expect(seen[0]).toBe("POST /cgi/client/auth/device-codes");
   expect(shown[0]!.url).toBe("https://mirror.example/auth/device?user_code=ABCD-1234");
   expect(shown[0]!.instructions).toContain("code: ABCD-1234");
-  expect(cred).toMatchObject({ access: "cgc_1", refresh: "cgr_1", enterpriseUrl: "https://logical.example", email: "alice" });
+  expect(cred).toMatchObject({ access: "cgc_1", refresh: "cgr_1", enterpriseUrl: "https://logical.example", email: "alice@example.com" });
 
   // refreshToken delegates through locked refreshAccount and updates credentials.json
   const refreshed = await provider.refreshToken(cred);

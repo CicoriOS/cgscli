@@ -40,7 +40,8 @@ export interface Account {
   userId?: number;
   deviceId?: number;
   deviceName?: string;
-  username?: string;
+  displayName?: string;
+  email?: string;
   /** Last model ids, families, display names, prices, capabilities and layout from `/cgi/client/bootstrap`. */
   models: string[];
   modelFamilies?: Record<string, VendorFamily>;
@@ -128,7 +129,8 @@ export function readAccount(agentDir: string): Account | null {
     ...(typeof o.userId === "number" && Number.isSafeInteger(o.userId) && o.userId > 0 ? { userId: o.userId } : {}),
     ...(typeof o.deviceId === "number" && Number.isSafeInteger(o.deviceId) && o.deviceId > 0 ? { deviceId: o.deviceId } : {}),
     ...(typeof o.deviceName === "string" && o.deviceName ? { deviceName: o.deviceName } : {}),
-    ...(typeof o.username === "string" && o.username ? { username: o.username } : {}),
+    ...(typeof o.displayName === "string" && o.displayName ? { displayName: o.displayName } : {}),
+    ...(typeof o.email === "string" && o.email ? { email: o.email } : {}),
     models: Array.isArray(o.models) ? o.models.filter((m): m is string => typeof m === "string" && m.trim() !== "") : [],
     ...(modelFamilies ? { modelFamilies } : {}),
     ...(displayNames ? { displayNames } : {}),
@@ -513,7 +515,13 @@ export async function fetchBootstrap(
 }
 
 export interface ClientAccountInfo {
-  user: { id: number; username: string; role: string };
+  user: {
+    id: number;
+    displayName: string;
+    email: string | null;
+    avatarUrl: string | null;
+    role: string;
+  };
   device: { id: number; name: string; platform: string; appVersion: string; remoteEnabled: boolean };
   wallet: {
     balanceNano: number;
@@ -548,9 +556,11 @@ export function parseClientAccount(raw: unknown): ClientAccountInfo | null {
   const requestCount = finiteNum(w.request_count);
   const generatedAt = finiteNum(o.generated_at);
 
+  const rawEmail = typeof u.email === "string" && u.email.trim() ? u.email.trim() : null;
+  const rawDisplay = typeof u.display_name === "string" ? u.display_name.trim() : null;
   if (
     userId === null ||
-    typeof u.username !== "string" ||
+    (rawDisplay === null && rawEmail === null) ||
     deviceId === null ||
     typeof d.remote_enabled !== "boolean" ||
     balanceNano === null ||
@@ -564,8 +574,17 @@ export function parseClientAccount(raw: unknown): ClientAccountInfo | null {
     return null;
   }
 
+  const displayName = (rawDisplay && rawDisplay.length > 0 ? rawDisplay : rawEmail) ?? "";
+  const avatarUrl = typeof u.avatar_url === "string" && u.avatar_url.trim() ? u.avatar_url.trim() : null;
+
   return {
-    user: { id: userId, username: u.username, role: typeof u.role === "string" ? u.role : "user" },
+    user: {
+      id: userId,
+      displayName,
+      email: rawEmail,
+      avatarUrl,
+      role: typeof u.role === "string" ? u.role : "user",
+    },
     device: {
       id: deviceId,
       name: typeof d.name === "string" ? d.name : "",

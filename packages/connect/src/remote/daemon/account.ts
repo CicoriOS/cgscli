@@ -29,11 +29,11 @@ export interface AccountWalletSummary {
 
 /** `GET /api/account` and `invoke("account")`: the account as the desktop renders it, with no credential in it. */
 export interface AccountSnapshot {
-  username: string;
+  displayName: string;
+  email?: string;
   avatarUrl?: string;
   /** The service's website (the origin the account signed in to): where the account's profile page lives. */
   siteUrl: string;
-  /** The available balance as the site displays it, e.g. `¥199.99`. */
   balance: string;
   wallet?: AccountWalletSummary;
   /** The host could not refresh; this is the last value it has. */
@@ -88,7 +88,9 @@ export interface AccountPollerOptions {
 
 export class AccountPoller {
   readonly #o: AccountPollerOptions;
-  #username = "";
+  #displayName = "";
+  #email: string | undefined;
+  #avatarUrl: string | undefined;
   #balance = "";
   #wallet: AccountWalletSummary | undefined;
   #currency: Currency | null = null;
@@ -111,9 +113,11 @@ export class AccountPoller {
   snapshot(): AccountSnapshot | null {
     const credentials = this.#o.credentials();
     if (this.#revoked || !credentials) return null;
-    if (!this.#username && !this.#balance) return null;
+    if (!this.#displayName && !this.#email && !this.#balance) return null;
     return {
-      username: this.#username,
+      displayName: this.#displayName,
+      ...(this.#email ? { email: this.#email } : {}),
+      ...(this.#avatarUrl ? { avatarUrl: this.#avatarUrl } : {}),
       siteUrl: credentials.baseUrl.replace(/\/+$/, ""),
       balance: this.#balance,
       ...(this.#wallet ? { wallet: this.#wallet } : {}),
@@ -291,7 +295,7 @@ export class AccountPoller {
     if (!reply.ok) {
       if (reply.kind === "signed_out") return this.#signOut();
       if (reply.kind === "revoked") return this.#revoke();
-      if (this.#username || this.#balance) {
+      if (this.#displayName || this.#email || this.#balance) {
         this.#stale = true;
         this.#emit();
       }
@@ -300,7 +304,15 @@ export class AccountPoller {
 
     const acct = reply.value;
     const currency = this.#currency;
-    this.#username = acct.user.username;
+    const siteUrl = this.#o.credentials()?.baseUrl.replace(/\/+$/, "") ?? "";
+    const rawAvatar = acct.user.avatarUrl;
+    this.#displayName = acct.user.displayName;
+    this.#email = acct.user.email ?? undefined;
+    this.#avatarUrl = rawAvatar
+      ? (rawAvatar.startsWith("http://") || rawAvatar.startsWith("https://")
+        ? rawAvatar
+        : rawAvatar.startsWith("/") && siteUrl ? `${siteUrl}${rawAvatar}` : undefined)
+      : undefined;
     this.#balance = formatNanoAmount(acct.wallet.availableNano, currency);
     this.#wallet = {
       balance: formatNanoAmount(acct.wallet.balanceNano, currency),
@@ -315,7 +327,9 @@ export class AccountPoller {
   }
 
   #signOut(): void {
-    this.#username = "";
+    this.#displayName = "";
+    this.#email = undefined;
+    this.#avatarUrl = undefined;
     this.#balance = "";
     this.#wallet = undefined;
     this.#stale = false;
@@ -324,7 +338,9 @@ export class AccountPoller {
 
   #revoke(): void {
     this.#revoked = true;
-    this.#username = "";
+    this.#displayName = "";
+    this.#email = undefined;
+    this.#avatarUrl = undefined;
     this.#balance = "";
     this.#wallet = undefined;
     this.#stale = false;

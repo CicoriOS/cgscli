@@ -34,7 +34,7 @@ const BOOTSTRAP_BODY = {
   layout: { orchestrator: { model: "cgs-claude/claude-a", thinking: "off" } },
 };
 const ACCOUNT_BODY = {
-  user: { id: 1, username: "u", status: "active" },
+  user: { id: 1, display_name: "U", email: "u@example.com", avatar_url: null, role: "user" },
   device: { id: 9, name: "Box", remote_enabled: true },
   wallet: { balance_nano: 5 * NANO_PER_UNIT, reserved_nano: 0, available_nano: 5 * NANO_PER_UNIT, bonus_nano: 0, total_spent_nano: 1 * NANO_PER_UNIT, request_count: 4 },
   entitlements: { remote_control: true },
@@ -105,7 +105,7 @@ test("a failed account refresh keeps the last value and marks it stale", async (
 
   const normalized = normalizeAccountUsage(
     {
-      user: { id: 1, username: "u", status: "active" },
+      user: { id: 1, displayName: "U", email: "u@example.com", avatarUrl: "/cgi/avatars/01", role: "user" },
       device: { id: 9, name: "Box", remoteEnabled: true },
       wallet: {
         balanceNano: 2 * NANO_PER_UNIT,

@@ -101,7 +101,7 @@ test("safeguard is isolated from config.yml and updates across layoutTakeover", 
       });
     }
     if (u.pathname === "/cgi/client/account") {
-      return Response.json({ user: { id: 1, username: "alice", status: "active" }, device: { id: 2, name: "box", remote_enabled: false } });
+      return Response.json({ user: { id: 1, display_name: "Alice", email: "alice@example.com", avatar_url: null, role: "user" }, device: { id: 2, name: "box", remote_enabled: false } });
     }
     return new Response("not found", { status: 404 });
   };

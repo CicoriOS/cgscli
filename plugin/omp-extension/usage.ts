@@ -15,7 +15,8 @@ import {
 } from "./account.ts";
 
 export interface DeviceUsage {
-  username: string;
+  displayName: string;
+  email: string | null;
   currency: Currency | null;
   balance: { amount: number; balanceAmount: number; bonusAmount: number; usedAmount: number; requestCount: number };
   generatedAt: number;
@@ -23,7 +24,8 @@ export interface DeviceUsage {
 
 export function fromClientAccount(info: ClientAccountInfo, currency: Currency | null): DeviceUsage {
   return {
-    username: info.user.username,
+    displayName: info.user.displayName,
+    email: info.user.email,
     currency,
     balance: {
       amount: info.wallet.availableNano / NANO_PER_UNIT,
@@ -128,7 +130,7 @@ export function buildUsageReport(provider: string, u: DeviceUsage, now = Date.no
     provider,
     fetchedAt: u.generatedAt > 0 ? u.generatedAt * 1000 : now,
     limits,
-    notes: [`Account ${u.username || "-"}`],
+    notes: [`Account ${u.displayName || u.email || "-"}`],
     metadata: { currency: u.currency?.code ?? null, balance: u.balance.amount },
   };
 }

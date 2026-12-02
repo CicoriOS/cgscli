@@ -40,7 +40,9 @@ export interface WalletInfo {
 export interface AccountUsage {
   userId: number;
   deviceId: number;
-  username: string;
+  displayName: string;
+  email: string | null;
+  avatarUrl: string | null;
   remoteEnabled: boolean;
   remoteControlAllowed: boolean;
   wallet: WalletInfo;
@@ -73,7 +75,9 @@ export function normalizeAccountUsage(raw: ClientAccountInfo, currency?: Currenc
   return {
     userId: raw.user.id,
     deviceId: raw.device.id,
-    username: raw.user.username,
+    displayName: raw.user.displayName,
+    email: raw.user.email,
+    avatarUrl: raw.user.avatarUrl,
     remoteEnabled: raw.device.remoteEnabled,
     remoteControlAllowed: raw.entitlements.remoteControl,
     wallet: {

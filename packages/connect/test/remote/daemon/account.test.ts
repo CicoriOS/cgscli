@@ -25,7 +25,7 @@ const BOOTSTRAP = () =>
 
 const ACCOUNT = () =>
   Response.json({
-    user: { id: 1, username: "alice", status: "active" },
+    user: { id: 1, display_name: "Alice", email: "alice@example.com", avatar_url: "/cgi/avatars/abc123", role: "user" },
     device: { id: 42, name: "Box", remote_enabled: true },
     wallet: {
       balance_nano: Math.round(180 * NANO_PER_UNIT),
@@ -106,7 +106,9 @@ test("polling: sync every 30 minutes, account every 5, both once at start", asyn
   expect(http.paths.filter((p) => p === "/cgi/client/bootstrap")).toHaveLength(1);
   expect(http.paths.filter((p) => p === "/cgi/client/account")).toHaveLength(1);
   expect(poller.snapshot()).toEqual({
-    username: "alice",
+    displayName: "Alice",
+    email: "alice@example.com",
+    avatarUrl: "https://cgs.example/cgi/avatars/abc123",
     siteUrl: "https://cgs.example",
     balance: "¥199.99",
     wallet: {
@@ -280,7 +282,7 @@ test("GET /api/account is 404 before configure and returns the polled snapshot a
   await eventually(() => w.unit.account()?.balance === "¥199.99", "the snapshot");
   tunnel.push({ type: "req", id: "b", path: "/api/account" });
   await eventually(() => tunnel.messages().some((m) => m.type === "res" && m.id === "b"), "the 200");
-  expect(tunnel.messages().find((m) => m.type === "res" && m.id === "b")).toMatchObject({ status: 200, body: { username: "alice", balance: "¥199.99" } });
+  expect(tunnel.messages().find((m) => m.type === "res" && m.id === "b")).toMatchObject({ status: 200, body: { displayName: "Alice", email: "alice@example.com", balance: "¥199.99" } });
 });
 
 test("token rotation on configure with the same deviceId keeps the live link running", async () => {

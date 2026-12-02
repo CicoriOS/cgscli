@@ -144,7 +144,7 @@ export function cgsLoginProvider(
         refresh,
         expires,
         enterpriseUrl: baseUrl,
-        ...(stored?.username ? { email: stored.username } : {}),
+        ...((stored?.email || stored?.displayName) ? { email: stored.email || stored.displayName } : {}),
       };
     },
     async refreshToken(c: CgsCredentials): Promise<CgsCredentials> {
@@ -234,7 +234,8 @@ export interface LoggedIn {
   userId?: number;
   deviceId?: number;
   deviceName?: string;
-  username?: string;
+  displayName?: string;
+  email?: string;
 }
 
 export interface AccountSyncOptions {
@@ -247,7 +248,7 @@ export interface AccountSyncOptions {
 }
 
 /**
- * After login, at startup and periodically: fetch `/cgi/client/bootstrap` (and `/cgi/client/account` for username),
+ * After login, at startup and periodically: fetch `/cgi/client/bootstrap` (and `/cgi/client/account` for display_name/email),
  * then re-register the channels from the updated hub manifest. Store the account and follow the server's layout
  * unless the user took over.
  */
@@ -336,7 +337,8 @@ export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<s
   applyCurrencyEnv(currency);
   o.connect.hub.setModels(ids, prices, capabilities, families, displayNames);
   await registerChannels(o.pi, (i, init) => o.connect.fetch(new Request(i, init)));
-  const username = acctInfo?.user.username ?? a.username ?? (sameSite ? prior?.username : undefined);
+  const displayName = acctInfo?.user.displayName ?? a.displayName ?? (sameSite ? prior?.displayName : undefined);
+  const email = acctInfo?.user.email ?? a.email ?? (sameSite ? prior?.email : undefined);
 
   writeAccount(o.agentDir, {
     baseUrl: a.baseUrl.replace(/\/+$/, ""),
@@ -347,7 +349,8 @@ export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<s
     ...(a.userId ?? prior?.userId ? { userId: a.userId ?? prior?.userId } : {}),
     ...(a.deviceId ?? prior?.deviceId ? { deviceId: a.deviceId ?? prior?.deviceId } : {}),
     ...(a.deviceName ?? prior?.deviceName ? { deviceName: a.deviceName ?? prior?.deviceName } : {}),
-    ...(username ? { username } : {}),
+    ...(displayName ? { displayName } : {}),
+    ...(email ? { email } : {}),
     models: ids,
     modelFamilies: families,
     displayNames,

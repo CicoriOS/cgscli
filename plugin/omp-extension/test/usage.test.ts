@@ -4,7 +4,7 @@ import { buildUsageReport, createUsageProvider, fetchDeviceUsage, fromClientAcco
 
 const yuan = { code: "CNY", symbol: "¥", prefix: "¥" };
 const rawAccount = {
-  user: { id: 1, username: "ann", status: "active" },
+  user: { id: 1, display_name: "ann", email: "ann@example.com", avatar_url: null, role: "user" },
   device: { id: 9, name: "Box", remote_enabled: true },
   wallet: {
     balance_nano: Math.round(10 * NANO_PER_UNIT),
@@ -19,7 +19,7 @@ const rawAccount = {
 };
 
 const parsedAccount: ClientAccountInfo = {
-  user: { id: 1, username: "ann", status: "active" },
+  user: { id: 1, displayName: "ann", email: "ann@example.com", avatarUrl: null, role: "user" },
   device: { id: 9, name: "Box", remoteEnabled: true },
   wallet: {
     balanceNano: Math.round(10 * NANO_PER_UNIT),

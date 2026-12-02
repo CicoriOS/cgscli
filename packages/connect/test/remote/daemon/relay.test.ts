@@ -283,7 +283,7 @@ test("4401 triggers tokenManager refresh and reconnects with the rotated accessT
 test("remoteApi GET reads /cgi/client/account -> {allowed, enabled} with a Bearer credential", async () => {
   const http = startHttp(() =>
     Response.json({
-      user: { id: 1, username: "alice", status: "active" },
+      user: { id: 1, display_name: "Alice", email: "alice@example.com", avatar_url: null, role: "user" },
       device: { id: 7, name: "Box", remote_enabled: false },
       wallet: { balance_nano: 0, reserved_nano: 0, available_nano: 0, bonus_nano: 0, total_spent_nano: 0, request_count: 0 },
       entitlements: { remote_control: true },
