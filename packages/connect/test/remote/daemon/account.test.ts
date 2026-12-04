@@ -185,6 +185,15 @@ class FakeHost implements Host {
   open(_key: string, _path: string, _handlers: SocketHandlers): void {}
   frame(): void {}
   close(): void {}
+  desktopHolds(): boolean {
+    return false;
+  }
+  setActiveWorkspace(): void {}
+  refreshWarm(): void {}
+  async isArchived(): Promise<boolean> { return false; }
+  timing(): undefined {
+    return undefined;
+  }
   async shutdown(): Promise<void> {
     this.shutdowns++;
   }

@@ -158,6 +158,8 @@ export function providerTransport(via: FetchFn, fallback: FetchFn): FetchFn {
     const request = new Request(input, init);
     // Work from this turn's declarations only. Neither the request nor the tool_use IDs
     // are changed; on replay the SDK emits the same declared name and correlates by ID.
+    // Prompt guidance is added before signing by the extension's before_provider_request
+    // hook; this transport only normalizes response tool names.
     const normalize = toolNormalizer(await request.clone().json().catch(() => undefined));
     const response = await via(request);
     if (!normalize || !response.ok || !response.body) return response;

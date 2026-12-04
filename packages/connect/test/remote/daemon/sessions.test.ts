@@ -44,6 +44,10 @@ test("a reply too long for one wire message reaches the browser in pieces and th
     frame: () => {},
     close: () => {},
     desktopHolds: () => false,
+    setActiveWorkspace: () => {},
+    refreshWarm: () => {},
+    isArchived: async () => false,
+    timing: () => undefined,
     shutdown: async () => {},
   };
   const verifier = await createPasswordVerifier(PASSWORD);

@@ -2,7 +2,7 @@
 // manages. The unit's persistent state lives in `params.stateFile` (next to the account in the agent dir, so the omp
 // process can read the switch without waking the daemon), else under the module's own state dir.
 import path from "node:path";
-import { defaultDeps, RemoteUnit, type Configure } from "./unit.ts";
+import { defaultDeps, RemoteUnit, type Configure, type ProviderConfigure } from "./unit.ts";
 import type { LiveTunnel } from "./live.ts";
 
 type Exit = { exitCode?: number; reason?: string };
@@ -26,6 +26,15 @@ function text(params: unknown, name: string): string {
   return v;
 }
 
+function providerConfigureFrom(params: unknown): ProviderConfigure {
+  const p = record(params);
+  const command = Array.isArray(p.command) && p.command.every((c) => typeof c === "string") ? (p.command as string[]) : null;
+  if (!command || command.length === 0) throw new Error("command_required");
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(record(p.env))) if (typeof v === "string") env[k] = v;
+  return { agentDir: text(p, "agentDir"), command, env };
+}
+
 function configureFrom(params: unknown): Configure {
   const p = record(params);
   const command = Array.isArray(p.command) && p.command.every((c) => typeof c === "string") ? (p.command as string[]) : null;
@@ -33,6 +42,7 @@ function configureFrom(params: unknown): Configure {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(record(p.env))) if (typeof v === "string") env[k] = v;
   const deviceId = typeof p.deviceId === "number" && Number.isSafeInteger(p.deviceId) && p.deviceId > 0 ? p.deviceId : undefined;
+  const warmCwd = typeof p.warmCwd === "string" && path.isAbsolute(p.warmCwd) ? p.warmCwd : undefined;
   return {
     baseUrl: text(p, "baseUrl"),
     accessToken: text(p, "accessToken"),
@@ -41,6 +51,7 @@ function configureFrom(params: unknown): Configure {
     agentDir: text(p, "agentDir"),
     command,
     env,
+    ...(warmCwd ? { warmCwd } : {}),
   };
 }
 export async function open(stateDir: string, key: string, params: unknown): Promise<RemoteDaemonUnit> {
@@ -64,6 +75,8 @@ export async function open(stateDir: string, key: string, params: unknown): Prom
       switch (method) {
         case "configure":
           return unit.configure(configureFrom(args));
+        case "configureProviders":
+          return unit.configureProviders(providerConfigureFrom(args));
         case "status":
           return unit.status();
         case "entitlement":
@@ -86,6 +99,22 @@ export async function open(stateDir: string, key: string, params: unknown): Prom
           return unit.unconfigure();
         case "gatewayStatus":
           return unit.gatewayStatus();
+        case "providers.read":
+          return unit.providersRead();
+        case "providers.oauthStart":
+          return unit.providersOAuthStart(args);
+        case "providers.oauthSubmitInput":
+          return unit.providersOAuthSubmitInput(args);
+        case "providers.oauthCancel":
+          return unit.providersOAuthCancel(args);
+        case "providers.logout":
+          return unit.providersLogout(args);
+        case "providers.saveCustom":
+          return unit.providersSaveCustom(args);
+        case "providers.removeCustom":
+          return unit.providersRemoveCustom(args);
+        case "providers.refreshQuotas":
+          return unit.providersRefreshQuotas();
         default:
           throw new Error(`unknown cgsconnect method ${method}`);
       }

@@ -69,6 +69,15 @@ class FakeHost implements Host {
   close(cid: string) {
     this.streams.delete(cid);
   }
+  desktopHolds(): boolean {
+    return false;
+  }
+  setActiveWorkspace(): void {}
+  refreshWarm(): void {}
+  async isArchived(): Promise<boolean> { return false; }
+  timing(): undefined {
+    return undefined;
+  }
   async shutdown() {}
 }
 

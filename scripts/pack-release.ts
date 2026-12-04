@@ -6,7 +6,6 @@ import { chmod, copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile 
 import { isBuiltin } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import template from "./release-package.json";
 
@@ -16,6 +15,32 @@ const ts = new Bun.Transpiler({ loader: "ts" });
 const identifier = String.raw`[$\w]+`;
 const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const nameOf = (specifier: string) => specifier.split("/").slice(0, specifier.startsWith("@") ? 2 : 1).join("/");
+
+/**
+ * ADR 0065 §2.4: the runtime entries compiled into `.js` beside their sources in the published package. The `.ts`
+ * entry at the same path stays a thin shell, so omp's extension loader, the daemon's `impl` import and the bin target
+ * keep their stable contract paths.
+ */
+export const PREBUILT_ENTRIES = [
+  "plugin/omp-extension/index.ts",
+  "packages/connect/src/desktop/sidecar.ts",
+  "packages/connect/src/desktop/login.ts",
+  "packages/connect/src/desktop/settings.ts",
+  "packages/connect/src/desktop/daemon-control.ts",
+  "packages/connect/src/remote/daemon/module.ts",
+  "scripts/release-launcher.ts",
+] as const;
+
+/** What each stable `.ts` path becomes in the package: a re-export of the compiled `.js` beside it. */
+export const ENTRY_SHELLS: Record<string, string> = {
+  "plugin/omp-extension/index.ts": 'export * from "./index.js";\nexport { default } from "./index.js";\n',
+  "packages/connect/src/desktop/sidecar.ts": 'export * from "./sidecar.js";\n',
+  "packages/connect/src/desktop/login.ts": 'export * from "./login.js";\n',
+  "packages/connect/src/desktop/settings.ts": 'export * from "./settings.js";\n',
+  "packages/connect/src/desktop/daemon-control.ts": 'export * from "./daemon-control.js";\n',
+  "packages/connect/src/remote/daemon/module.ts": 'export * from "./module.js";\n',
+  "scripts/cgs.ts": '#!/usr/bin/env bun\nimport "./release-launcher.js";\n',
+};
 
 type Manifest = {
   version: string;
@@ -57,50 +82,51 @@ export function setBundleVersion(bundle: string, ompVersion: string, cgsVersion:
   return bundle.slice(0, use.index) + `${use[1]}=${JSON.stringify(cgsVersion)}` + bundle.slice(use.index + assignment.length);
 }
 
-async function stageExtension(stage: string) {
-  const workspace: Record<string, string> = {
-    "@cgscli/connect": "packages/connect/src/index.ts",
-    "@cgscli/wire": "packages/wire/src/index.ts",
-  };
-  const vendor: Record<string, string> = {};
-  const vendorLicenses = new Set<string>();
-  // Preserve the TS sources. Rewrite workspace imports to relative paths, and
-  // vendor the extension's npm libraries so only omp externals are npm deps.
+/**
+ * ADR 0065 §2.4: compile the runtime entries into the package and leave thin `.ts` shells at their stable paths.
+ * `root` keeps the output beside each source (`[dir]/[name].js`), so every `import.meta.url` lookup inside the bundle
+ * (`sidecar.js` → `../remote/daemon/module.ts` and `../../../../package.json`, the extension → the daemon module,
+ * `release-launcher.js` → the package root) resolves at the same depth as in the checkout.
+ */
+export async function stageExtension(stage: string): Promise<void> {
+  const result = await Bun.build({
+    entrypoints: PREBUILT_ENTRIES.map((entry) => path.join(root, entry)),
+    target: "bun",
+    format: "esm",
+    splitting: true,
+    root,
+    outdir: stage,
+    external: ["@oh-my-pi/*"],
+    naming: { entry: "[dir]/[name].js", chunk: "dist/cgs/[name]-[hash].js" },
+  });
+  if (!result.success) throw new Error(`Failed to compile the release entries: ${result.logs.join("\n")}`);
+  for (const [file, text] of Object.entries(ENTRY_SHELLS)) {
+    const dest = path.join(stage, file);
+    await mkdir(path.dirname(dest), { recursive: true });
+    await writeFile(dest, text);
+  }
+  // The published bin is the `.ts` shell; `bun install -g` links it and runs it through its shebang.
+  await chmod(path.join(stage, "scripts/cgs.ts"), 0o755);
+  await copyVendorLicenses(stage);
+}
+
+/** yaml and @noble/* are bundled into the chunks; their licenses still ship under `vendor/`. */
+async function copyVendorLicenses(stage: string): Promise<void> {
+  const names = new Set<string>();
   for (const dir of ["plugin/omp-extension", "packages/connect/src", "packages/wire/src"]) {
     for (const file of new Bun.Glob("**/*.ts").scanSync({ cwd: path.join(root, dir) })) {
       if (file.endsWith(".test.ts") || file.split(path.sep).some((p) => p === "test" || p === "node_modules")) continue;
-      const source = path.join(dir, file);
-      let text = await readFile(path.join(root, source), "utf8");
-      const imports = new Set([...Object.keys(workspace), ...ts.scan(text).imports.map(({ path: specifier }) => specifier)]);
-      for (const specifier of imports) {
+      const text = await readFile(path.join(root, dir, file), "utf8");
+      for (const { path: specifier } of ts.scan(text).imports) {
         const name = nameOf(specifier);
-        let target = workspace[specifier];
-        if (name === "yaml" || name.startsWith("@noble/")) {
-          target = vendor[specifier];
-          if (!target) {
-            const out = `${Object.keys(vendor).length}.js`;
-            target = vendor[specifier] = `vendor/${out}`;
-            const entry = fileURLToPath(import.meta.resolve(specifier));
-            const result = await Bun.build({
-              entrypoints: [entry], target: "bun", outdir: path.join(stage, "vendor"), naming: out,
-              format: "esm",
-            });
-            if (!result.success) throw new Error(`Failed to bundle ${specifier}: ${result.logs.join("\n")}`);
-            if (!vendorLicenses.has(name)) {
-              await copyFile(path.join(root, "node_modules", name, "LICENSE"), path.join(stage, "vendor", `${name.replace(/[@/]/g, "-")}.LICENSE`));
-              vendorLicenses.add(name);
-            }
-          }
-        }
-        if (target) {
-          const relative = path.relative(path.dirname(source), target).split(path.sep).join("/");
-          text = text.replace(new RegExp(`(["'])${escapeRegex(specifier)}\\1`, "g"), JSON.stringify(relative.startsWith(".") ? relative : `./${relative}`));
-        }
+        if (name === "yaml" || name.startsWith("@noble/")) names.add(name);
       }
-      const dest = path.join(stage, source);
-      await mkdir(path.dirname(dest), { recursive: true });
-      await writeFile(dest, text);
     }
+  }
+  if (names.size === 0) return;
+  await mkdir(path.join(stage, "vendor"), { recursive: true });
+  for (const name of names) {
+    await copyFile(path.join(root, "node_modules", name, "LICENSE"), path.join(stage, "vendor", `${name.replace(/[@/]/g, "-")}.LICENSE`));
   }
 }
 
@@ -143,9 +169,6 @@ async function main() {
     await copyFile(path.join(agent, "LICENSE"), path.join(stage, "dist/OMP-LICENSE"));
     await copyFile(path.join(agent, "THIRD-PARTY-NOTICES.txt"), path.join(stage, "dist/THIRD-PARTY-NOTICES.txt"));
     await stageExtension(stage);
-    await mkdir(path.join(stage, path.dirname(template.bin.cgs)), { recursive: true });
-    await copyFile(path.join(import.meta.dir, "release-launcher.ts"), path.join(stage, template.bin.cgs));
-    await chmod(path.join(stage, template.bin.cgs), 0o755);
     await writeFile(path.join(stage, "package.json"), JSON.stringify({ ...template, version, engines: manifest.engines, dependencies }, null, 2) + "\n");
 
     const pack = Bun.spawn([process.execPath, "pm", "pack", "--ignore-scripts", "--quiet", "--destination", outputStage], {

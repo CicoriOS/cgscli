@@ -8,7 +8,7 @@ import path from "node:path";
 import { UNKNOWN_CHILD_REASON } from "../wire/index.ts";
 import { CHUNK_LINE_PREFIX, ChunkAssembler } from "./chunks.ts";
 import { type History, type HistoryEntry, indexHistory, pageOf } from "./history.ts";
-import { createStore, type Store } from "./store.ts";
+import { createStore, SessionPathError, type Store } from "./store.ts";
 
 export type { Completion, SessionRow, Sessions, Store, Workspace } from "./store.ts";
 export { createStore } from "./store.ts";
@@ -35,6 +35,35 @@ export interface ChildStatus {
   unseen: boolean;
   /** The client controlling this conversation; absent while nobody does. */
   controller?: Controller;
+  /** ADR 0066 §4: an in-memory conversation (`--no-session`); desktop-only and never listed to a remote client. */
+  incognito?: boolean;
+  /** ADR 0065 §3: a just-created conversation whose first attach carries the fresh snapshot; gone once attached or written. */
+  fresh?: true;
+}
+
+/** The `get_state` fields a new blank conversation needs before its first frame (ADR 0065 §3.1). */
+export interface ChildStateSummary {
+  /** omp's model object, or null when the runtime reported none. */
+  model: unknown;
+  thinkingLevel: string | null;
+  sessionFile: string | null;
+}
+
+/** How long one child took to become ready, in epoch milliseconds and from `spawnStart` (ADR 0065 §1). */
+export interface ChildTiming {
+  id: string;
+  cwd: string;
+  /** The child was started as the warm standby (ADR 0065 §2), not by an open request. */
+  warm: boolean;
+  incognito: boolean;
+  spawnStart: number;
+  firstStdout?: number;
+  negotiated?: number;
+  /** `get_state` answered and its session binding settled. */
+  stateReady?: number;
+  spawnToFirstStdoutMs?: number;
+  spawnToNegotiatedMs?: number;
+  spawnToReadyMs?: number;
 }
 
 /** Who asks the host, for the per-conversation control of ADR 0047. `key` tells two connections of one kind apart. */
@@ -67,6 +96,13 @@ export interface HostOptions {
   titleChecksMs?: number[];
   workspacesFile?: string;
   sessionsDir?: string;
+  terminalHolds?(sessionPath: string): boolean;
+  /** ADR 0066 §4: an in-memory child is destroyed when this long passes without its first stream (default 15 s). */
+  incognitoAttachGraceMs?: number;
+  /** ADR 0065 §2: start one warm standby child for this absolute workspace right away; absent/"" starts none until a new session does. */
+  warmCwd?: string;
+  /** ADR 0065 §1: one sample per child that becomes ready, so a desktop can join it with its client-side marks by id. */
+  onTiming?: (timing: ChildTiming) => void;
 }
 
 export interface HostResponse {
@@ -91,6 +127,13 @@ export interface Host {
   close(cid: string): void;
   /** Whether a child the desktop opened runs this session file: a terminal must not resume it meanwhile (ADR 0047 section 4). */
   desktopHolds(sessionPath: string): boolean;
+  isArchived(sessionPath: string): Promise<boolean>;
+  /** ADR 0065 §2: retarget the single warm standby child to `cwd`; "" tears the slot down and starts none. */
+  setActiveWorkspace(cwd: string): void;
+  /** Replaces the standby so a new process reloads provider/model settings (e.g. after models.yml changed). */
+  refreshWarm(): void;
+  /** ADR 0065 §1: the spawn marks of a live child, or undefined once it exited. */
+  timing(childId: string): ChildTiming | undefined;
   shutdown(): Promise<void>;
 }
 
@@ -111,7 +154,7 @@ type Frame = {
   html?: unknown;
   message?: { role?: string; content?: unknown } | string | null;
   assistantMessageEvent?: { type?: string; partial?: { role?: string; content?: unknown } };
-  data?: { sessionFile?: string; thinkingLevel?: string; isStreaming?: boolean; isSettled?: boolean; cancelled?: boolean };
+  data?: { model?: unknown; sessionFile?: string; thinkingLevel?: string; isStreaming?: boolean; isSettled?: boolean; cancelled?: boolean };
 };
 
 interface Socket {
@@ -138,6 +181,24 @@ interface Child {
   controller?: { cid: string; kind: Controller["kind"]; name: string; key?: string };
   /** A desktop opened this child: it is released shortly after the desktop leaves (ADR 0047). */
   desktop: boolean;
+  /** ADR 0065 §2: an unclaimed standby, not listed, not counted in `childLimit`, not attachable. */
+  warm: boolean;
+  /** ADR 0066 §4: runs with `--no-session`; desktop-only, destroyed as soon as its last stream leaves. */
+  incognito: boolean;
+  /** The pending startup of a warm child: claimed only once it settled. */
+  warmReady?: Promise<void>;
+  /** The `get_state` summary a first-attach `bridge_snapshot` carries (ADR 0065 §3.1). */
+  state?: ChildStateSummary;
+  /** Started as a new conversation (no session file), so its first attach may carry `fresh` (ADR 0065 §3). */
+  newSession: boolean;
+  /** A page sent a write frame before attaching: the snapshot must not be marked fresh any more. */
+  wrote: boolean;
+  /** The first stream already attached once; `fresh` is for that first attach only. */
+  everAttached: boolean;
+  /** An incognito child that never got its first stream is stopped when this fires (ADR 0066 §4). */
+  attachTimer?: ReturnType<typeof setTimeout>;
+  /** The spawn marks of ADR 0065 §1. */
+  timing: ChildTiming;
   /** The pending release of a desktop child (see scheduleRelease). */
   releaseTimer?: ReturnType<typeof setTimeout>;
   idleSince: number;
@@ -145,6 +206,7 @@ interface Child {
   rebinding?: Promise<void>;
   /** The latest session-file bind (path and title read from disk); a child is ready only once it settled. */
   binding?: Promise<void>;
+  archived?: boolean;
   /** A running watch for the generated title (see watchTitle). */
   titleWatch?: Promise<void>;
   pending: Map<string, (response?: Frame) => void>;
@@ -233,6 +295,7 @@ export function createHost(opts: HostOptions): Host {
   const attachGraceMs = opts.attachGraceMs ?? 5_000;
   const reapIntervalMs = opts.reapIntervalMs ?? 60_000;
   const rpcTimeoutMs = opts.rpcTimeoutMs ?? 30_000;
+  const incognitoAttachGraceMs = opts.incognitoAttachGraceMs ?? 15_000;
   const titleChecksMs = opts.titleChecksMs ?? [2_000, 6_000, 15_000];
   const defaultCwd = opts.defaultCwd ?? "";
   const store: Store = createStore({ agentDir: opts.agentDir, defaultCwd, workspacesFile: opts.workspacesFile, sessionsDir: opts.sessionsDir, home: opts.home });
@@ -241,11 +304,37 @@ export function createHost(opts: HostOptions): Host {
   fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
   fs.writeFileSync(settingsFile, PAGE_SETTINGS);
   const opening = new Map<string, Promise<ChildStatus>>();
+  const editingArchive = new Set<string>();
   const sockets = new Map<string, Socket>();
   let exiting = false;
+  /** ADR 0065 §2: the one warm standby's target, its child, and the generation that last retargeted it. */
+  let warmCwd = opts.warmCwd ? path.resolve(opts.warmCwd) : "";
+  let warmChild: Child | undefined;
+  let warming = false;
+  let warmGeneration = 0;
+
+  /** Business children: a warm standby is not one, so it never counts against `childLimit` (ADR 0065 §2.3). */
+  const occupants = (): Child[] => [...children.values()].filter((child) => !child.warm);
 
   const isIdle = (child: Child): boolean =>
-    child.ready && !child.stopping && child.sockets.size === 0 && child.status.ring === "idle" && child.admission.size === 0 && child.dialogs.size === 0;
+    !child.warm && child.ready && !child.stopping && child.sockets.size === 0 && child.status.ring === "idle" && child.admission.size === 0 && child.dialogs.size === 0;
+
+  /** The spawn marks of ADR 0065 §1; `stateReady` also emits the sample to the host's observer. */
+  function mark(child: Child, field: "firstStdout" | "negotiated" | "stateReady"): void {
+    if (child.timing[field] !== undefined) return;
+    const at = Date.now();
+    child.timing[field] = at;
+    if (field === "firstStdout") child.timing.spawnToFirstStdoutMs = at - child.timing.spawnStart;
+    else if (field === "negotiated") child.timing.spawnToNegotiatedMs = at - child.timing.spawnStart;
+    else {
+      child.timing.spawnToReadyMs = at - child.timing.spawnStart;
+      try {
+        opts.onTiming?.({ ...child.timing });
+      } catch (e) {
+        console.error(e);
+      }
+    }
+  }
 
   /**
    * ADR 0047: one stream per conversation may write, the rest watch. `controller` lives on the child (so it survives a
@@ -269,7 +358,12 @@ export function createHost(opts: HostOptions): Host {
   /** The child as one client sees it: `mine` marks the controller that client itself holds (ADR 0047). */
   function statusFor(child: Child, who?: Who): ChildStatus {
     const c = child.controller;
-    return { ...child.status, controller: c ? { kind: c.kind, name: c.name, mine: !!who && c.key !== undefined && c.key === who.key } : undefined };
+    const fresh = child.newSession && !child.everAttached && !child.wrote;
+    return {
+      ...child.status,
+      ...(fresh ? { fresh: true as const } : {}),
+      controller: c ? { kind: c.kind, name: c.name, mine: !!who && c.key !== undefined && c.key === who.key } : undefined,
+    };
   }
 
   /** Releases a desktop-opened child shortly after its last stream left while it is idle (ADR 0047 §4). */
@@ -328,16 +422,31 @@ export function createHost(opts: HostOptions): Host {
     const sessionPath = fileKey(sessionFile);
     if (child.status.sessionPath === sessionPath) return;
     child.status.sessionPath = sessionPath;
+    child.archived = false;
     child.status.unseen = false;
     child.status.updatedAt = Date.now();
     // A fork changes file identity in this same process.
     child.status.title = await store.title(sessionPath).catch(() => undefined);
   }
 
+  const isArchived = (sessionPath: string): Promise<boolean> => store.isArchived(fileKey(sessionPath));
+
   /** What a page that just read the conversation needs besides its entries: the running state, the partial reply, dialogs and the queue. */
-  function bridgeSnapshot(child: Child): string {
+  function bridgeSnapshot(child: Child, fresh = false): string {
     const s = child.status;
-    return JSON.stringify({ type: "bridge_snapshot", ring: s.ring, level: s.level, partial: child.partial, toolUpdates: [...child.toolUpdates.values()], dialogs: [...child.dialogs.values()], queue: child.queue });
+    return JSON.stringify({
+      type: "bridge_snapshot",
+      ring: s.ring,
+      level: s.level,
+      partial: child.partial,
+      toolUpdates: [...child.toolUpdates.values()],
+      dialogs: [...child.dialogs.values()],
+      queue: child.queue,
+      // ADR 0065 §3.1: the get_state summary a blank new conversation draws without another round trip.
+      state: child.state ?? null,
+      // Only a just-created conversation's first attach may skip history; a reattach or a written-to child must not.
+      ...(fresh ? { fresh: true } : {}),
+    });
   }
 
   /** Reads the whole conversation from omp (a local pipe, nothing goes over the network) for history pages. */
@@ -440,6 +549,8 @@ export function createHost(opts: HostOptions): Host {
     }
     if (f.type === "response") {
       if (f.command === "get_state" && f.success) {
+        // ADR 0065 §3.1: keep the summary so a first attach needs no get_state round trip of its own.
+        child.state = { model: f.data?.model ?? null, thinkingLevel: f.data?.thinkingLevel ?? null, sessionFile: f.data?.sessionFile ? fileKey(f.data.sessionFile) : null };
         if (f.data?.sessionFile) child.binding = setFile(child, f.data.sessionFile);
         s.level = f.data?.thinkingLevel ?? s.level;
         if (!(f.data?.isSettled ?? !f.data?.isStreaming) && s.ring === "idle") s.ring = "work";
@@ -479,14 +590,22 @@ export function createHost(opts: HostOptions): Host {
   function stop(child: Child): void {
     if (child.stopping) return;
     child.stopping = true;
+    if (warmChild === child) warmChild = undefined;
+    clearTimeout(child.attachTimer);
+    child.attachTimer = undefined;
     clearTimeout(child.releaseTimer);
     child.releaseTimer = undefined;
     child.proc.kill();
   }
 
-  function spawn(cwd: string, requestedPath: string | undefined, desktop: boolean, allowHome: boolean): Child {
+  function spawn(cwd: string, requestedPath: string | undefined, desktop: boolean, allowHome: boolean, incognito: boolean, warm: boolean): Child {
+    const spawnStart = Date.now();
+    const args = [...opts.command];
+    // ADR 0066 §4: omp keeps the conversation in memory (SessionManager.inMemory()), so no `.jsonl` is ever written.
+    if (incognito) args.push("--no-session");
     // omp moves a session that starts in the home directory to a temporary folder; the user's explicit choice to work there lifts that.
-    const proc = Bun.spawn(allowHome ? [...opts.command, "--allow-home"] : opts.command, {
+    if (allowHome) args.push("--allow-home");
+    const proc = Bun.spawn(args, {
       cwd,
       // The page shows omp's generated titles: opt in to generating them (PI_RPC_TITLE) and to the event that announces one (PI_RPC_EMIT_TITLE).
       env: {
@@ -503,12 +622,19 @@ export function createHost(opts: HostOptions): Host {
       // Windows: the device's host has no console of its own, so without this omp opens a console window of its own for every conversation.
       windowsHide: true,
     });
+    const id = crypto.randomUUID();
     const child: Child = {
       proc,
       requestedPath,
       ready: false,
       stopping: false,
       desktop,
+      warm,
+      incognito,
+      newSession: requestedPath === undefined,
+      wrote: false,
+      everAttached: false,
+      timing: { id, cwd, warm, incognito, spawnStart },
       idleSince: Date.now(),
       sockets: new Map(),
       dialogs: new Map(),
@@ -516,7 +642,7 @@ export function createHost(opts: HostOptions): Host {
       admission: new Set(),
       pending: new Map(),
       historyReads: 0,
-      status: { id: crypto.randomUUID(), cwd, ring: "idle", level: "high", updatedAt: Date.now(), unseen: false },
+      status: { id, cwd, ring: "idle", level: "high", updatedAt: Date.now(), unseen: false, ...(incognito ? { incognito: true } : {}) },
     };
     children.set(child.status.id, child);
     void (async () => {
@@ -525,6 +651,7 @@ export function createHost(opts: HostOptions): Host {
         const chunks = new ChunkAssembler();
         let rest = "";
         for await (const chunk of proc.stdout) {
+          mark(child, "firstStdout");
           rest += decoder.decode(chunk, { stream: true });
           for (let i = rest.indexOf("\n"); i >= 0; i = rest.indexOf("\n")) {
             const line = rest.slice(0, i);
@@ -546,6 +673,9 @@ export function createHost(opts: HostOptions): Host {
       } finally {
         const exitCode = await proc.exited;
         children.delete(child.status.id);
+        if (warmChild === child) warmChild = undefined;
+        // A freed business slot lets the standby return; a standby's own exit retries on the next new conversation.
+        if (!exiting && warmCwd && !child.warm) armWarm();
         for (const finish of child.pending.values()) finish();
         for (const socket of [...child.sockets.values()]) {
           sockets.delete(socket.cid);
@@ -558,11 +688,95 @@ export function createHost(opts: HostOptions): Host {
     return child;
   }
 
-  async function startChild(cwd: string, sessionPath: string | undefined, who?: Who): Promise<ChildStatus> {
+  /** The startup every child shares: protocol v2, an optional session file, and the state a first attach reuses. */
+  async function prepare(child: Child, sessionPath: string | undefined): Promise<void> {
+    // Before anything else: under protocol v1 a response over 1 MiB (a long session's entries) fails with "RPC response exceeded the transport limit".
+    await rpc(child, "negotiate_protocol", { protocolVersion: 2 });
+    mark(child, "negotiated");
+    if (sessionPath && (await rpc(child, "switch_session", { sessionPath }))?.cancelled) throw new ApiError("Switch cancelled", 409);
+    await rpc(child, "get_state");
+    await child.binding;
+    mark(child, "stateReady");
+    child.ready = true;
+    child.idleSince = Date.now();
+    // ADR 0066 §4: a created incognito child whose tab never attaches must not hold a process.
+    if (child.incognito && !child.stopping) {
+      child.attachTimer = setTimeout(() => {
+        child.attachTimer = undefined;
+        if (!child.everAttached && child.sockets.size === 0) stop(child);
+      }, incognitoAttachGraceMs);
+      child.attachTimer.unref?.();
+    }
+  }
+
+  /**
+   * ADR 0065 §2: keeps the one warm standby. It is not a business child, so it never counts against `childLimit`; when
+   * capacity is tight the standby is recycled first, and no new one starts while every business slot is taken.
+   */
+  async function ensureWarm(generation: number): Promise<void> {
+    if (warming) return;
+    warming = true;
+    try {
+      for (;;) {
+        if (exiting || generation !== warmGeneration) return;
+        const cwd = warmCwd;
+        if (!cwd) return;
+        if (warmChild && !warmChild.stopping && warmChild.warm && warmChild.status.cwd === cwd) return;
+        if (occupants().length >= childLimit) return;
+        if (warmChild?.warm) stop(warmChild);
+        const allowHome = store.isHome(cwd) && (await store.homeAllowed());
+        if (exiting || generation !== warmGeneration) return;
+        if (warmCwd !== cwd) continue;
+        if (occupants().length >= childLimit) return;
+        // Remembered workspaces may be on ephemeral storage.
+        fs.mkdirSync(cwd, { recursive: true });
+        const child = spawn(cwd, undefined, false, allowHome, false, true);
+        warmChild = child;
+        child.warmReady = prepare(child, undefined).catch(() => {
+          if (warmChild === child) warmChild = undefined;
+          stop(child);
+        });
+        return;
+      }
+    } finally {
+      warming = false;
+      // A retarget that arrived while this run was deciding must not be lost.
+      if (generation !== warmGeneration) void ensureWarm(warmGeneration).catch(() => {});
+    }
+  }
+
+  function armWarm(cwd?: string): void {
+    if (cwd !== undefined) warmCwd = cwd ? path.resolve(cwd) : "";
+    const generation = ++warmGeneration;
+    if (!warmCwd) {
+      if (warmChild) stop(warmChild);
+      return;
+    }
+    void ensureWarm(generation).catch(() => {});
+  }
+
+  /** Claims the standby when it runs `cwd`, then refills the slot in the background and returns the child. */
+  async function claimWarm(cwd: string, who?: Who): Promise<Child | undefined> {
+    const warm = warmChild;
+    if (!warm || !warm.warm || warm.stopping || warm.status.cwd !== cwd) return undefined;
+    await warm.warmReady;
+    if (!warm.ready || !warm.warm || warm.stopping || warm.status.cwd !== cwd) return undefined;
+    warm.warm = false;
+    warm.desktop = who?.kind === "desktop";
+    warm.status.updatedAt = Date.now();
+    warm.idleSince = Date.now();
+    if (warmChild === warm) warmChild = undefined;
+    armWarm(cwd);
+    return warm;
+  }
+
+  async function startChild(cwd: string, sessionPath: string | undefined, who?: Who, incognito = false): Promise<ChildStatus> {
     if (exiting) throw new ApiError("The host is shutting down", 503);
-    if (children.size >= childLimit) {
+    if (occupants().length >= childLimit) {
+      // Capacity pressure recycles the standby first (ADR 0065 §2.3), then the oldest detached idle child.
+      if (warmChild) stop(warmChild);
       const now = Date.now();
-      const oldest = [...children.values()]
+      const oldest = occupants()
         .filter((c) => isIdle(c) && now - c.idleSince >= attachGraceMs)
         .sort((a, b) => a.idleSince - b.idleSince)[0];
       if (!oldest) throw new ApiError(`All ${childLimit} omp session slots are in use`, 409);
@@ -570,19 +784,13 @@ export function createHost(opts: HostOptions): Host {
       await oldest.proc.exited;
       children.delete(oldest.status.id);
       // A concurrent request may have claimed the slot while we waited.
-      return startChild(cwd, sessionPath, who);
+      return startChild(cwd, sessionPath, who, incognito);
     }
     // Remembered workspaces may be on ephemeral storage.
     fs.mkdirSync(cwd, { recursive: true });
-    const child = spawn(cwd, sessionPath, who?.kind === "desktop", store.isHome(cwd) && (await store.homeAllowed()));
+    const child = spawn(cwd, sessionPath, who?.kind === "desktop", store.isHome(cwd) && (await store.homeAllowed()), incognito, false);
     try {
-      // Before anything else: under protocol v1 a response over 1 MiB (a long session's entries) fails with "RPC response exceeded the transport limit".
-      await rpc(child, "negotiate_protocol", { protocolVersion: 2 });
-      if (sessionPath && (await rpc(child, "switch_session", { sessionPath }))?.cancelled) throw new ApiError("Switch cancelled", 409);
-      await rpc(child, "get_state");
-      await child.binding;
-      child.ready = true;
-      child.idleSince = Date.now();
+      await prepare(child, sessionPath);
       return statusFor(child, who);
     } catch (e) {
       stop(child);
@@ -590,11 +798,24 @@ export function createHost(opts: HostOptions): Host {
     }
   }
 
-  async function openChild(cwd: string, file: string | undefined, who?: Who): Promise<ChildStatus> {
-    if (!file) return startChild(cwd, undefined, who);
+  async function openChild(cwd: string, file: string | undefined, who?: Who, incognito = false): Promise<ChildStatus> {
+    if (!file) {
+      // ADR 0065 §2: a new conversation in the standby's workspace claims it as is.
+      if (!incognito) {
+        const warm = await claimWarm(cwd, who);
+        if (warm) return statusFor(warm, who);
+      }
+      const status = await startChild(cwd, undefined, who, incognito);
+      // The standby follows the workspace the newest new conversation runs in.
+      if (!incognito) armWarm(cwd);
+      return status;
+    }
     const sessionPath = fileKey(file);
     const rebinding = [...children.values()].flatMap((c) => (c.rebinding ? [c.rebinding] : []));
     if (rebinding.length) await Promise.all(rebinding);
+    const archived = await store.isArchived(sessionPath);
+    if (who?.kind !== "desktop" && archived) throw new ApiError("session_not_found", 404);
+    if (editingArchive.has(sessionPath)) throw new ApiError("session_busy", 409);
     const existing = [...children.values()].find((c) => (c.status.sessionPath ?? c.requestedPath) === sessionPath && c.ready);
     if (existing && !existing.stopping) {
       // A desktop opening an existing conversation takes over its lifecycle: released shortly after it leaves (ADR 0047).
@@ -606,7 +827,10 @@ export function createHost(opts: HostOptions): Host {
     if (pending) return pending;
     const task = (async () => {
       if (existing) await existing.proc.exited;
-      return startChild(cwd, sessionPath, who);
+      const status = await startChild(cwd, sessionPath, who);
+      const child = children.get(status.id);
+      if (child) child.archived = archived;
+      return status;
     })();
     opening.set(sessionPath, task);
     try {
@@ -616,29 +840,108 @@ export function createHost(opts: HostOptions): Host {
     }
   }
 
+  async function changeArchive(body: { sessionPath?: unknown; archived?: unknown; confirmed?: unknown } | null, trash: boolean): Promise<HostResponse> {
+    const file = body?.sessionPath;
+    if (typeof file !== "string" || !path.isAbsolute(file)) throw new SessionPathError("invalid_session_path");
+    if (!trash && typeof body?.archived !== "boolean") throw new ApiError("archived must be a boolean", 400);
+    const checked = await store.checkSessionPath(file);
+    if (!checked.ok) throw new SessionPathError(checked.code);
+    const key = fileKey(checked.sessionPath);
+    if (opening.has(key) || editingArchive.has(key)) throw new ApiError("session_busy", 409);
+    editingArchive.add(key);
+    try {
+      const archiving = !trash && body?.archived === true;
+      const matches = [...children.values()].filter((c) => (c.status.sessionPath ?? c.requestedPath) === key);
+      if (trash || archiving) {
+        const terminal = opts.terminalHolds?.(key);
+        const busy = matches.some((c) => !c.stopping && (!c.ready || c.rebinding || c.status.ring !== "idle" || c.admission.size || c.dialogs.size));
+        if (terminal || (busy && (trash || body?.confirmed !== true))) throw new ApiError("session_busy", 409);
+      }
+      if (trash) {
+        for (const child of matches) stop(child);
+        await Promise.all(matches.map((child) => child.proc.exited));
+        if (opts.terminalHolds?.(key)) throw new ApiError("session_busy", 409);
+        return { status: 200, body: await store.prepareTrash(checked.sessionPath) };
+      }
+      const result = await store.setArchived(checked.sessionPath, archiving);
+      for (const child of matches) {
+        if ((child.status.sessionPath ?? child.requestedPath) !== key) continue;
+        child.archived = archiving;
+        if (!archiving) continue;
+        for (const socket of child.sockets.values()) {
+          if (socket.who?.kind === "desktop") continue;
+          closeStream(socket.cid);
+          socket.handlers.onClose(socket.cid, UNKNOWN_CHILD_REASON);
+        }
+      }
+      return { status: 200, body: result };
+    } finally {
+      editingArchive.delete(key);
+    }
+  }
+
   async function route(req: { method: string; path: string; body?: unknown }, who?: Who): Promise<HostResponse> {
     const url = new URL(req.path, "http://host.invalid");
     const pathname = url.pathname;
     if (req.method === "GET") {
+      const timing = /^\/api\/children\/([^/]+)\/timing$/.exec(pathname);
+      if (timing) {
+        if (who?.kind !== "desktop") return { status: 403, body: { error: "desktop_only" } };
+        const child = children.get(timing[1]!);
+        return child?.ready && !child.stopping && !child.warm
+          ? { status: 200, body: child.timing }
+          : { status: 404, body: { error: "not found" } };
+      }
+      if (pathname === "/api/sessions/archived") {
+        if (who?.kind !== "desktop") return { status: 403, body: { error: "desktop_only" } };
+        return { status: 200, body: await store.archived() };
+      }
       if (pathname === "/api/info") return { status: 200, body: { cwd: defaultCwd, agentDir: opts.agentDir, device: opts.device } };
-      if (pathname === "/api/children") return { status: 200, body: { children: [...children.values()].filter((c) => c.ready && !c.stopping).map((c) => statusFor(c, who)) } };
+      if (pathname === "/api/children") {
+        const visible = [...children.values()].filter((c) => c.ready && !c.stopping && !c.warm && (who?.kind === "desktop" || (!c.incognito && !c.archived)));
+        return { status: 200, body: { children: visible.map((c) => statusFor(c, who)) } };
+      }
       if (pathname === "/api/sessions") return { status: 200, body: await store.sessions() };
       if (pathname === "/api/complete") return { status: 200, body: await store.complete(url.searchParams.get("path") ?? "/") };
     }
     if (req.method !== "POST") return { status: 404, body: { error: "not found" } };
+    if (pathname === "/api/sessions/archive" || pathname === "/api/sessions/trash-prepare") {
+      if (who?.kind !== "desktop") return { status: 403, body: { error: "desktop_only" } };
+      const body = typeof req.body === "object" ? req.body as Parameters<typeof changeArchive>[0] : null;
+      return changeArchive(body, pathname === "/api/sessions/trash-prepare");
+    }
     const control = /^\/api\/children\/([^/]+)\/control$/.exec(pathname);
     if (control) {
       const take = (typeof req.body === "object" && req.body !== null ? req.body : null) as { take?: unknown } | null;
       if (take?.take !== true) return { status: 400, body: { error: "take must be true" } };
       const child = children.get(decodeURIComponent(control[1]!));
-      if (!child?.ready || child.stopping) return { status: 404, body: { error: "not found" } };
+      if (!child?.ready || child.warm || child.stopping || ((child.incognito || child.archived) && who?.kind !== "desktop")) return { status: 404, body: { error: "not found" } };
       // The caller takes over through a stream it already watches: a client that is not attached cannot drive the child.
       const socket = who && [...child.sockets.values()].find((s) => s.who?.key === who.key);
       if (!socket) return { status: 409, body: { error: "not_attached" } };
       claim(child, socket);
       return { status: 200, body: { controller: statusFor(child, who).controller ?? null } };
     }
-    const body = (typeof req.body === "object" ? req.body : null) as { cwd?: unknown; sessionPath?: unknown } | null;
+    const body = (typeof req.body === "object" ? req.body : null) as { cwd?: unknown; sessionPath?: unknown; incognito?: unknown } | null;
+    if (pathname === "/api/workspace/active") {
+      if (who?.kind !== "desktop") return { status: 403, body: { error: "desktop_only" } };
+      const active = body?.cwd;
+      if (typeof active !== "string" || (active !== "" && !path.isAbsolute(active))) return { status: 400, body: { error: "cwd must be an absolute path" } };
+      const activeCwd = active ? path.resolve(active) : "";
+      armWarm(activeCwd);
+      return { status: 200, body: { cwd: activeCwd } };
+    }
+    if (body?.incognito !== undefined && typeof body.incognito !== "boolean") return { status: 400, body: { error: "incognito must be a boolean" } };
+    if (pathname === "/api/children" && body?.incognito === true) {
+      // ADR 0066 §4: in-memory conversations belong to the desktop on this machine; a remote client can neither create nor see them.
+      if (who?.kind !== "desktop") return { status: 403, body: { error: "incognito_desktop_only" } };
+      if (body.sessionPath !== undefined) return { status: 400, body: { error: "incognito conversations have no session path" } };
+      const chosen = body.cwd;
+      if (chosen !== undefined && (typeof chosen !== "string" || !path.isAbsolute(chosen))) return { status: 400, body: { error: "cwd must be an absolute path" } };
+      // No cwd: a fresh directory under the device's temp root, outside every workspace (ADR 0066 §4.2).
+      const cwd = chosen === undefined ? fs.mkdtempSync(path.join(opts.tmpDir ?? os.tmpdir(), "cgs-incognito-")) : path.resolve(chosen);
+      return { status: 201, body: await openChild(cwd, undefined, who, true) };
+    }
     if (typeof body?.cwd !== "string" || !path.isAbsolute(body.cwd)) return { status: 400, body: { error: "cwd must be an absolute path" } };
     const cwd = path.resolve(body.cwd);
     if (pathname === "/api/workspace") {
@@ -653,6 +956,11 @@ export function createHost(opts: HostOptions): Host {
         }
         if (choice !== "work") return { status: 400, body: { error: "home must be work or temp" } };
         await store.allowHome();
+        // A standby spawned before this choice ran without --allow-home; replace it so a claim gets the right argv.
+        if (warmCwd && store.isHome(warmCwd)) {
+          if (warmChild?.warm) stop(warmChild);
+          armWarm(warmCwd);
+        }
       }
       await store.remember(cwd);
       return { status: 200, body: { cwd } };
@@ -682,23 +990,60 @@ export function createHost(opts: HostOptions): Host {
     return { status: 404, body: { error: "not found" } };
   }
 
+  function closeStream(cid: string): void {
+    const socket = sockets.get(cid);
+    if (!socket) return;
+    const child = socket.child;
+    sockets.delete(cid);
+    if (child.sockets.delete(cid) && child.sockets.size === 0) {
+      child.idleSince = Date.now();
+      child.history = undefined;
+    }
+    // Rule 4: the conversation is free again. The streams that stay keep watching and may claim it by writing.
+    if (child.controller?.cid === cid) {
+      child.controller = undefined;
+      publishControl(child);
+    }
+    // ADR 0066 §4.3: an incognito conversation has no file to resume, so closing its last stream destroys it at once.
+    if (child.incognito && child.sockets.size === 0) stop(child);
+    else scheduleRelease(child);
+  }
+
   const reaper = setInterval(() => {
     const now = Date.now();
     for (const child of children.values()) if (isIdle(child) && now - child.idleSince >= idleMs) stop(child);
   }, reapIntervalMs);
   reaper.unref();
+  // ADR 0065 §2.1: a host configured with an active workspace starts its standby now, not on the first new conversation.
+  if (warmCwd) armWarm(warmCwd);
 
   return {
+    isArchived,
     desktopHolds(sessionPath) {
       const file = fileKey(sessionPath);
-      for (const child of children.values()) if (child.desktop && !child.stopping && (child.status.sessionPath ?? child.requestedPath) === file) return true;
+      for (const child of children.values()) if (child.desktop && !child.warm && !child.stopping && (child.status.sessionPath ?? child.requestedPath) === file) return true;
       return false;
+    },
+
+    setActiveWorkspace(cwd) {
+      armWarm(cwd);
+    },
+
+    refreshWarm() {
+      if (warmChild?.warm) stop(warmChild);
+      armWarm();
+    },
+
+    timing(childId) {
+      const child = children.get(childId);
+      return child ? { ...child.timing } : undefined;
     },
 
     async request(req, who) {
       try {
         return await route(req, who);
       } catch (e) {
+        if (e instanceof SessionPathError) return { status: e.code === "session_not_found" ? 404 : 400, body: { error: e.code } };
         return { status: e instanceof ApiError ? e.status : 500, body: { error: e instanceof Error ? e.message : String(e) } };
       }
     },
@@ -706,18 +1051,27 @@ export function createHost(opts: HostOptions): Host {
     open(cid, wsPath, handlers, who) {
       const childId = new URL(wsPath, "http://host.invalid").searchParams.get("child") ?? cid;
       const child = children.get(childId);
-      if (!child?.ready || child.stopping || sockets.has(cid)) {
+      // A warm standby has no stream of its own (it is claimed by POST /api/children) and an incognito child is desktop-only.
+      if (!child?.ready || child.warm || child.stopping || sockets.has(cid) || ((child.incognito || child.archived) && who?.kind !== "desktop")) {
         handlers.onClose(cid, UNKNOWN_CHILD_REASON);
         return;
       }
+      const first = child.sockets.size === 0;
+      // ADR 0065 §3: only a just-created conversation's very first attach may skip history; a written-to child never carries it.
+      const fresh = first && child.newSession && !child.everAttached && !child.wrote;
       const socket: Socket = { cid, child, handlers, who };
       sockets.set(cid, socket);
       child.sockets.set(cid, socket);
       child.status.unseen = false;
+      child.everAttached = true;
+      clearTimeout(child.attachTimer);
+      child.attachTimer = undefined;
       handlers.onOpen(cid);
       // Rule 1: the first stream of a conversation controls it. Every stream learns the state once its open completed.
       if (child.controller) publishControl(child);
       else claim(child, socket);
+      // The first attach gets the snapshot without asking: a blank conversation needs no get_state/history round trip.
+      if (first) handlers.onFrame(cid, bridgeSnapshot(child, fresh));
     },
 
     frame(cid, text) {
@@ -731,6 +1085,8 @@ export function createHost(opts: HostOptions): Host {
         return;
       }
       if (typeof f?.type !== "string") return;
+      // ADR 0065 §3: once a page writes, the child is no longer a pristine blank conversation for a later first attach.
+      if (!Object.hasOwn(READ_ONLY_FRAMES, f.type)) child.wrote = true;
       // ADR 0047: a viewer may read and nothing else. The frame never reaches omp; the page gets a refusal for its
       // request id (so a pending call does not hang) and the current control state.
       if (!Object.hasOwn(READ_ONLY_FRAMES, f.type)) {
@@ -746,6 +1102,11 @@ export function createHost(opts: HostOptions): Host {
       // Session selection is a host operation. Fork is a deliberate RPC transition to a new file.
       if (SESSION_SELECTION[f.type]) {
         socket.handlers.onFrame(cid, JSON.stringify({ type: "response", command: f.type, id: f.id, success: false, error: "Use /api/children to open a session" }));
+        return;
+      }
+      // ADR 0066 §4: a fork writes a new session file, so an in-memory conversation must never reach one.
+      if (child.incognito && f.type === "fork") {
+        socket.handlers.onFrame(cid, JSON.stringify({ type: "response", command: "fork", id: f.id, success: false, error: "Incognito conversations cannot be forked" }));
         return;
       }
       if (f.type === "get_history_page") {
@@ -766,21 +1127,7 @@ export function createHost(opts: HostOptions): Host {
       }
     },
 
-    close(cid) {
-      const socket = sockets.get(cid);
-      if (!socket) return;
-      sockets.delete(cid);
-      if (socket.child.sockets.delete(cid) && socket.child.sockets.size === 0) {
-        socket.child.idleSince = Date.now();
-        socket.child.history = undefined;
-      }
-      // Rule 4: the conversation is free again. The streams that stay keep watching and may claim it by writing.
-      if (socket.child.controller?.cid === cid) {
-        socket.child.controller = undefined;
-        publishControl(socket.child);
-      }
-      scheduleRelease(socket.child);
-    },
+    close: closeStream,
 
     async shutdown() {
       if (exiting) return;

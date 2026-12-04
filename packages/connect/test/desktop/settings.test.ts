@@ -60,6 +60,7 @@ function context(agentDir: string, unit: FakeUnit = { calls: [], status: { enabl
           unit.status = { ...unit.status, enabled: false };
           return { ...unit.status, fingerprint: MARK } as T;
         }
+        if (method.startsWith("providers.")) return { echoed: method, params } as T;
         throw new Error(`unexpected unit call ${method}`);
       },
       async attach() {
@@ -471,4 +472,21 @@ test("settings.usage fetches API server usage history incrementally and tolerate
   expect(report.entries).toHaveLength(1);
   expect(report.serverEntries).toHaveLength(2);
   expect(report.serverStatus).toBe("error");
+});
+
+
+test("settings.providers calls the unit with the page's exact params (ADR 0073)", async () => {
+  const ctx = context(tempDir());
+  const handlers = createHandlers(ctx);
+  const started = await handlers["settings.providers.oauthStart"]!({ providerId: "anthropic" }, ctx);
+  expect(started).toEqual({ echoed: "providers.oauthStart", params: { providerId: "anthropic" } });
+  const saved = await handlers["settings.providers.saveCustom"]!(
+    { provider: { id: "my-gw", api: "openai-completions", apiKey: "sk-input-only", models: ["m1"] } },
+    ctx,
+  );
+  expect(saved).toEqual({
+    echoed: "providers.saveCustom",
+    params: { provider: { id: "my-gw", api: "openai-completions", apiKey: "sk-input-only", models: ["m1"] } },
+  });
+  expect(await handlers["settings.providers.refreshQuotas"]!(undefined, ctx)).toEqual({ echoed: "providers.refreshQuotas", params: undefined });
 });

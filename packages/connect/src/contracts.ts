@@ -19,6 +19,7 @@ export interface ModelCapability {
   input?: InputModality[];
   source?: string;
   context_window?: number;
+  auto_compact_threshold?: number;
   max_output_tokens?: number;
   reasoning?: boolean;
   thinking_levels?: string[];

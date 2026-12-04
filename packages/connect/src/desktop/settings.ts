@@ -80,6 +80,15 @@ export function createHandlers(ctx: SidecarContext, options: SettingsHandlerOpti
     "settings.device.read": async () => devicePayload(ctx, await ctx.unit.call<UnitStatus>("status")),
     "settings.device.setRemote": (params) => setRemote(ctx, params),
     "settings.device.setPassword": (params) => setPassword(ctx, params),
+    // Third-party providers (ADR 0073): the unit owns omp's credential store, usage probes and models.yml.
+    "settings.providers.read": () => ctx.unit.call("providers.read"),
+    "settings.providers.oauthStart": (params) => ctx.unit.call("providers.oauthStart", objectOf(params)),
+    "settings.providers.oauthSubmitInput": (params) => ctx.unit.call("providers.oauthSubmitInput", objectOf(params)),
+    "settings.providers.oauthCancel": (params) => ctx.unit.call("providers.oauthCancel", objectOf(params)),
+    "settings.providers.logout": (params) => ctx.unit.call("providers.logout", objectOf(params)),
+    "settings.providers.saveCustom": (params) => ctx.unit.call("providers.saveCustom", { provider: objectOf(params).provider }),
+    "settings.providers.removeCustom": (params) => ctx.unit.call("providers.removeCustom", objectOf(params)),
+    "settings.providers.refreshQuotas": () => ctx.unit.call("providers.refreshQuotas"),
   };
 }
 

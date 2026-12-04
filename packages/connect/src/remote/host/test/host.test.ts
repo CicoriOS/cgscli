@@ -1,10 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import type { Host } from "../index.ts";
+import type { ChildTiming, Host, Who } from "../index.ts";
 import {
   alive,
   attach,
+  attachTo,
   call,
   childIds,
   childOf,
@@ -16,6 +17,7 @@ import {
   header,
   type Link,
   listChildren,
+  listChildrenAs,
   makeHost,
   openChild,
   post,
@@ -60,6 +62,42 @@ async function logTypes(host: Host, cid: string, link: Link): Promise<string[]> 
 }
 
 describe("routes", () => {
+  test("archiving hides the session and its open child from remote clients until restored", async () => {
+    const cwd = sb.workspace("archive");
+    const sessionPath = sb.session("archive", "session.jsonl", [header("session", cwd), titleLine("Saved")], 2000);
+    const host = makeHost(sb);
+    const desktop: Who = { kind: "desktop", name: "Desktop", key: "desk" };
+    const remote: Who = { kind: "remote", name: "Browser", key: "web" };
+    const request = (method: string, path: string, body?: unknown) => host.request({ method, path, body }, desktop);
+    const { id } = childOf((await openChild(host, cwd, sessionPath)).body);
+    const link = attachTo(host, "web", id, remote);
+    expect(link.state).toBe("open");
+    expect((await request("POST", "/api/sessions/archive", { sessionPath, archived: true })).status).toBe(200);
+    expect(link.state).toBe("closed");
+    expect(await listChildrenAs(host, remote)).toEqual([]);
+    expect((await get(host, "/api/sessions/archived")).status).toBe(403);
+    expect((await request("GET", "/api/sessions/archived")).body).toMatchObject({ sessions: [{ sessionPath, title: "Saved" }] });
+    expect((await openChild(host, cwd, sessionPath)).status).toBe(404);
+    expect((await request("POST", "/api/sessions/archive", { sessionPath, archived: false })).status).toBe(200);
+    expect((await openChild(host, cwd, sessionPath)).status).toBe(200);
+  });
+
+  test("trash preparation refuses a terminal lease and stops an idle child without removing the file", async () => {
+    const cwd = sb.workspace("trash");
+    const sessionPath = sb.session("trash", "session.jsonl", [header("session", cwd), titleLine("Saved")], 2000);
+    let terminal = true;
+    const host = makeHost(sb, { terminalHolds: (file) => terminal && file === sessionPath });
+    const desktop: Who = { kind: "desktop", name: "Desktop", key: "desk" };
+    const req = { method: "POST", path: "/api/sessions/trash-prepare", body: { sessionPath } };
+    expect((await host.request(req, desktop)).status).toBe(409);
+    terminal = false;
+    const { id } = childOf((await openChild(host, cwd, sessionPath)).body);
+    const link = attachTo(host, "desk", id, desktop);
+    expect(await host.request(req, desktop)).toEqual({ status: 200, body: { sessionPath } });
+    await until(() => link.state === "closed", "idle child stopped before trash");
+    expect(fs.existsSync(sessionPath)).toBe(true);
+  });
+
   test("info reports the default cwd, agent dir and device", async () => {
     const host = makeHost(sb, { defaultCwd: "/launch" });
     const res = await get(host, "/api/info");
@@ -408,10 +446,9 @@ describe("bridge snapshot", () => {
     const first = await call(host, id, link, { type: "get_entries", bridgeSnapshot: true });
     expect(first.success).toBe(true);
     const all = frames(link);
-    const snapIndex = all.findIndex((f) => f.type === "bridge_snapshot");
     const respIndex = all.findIndex((f) => f.type === "response" && f.id === first.id);
+    const snapIndex = all.reduce((last, f, index) => (f.type === "bridge_snapshot" && index < respIndex ? index : last), -1);
     expect(snapIndex).toBeGreaterThanOrEqual(0);
-    expect(snapIndex).toBeLessThan(respIndex);
     expect(all[snapIndex]).toEqual({
       type: "bridge_snapshot",
       ring: "work",
@@ -420,6 +457,7 @@ describe("bridge snapshot", () => {
       toolUpdates: [],
       dialogs: [all.find((f) => f.type === "extension_ui_request")],
       queue: all.find((f) => f.type === "queue_update"),
+      state: { model: null, thinkingLevel: "high", sessionFile: null },
     });
 
     sendFrame(host, id, { type: "extension_ui_response", id: "ui-1", confirmed: true });
@@ -626,5 +664,231 @@ describe("shutdown", () => {
     await retire(host);
     for (const pid of pids) await until(() => !alive(pid), `pid ${pid} exit`);
     await until(() => one.link.state === "closed" && two.link.state === "closed", "sockets closed");
+  });
+});
+
+describe("fresh first attach (ADR 0065 §3)", () => {
+  test("a new conversation's POST status is fresh, and its first attach carries the get_state summary", async () => {
+    const host = makeHost(sb);
+    const ws = sb.workspace("fresh");
+    const created = childOf((await openChild(host, ws)).body);
+    expect(created.fresh).toBe(true);
+
+    const link = attach(host, created.id);
+    await until(() => link.state === "open", "socket open");
+    const snapshot = frames(link).find((f) => f.type === "bridge_snapshot");
+    expect(snapshot).toMatchObject({
+      type: "bridge_snapshot",
+      ring: "idle",
+      fresh: true,
+      state: { model: null, thinkingLevel: "high", sessionFile: null },
+      toolUpdates: [],
+      dialogs: [],
+    });
+    // The status drops the marker once the first attach happened.
+    expect((await listChildren(host)).find((c) => c.id === created.id)?.fresh).toBeUndefined();
+
+    // A reattach is no longer a fresh conversation.
+    const again = attachTo(host, "again", created.id);
+    expect(frames(again).find((f) => f.type === "bridge_snapshot")?.fresh).toBeUndefined();
+  });
+
+  test("a conversation opened from a session file is never marked fresh", async () => {
+    const host = makeHost(sb);
+    const ws = sb.workspace("fresh-file");
+    const file = sb.session("fresh-dir", "plan.jsonl", [header("s-f", ws), titleLine("Plan")], 1000);
+    const created = childOf((await openChild(host, ws, file)).body);
+    expect(created.fresh).toBeUndefined();
+
+    const link = attach(host, created.id);
+    await until(() => link.state === "open", "socket open");
+    const snapshot = frames(link).find((f) => f.type === "bridge_snapshot");
+    expect(snapshot?.fresh).toBeUndefined();
+    expect(snapshot?.state).toMatchObject({ thinkingLevel: "high", sessionFile: file });
+  });
+});
+
+describe("spawn timing (ADR 0065 §1)", () => {
+  test("a child reports spawnStart → firstStdout → negotiated → stateReady", async () => {
+    const samples: ChildTiming[] = [];
+    const host = makeHost(sb, { onTiming: (timing) => samples.push(timing) });
+    const ws = sb.workspace("timed");
+    const created = childOf((await openChild(host, ws)).body);
+
+    await until(() => samples.some((t) => t.id === created.id), "timing sample");
+    const sample = samples.find((t) => t.id === created.id)!;
+    expect(sample).toMatchObject({ cwd: ws, warm: false, incognito: false });
+    expect(sample.firstStdout).toBeGreaterThanOrEqual(sample.spawnStart);
+    expect(sample.negotiated).toBeGreaterThanOrEqual(sample.firstStdout!);
+    expect(sample.stateReady).toBeGreaterThanOrEqual(sample.negotiated!);
+    expect(sample.spawnToFirstStdoutMs).toBe(sample.firstStdout! - sample.spawnStart);
+    expect(sample.spawnToReadyMs).toBe(sample.stateReady! - sample.spawnStart);
+    expect(host.timing(created.id)).toMatchObject({ id: created.id, spawnToReadyMs: sample.spawnToReadyMs });
+  });
+});
+
+describe("warm standby (ADR 0065 §2)", () => {
+  const desktop: Who = { kind: "desktop", name: "CGS Desktop", key: "d1" };
+  const phone: Who = { kind: "remote", name: "Phone", key: "r1" };
+
+  test("the configured workspace prewarms one hidden child that a new conversation claims and replaces", async () => {
+    const samples: ChildTiming[] = [];
+    const ws = sb.workspace("warm-claim");
+    const host = makeHost(sb, { warmCwd: ws, onTiming: (timing) => samples.push(timing) });
+    await until(() => samples.some((t) => t.warm && t.cwd === ws), "warm child ready");
+    const warm = samples.find((t) => t.warm && t.cwd === ws)!;
+
+    // Not a business child: unlisted and not attachable.
+    expect(await childIds(host)).toEqual([]);
+    const sneak = attach(host, warm.id);
+    await until(() => sneak.state === "closed", "warm child refuses a stream");
+    expect(sneak.reason).toBe("Unknown omp child");
+
+    const claimed = childOf((await openChild(host, ws)).body);
+    expect(claimed.id).toBe(warm.id);
+    expect(claimed.fresh).toBe(true);
+    expect(await childIds(host)).toEqual([claimed.id]);
+
+    // The slot is refilled in the background for the next new conversation.
+    await until(() => samples.some((t) => t.warm && t.cwd === ws && t.id !== warm.id), "replacement standby");
+  });
+
+  test("a conversation in another workspace cold-starts and moves the standby there", async () => {
+    const a = sb.workspace("warm-a");
+    const b = sb.workspace("warm-b");
+    const samples: ChildTiming[] = [];
+    const host = makeHost(sb, { warmCwd: a, onTiming: (timing) => samples.push(timing) });
+    await until(() => samples.some((t) => t.warm && t.cwd === a), "standby in a");
+    const warmA = samples.find((t) => t.warm && t.cwd === a)!;
+
+    const created = childOf((await openChild(host, b)).body);
+    expect(created.id).not.toBe(warmA.id);
+    await until(() => samples.some((t) => t.warm && t.cwd === b), "standby moved to b");
+    const warmB = samples.filter((t) => t.warm && t.cwd === b).at(-1)!;
+    // The moved standby serves the next new conversation without another cold start.
+    expect(childOf((await openChild(host, b)).body).id).toBe(warmB.id);
+  });
+
+  test("a standby does not occupy a session slot", async () => {
+    const a = sb.workspace("warm-slot-a");
+    const b = sb.workspace("warm-slot-b");
+    const samples: ChildTiming[] = [];
+    const host = makeHost(sb, { childLimit: 1, warmCwd: a, onTiming: (timing) => samples.push(timing) });
+    await until(() => samples.some((t) => t.warm && t.cwd === a), "standby ready");
+
+    // childLimit 1 is available even while the standby process runs.
+    const res = await openChild(host, b);
+    expect(res.status).toBe(201);
+    expect(await childIds(host)).toHaveLength(1);
+  });
+
+  test("refreshWarm replaces the standby so a new process reloads provider state", async () => {
+    const ws = sb.workspace("warm-refresh");
+    const samples: ChildTiming[] = [];
+    const host = makeHost(sb, { warmCwd: ws, onTiming: (timing) => samples.push(timing) });
+    await until(() => samples.some((t) => t.warm && t.cwd === ws), "standby ready");
+    const first = samples.find((t) => t.warm && t.cwd === ws)!;
+
+    host.refreshWarm();
+    await until(() => samples.some((t) => t.warm && t.cwd === ws && t.id !== first.id), "refreshed standby");
+  });
+
+  test("the desktop retargets the standby through POST /api/workspace/active, and an empty cwd clears it", async () => {
+    const ws = sb.workspace("warm-active");
+    const samples: ChildTiming[] = [];
+    const host = makeHost(sb, { onTiming: (timing) => samples.push(timing) });
+    const active = (who: Who | undefined, cwd: unknown) => host.request({ method: "POST", path: "/api/workspace/active", body: { cwd } }, who);
+
+    expect((await active(phone, ws)).status).toBe(403);
+    expect((await active(undefined, ws)).status).toBe(403);
+    expect((await active(desktop, "relative/path")).status).toBe(400);
+    expect(await active(desktop, ws)).toMatchObject({ status: 200, body: { cwd: ws } });
+
+    await until(() => samples.some((t) => t.warm && t.cwd === ws), "standby for the active workspace");
+    const warm = samples.find((t) => t.warm && t.cwd === ws)!;
+    expect(childOf((await openChild(host, ws)).body).id).toBe(warm.id);
+
+    expect(await active(desktop, "")).toMatchObject({ status: 200, body: { cwd: "" } });
+    const created = childOf((await openChild(host, ws)).body);
+    expect(created.id).not.toBe(warm.id);
+  });
+});
+
+describe("incognito conversations (ADR 0066 §4)", () => {
+  const desktop: Who = { kind: "desktop", name: "CGS Desktop", key: "d1" };
+  const phone: Who = { kind: "remote", name: "Phone", key: "r1" };
+  const create = (host: Host, who: Who | undefined, body: unknown) => host.request({ method: "POST", path: "/api/children", body }, who);
+
+  test("runs with --no-session, is desktop-only, and is destroyed with its last stream", async () => {
+    const tmpDir = sb.workspace("incognito-tmp");
+    const ws = sb.workspace("incognito-ws");
+    const host = makeHost(sb, { tmpDir });
+
+    expect(await create(host, phone, { cwd: ws, incognito: true })).toMatchObject({ status: 403, body: { error: "incognito_desktop_only" } });
+    expect(await create(host, undefined, { cwd: ws, incognito: true })).toMatchObject({ status: 403, body: { error: "incognito_desktop_only" } });
+    expect((await create(host, desktop, { cwd: ws, incognito: "yes" })).status).toBe(400);
+    expect((await create(host, desktop, { cwd: ws, incognito: true, sessionPath: path.join(ws, "x.jsonl") })).status).toBe(400);
+
+    // No cwd: the host makes a fresh directory under its temp root, outside every workspace.
+    const res = await create(host, desktop, { incognito: true });
+    expect(res.status).toBe(201);
+    const child = childOf(res.body);
+    expect(child).toMatchObject({ incognito: true, fresh: true });
+    expect(path.dirname(child.cwd)).toBe(tmpDir);
+    expect(child.sessionPath).toBeUndefined();
+
+    // The desktop sees it; every remote-facing listing hides it.
+    expect((await listChildrenAs(host, desktop)).some((c) => c.id === child.id)).toBe(true);
+    expect((await listChildrenAs(host, phone)).some((c) => c.id === child.id)).toBe(false);
+    expect((await listChildren(host)).some((c) => c.id === child.id)).toBe(false);
+
+    const link = attachTo(host, "d1", child.id, desktop);
+    await until(() => link.state === "open", "incognito stream open");
+    expect(frames(link).find((f) => f.type === "bridge_snapshot")).toMatchObject({ fresh: true, state: { sessionFile: null } });
+    const state = await call(host, "d1", link, { type: "get_state" });
+    expect(state.data.argv).toContain("--no-session");
+    expect(state.data.sessionFile).toBeUndefined();
+    const pid = state.data.pid;
+
+    // A remote client cannot attach, even knowing the id.
+    const remoteLink = attachTo(host, "r1", child.id, phone);
+    await until(() => remoteLink.state === "closed", "remote stream refused");
+    expect(remoteLink.reason).toBe("Unknown omp child");
+
+    // The conversation runs normally but cannot fork into a file.
+    expect((await call(host, "d1", link, { type: "prompt", message: "quick", id: "p-incognito" })).success).toBe(true);
+    expect(await call(host, "d1", link, { type: "fork" })).toMatchObject({ success: false, error: expect.stringMatching(/incognito/i) });
+    expect((await listChildrenAs(host, desktop)).find((c) => c.id === child.id)?.fresh).toBeUndefined();
+
+    // Closing the last stream destroys the process at once, without the desktop release delay.
+    host.close("d1");
+    await until(() => !alive(pid), "incognito process exit");
+    await until(async () => !(await listChildrenAs(host, desktop)).some((c) => c.id === child.id), "incognito delisted");
+
+    // Nothing reached the session catalogue or the sessions tree.
+    expect((await get(host, "/api/sessions")).body).toEqual({ workspaces: [] });
+    const sessionsDir = path.join(sb.agentDir, "sessions");
+    const files = fs.existsSync(sessionsDir) ? (fs.readdirSync(sessionsDir, { recursive: true }) as string[]) : [];
+    expect(files.filter((file) => file.endsWith(".jsonl"))).toEqual([]);
+  });
+
+  test("an incognito child that never attaches is destroyed after the grace", async () => {
+    const host = makeHost(sb, { tmpDir: sb.workspace("incognito-expire-tmp"), incognitoAttachGraceMs: 30 });
+    const child = childOf((await create(host, desktop, { incognito: true })).body);
+    await until(async () => !(await listChildrenAs(host, desktop)).some((c) => c.id === child.id), "unattached incognito gone");
+  });
+
+  test("never claims the standby, and an explicit cwd is kept", async () => {
+    const ws = sb.workspace("incognito-warm");
+    const samples: ChildTiming[] = [];
+    const host = makeHost(sb, { warmCwd: ws, onTiming: (timing) => samples.push(timing) });
+    await until(() => samples.some((t) => t.warm && t.cwd === ws), "standby ready");
+    const warm = samples.find((t) => t.warm && t.cwd === ws)!;
+
+    const child = childOf((await create(host, desktop, { cwd: ws, incognito: true })).body);
+    expect(child.id).not.toBe(warm.id);
+    expect(child.cwd).toBe(ws);
+    // The standby is still there for a normal new conversation.
+    expect(childOf((await openChild(host, ws)).body).id).toBe(warm.id);
   });
 });

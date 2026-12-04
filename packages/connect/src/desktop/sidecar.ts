@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { applyCredentialEnv, applyCurrencyEnv, readAccount, type Account } from "../account.ts";
 import { applyDefaultLayout, resolveAgentDir } from "../agent-config.ts";
 import { remoteStateFile } from "../remote/daemon/store.ts";
+import { initialWarmWorkspace } from "../remote/host/store.ts";
 import { createCalls, errorCode, type CallHandlerFactory, type CallHandlers, type CallRegistry } from "./calls.ts";
 import { trafficFor } from "./traffic.ts";
 import { SIDECAR_PROTOCOL, type SidecarContext, type State, type TunnelPort, type UnitPort } from "./context.ts";
@@ -86,10 +87,16 @@ function sessionCommand(argv: readonly string[]): string[] {
   return [...base, "--mode", "rpc-ui", ...inherited];
 }
 
-/** The session's environment: everything this process has, plus the account's credentials and display currency. */
-function childEnv(account: Account, source: NodeJS.ProcessEnv): Record<string, string> {
+/** Everything this process has, with undefined entries dropped; the base for a child's environment. */
+function inheritedEnv(source: NodeJS.ProcessEnv): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(source)) if (value !== undefined) env[key] = value;
+  return env;
+}
+
+/** The session's environment: everything this process has, plus the account's credentials and display currency. */
+function childEnv(account: Account, source: NodeJS.ProcessEnv): Record<string, string> {
+  const env = inheritedEnv(source);
   applyCredentialEnv(account.accessToken, env);
   applyCurrencyEnv(account.currency, env);
   return env;
@@ -100,11 +107,16 @@ async function optionalFactories(): Promise<CallHandlerFactory[]> {
   const factories: CallHandlerFactory[] = [];
   for (const name of ["login", "settings"]) {
     let module: unknown;
-    try {
-      module = await import(`./${name}.ts`);
-    } catch {
-      continue; // ships with a later slice
+    // A packaged sidecar loads the compiled `./login.js`; a source checkout has only `./login.ts`.
+    for (const extension of [".js", ".ts"]) {
+      try {
+        module = await import(`./${name}${extension}`);
+        break;
+      } catch {
+        // ships with a later slice, or this extension is not the packaged layout
+      }
     }
+    if (module === undefined) continue;
     const factory = factoryOf(module);
     if (factory) factories.push(factory);
   }
@@ -345,9 +357,18 @@ class Sidecar {
   async #configureUnit(port: UnitPort): Promise<void> {
     const account = readAccount(this.#agentDir);
     if (!account) {
+      // Third-party providers are managed locally even while CGS is signed out (ADR 0073).
+      await port
+        .call("configureProviders", {
+          agentDir: this.#agentDir,
+          command: sessionCommand(this.#argv),
+          env: inheritedEnv(this.#env),
+        })
+        .catch(() => {});
       this.#setState({ phase: "signed-out", protocol: SIDECAR_PROTOCOL, cli: this.#state.cli });
       return;
     }
+    const warmCwd = await initialWarmWorkspace(this.#agentDir);
     await port.call("configure", {
       baseUrl: account.baseUrl,
       accessToken: account.accessToken,
@@ -356,6 +377,8 @@ class Sidecar {
       agentDir: this.#agentDir,
       command: sessionCommand(this.#argv),
       env: childEnv(account, this.#env),
+      // ADR 0065 §2: a fresh daemon already starts the standby for the desktop's most likely workspace.
+      ...(warmCwd ? { warmCwd } : {}),
     });
     this.#setState({ phase: "ready", protocol: SIDECAR_PROTOCOL, cli: this.#state.cli });
     // An account signed in before the desktop applied the layout (or while the server could not be reached) still has none:

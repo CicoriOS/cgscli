@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
-import type { ChildStatus, Host, HostResponse, SocketHandlers, Who } from "../../../src/remote/host/index.ts";
+import type { ChildStatus, Host, HostOptions, HostResponse, SocketHandlers, Who } from "../../../src/remote/host/index.ts";
 import type { AccountTimers } from "../../../src/remote/daemon/account.ts";
 import type { LiveTunnel } from "../../../src/remote/daemon/live.ts";
 import { makeHost, sandbox, teardown } from "../../../src/remote/host/test/helpers.ts";
@@ -21,6 +21,7 @@ class FakeHost implements Host {
   streams = new Map<string, SocketHandlers>();
   closed: string[] = [];
   shutdowns = 0;
+  active: string[] = [];
 
   async request(req: { method: string; path: string; body?: unknown }, who?: Who): Promise<HostResponse> {
     this.requests.push({ ...req, who });
@@ -41,6 +42,20 @@ class FakeHost implements Host {
   close(key: string): void {
     this.closed.push(key);
     this.streams.delete(key);
+  }
+
+  desktopHolds(): boolean {
+    return false;
+  }
+
+  setActiveWorkspace(cwd: string): void {
+    this.active.push(cwd);
+  }
+  refreshWarm(): void {}
+  async isArchived(): Promise<boolean> { return false; }
+
+  timing(): undefined {
+    return undefined;
   }
 
   async shutdown(): Promise<void> {
@@ -361,6 +376,74 @@ describe("the desktop taking a terminal's session", () => {
     expect(w.host.requests).toHaveLength(0);
   });
 
+});
+
+describe("the desktop's warm workspace (ADR 0065 §2)", () => {
+  test("configure without warmCwd keeps the host lazy", async () => {
+    let calls = 0;
+    const w = await world({
+      createHost: () => {
+        calls++;
+        return new FakeHost();
+      },
+    });
+    await w.unit.configure(CFG);
+    expect(calls).toBe(0);
+
+    const tunnel = local(w.unit, w.tunnels, "u1");
+    tunnel.push({ type: "req", id: "1", path: "/api/info" });
+    await until(tunnel, () => res(tunnel, "1") !== undefined, "res");
+    expect(calls).toBe(1);
+  });
+
+  test("configure with warmCwd creates the host now and forwards the target", async () => {
+    let options: HostOptions | undefined;
+    const w = await world({
+      createHost: (given) => {
+        options = given;
+        return new FakeHost();
+      },
+    });
+    const warmCwd = path.join(w.dir, "warm");
+    await w.unit.configure({ ...CFG, warmCwd });
+    expect(options?.warmCwd).toBe(warmCwd);
+    expect(typeof options?.onTiming).toBe("function");
+  });
+
+  test("a later configure retargets the existing host instead of creating another", async () => {
+    const w = await world();
+    await w.unit.configure(CFG);
+    const tunnel = local(w.unit, w.tunnels, "u1");
+    tunnel.push({ type: "req", id: "1", path: "/api/info" });
+    await until(tunnel, () => res(tunnel, "1") !== undefined, "res");
+
+    await w.unit.configure({ ...CFG, warmCwd: "/workspace/next" });
+    expect(w.host.active).toEqual(["/workspace/next"]);
+    expect(w.host.shutdowns).toBe(0);
+  });
+
+  test("onTiming is broadcast as a timing event to every local channel", async () => {
+    const host = new FakeHost();
+    let options: HostOptions | undefined;
+    const w = await world({
+      createHost: (given) => {
+        options = given;
+        return host;
+      },
+    });
+    await w.unit.configure(CFG);
+    const first = local(w.unit, w.tunnels, "u1");
+    first.push({ type: "req", id: "1", path: "/api/info" });
+    await until(first, () => res(first, "1") !== undefined, "res");
+    const second = local(w.unit, w.tunnels, "u2");
+
+    const timing = { id: "child-1", cwd: "/workspace", warm: true, incognito: false, spawnStart: 1_000 };
+    if (!options?.onTiming) throw new Error("createHost received no onTiming");
+    options.onTiming(timing);
+    const event = (tunnel: Tunnel) => tunnel.messages().find((m) => m.type === "event" && m.name === "timing");
+    expect(event(first)).toEqual({ type: "event", name: "timing", data: timing });
+    expect(event(second)).toEqual({ type: "event", name: "timing", data: timing });
+  });
 });
 
 describe("two windows of one desktop channel", () => {

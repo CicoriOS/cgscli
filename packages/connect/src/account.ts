@@ -234,6 +234,8 @@ function parseCapabilityEntry(
     ...(levels.length ? { thinking_levels: levels } : {}),
     ...(typeof cap.source === "string" && cap.source ? { source: cap.source } : {}),
     ...(contextWindow !== undefined ? { context_window: contextWindow } : {}),
+    ...(typeof cap.auto_compact_threshold === "number" && Number.isInteger(cap.auto_compact_threshold) && cap.auto_compact_threshold >= 1 && cap.auto_compact_threshold <= 100
+      ? { auto_compact_threshold: cap.auto_compact_threshold } : {}),
     ...(maxOutputTokens !== undefined ? { max_output_tokens: maxOutputTokens } : {}),
     ...(typeof cap.reasoning === "boolean" ? { reasoning: cap.reasoning } : {}),
   };

@@ -14,6 +14,7 @@ import {
   type Currency,
   type TokenManager,
 } from "../../account.ts";
+import type { ThirdPartyQuotaSnapshot } from "../../providers/third-party.ts";
 
 export const SYNC_INTERVAL_MS = 30 * 60_000;
 export const ACCOUNT_INTERVAL_MS = 5 * 60_000;
@@ -29,17 +30,23 @@ export interface AccountWalletSummary {
 
 /** `GET /api/account` and `invoke("account")`: the account as the desktop renders it, with no credential in it. */
 export interface AccountSnapshot {
-  displayName: string;
+  /** Absent for a quota-only snapshot: third-party quotas exist even when no CGS account is signed in. */
+  displayName?: string;
   email?: string;
   avatarUrl?: string;
   /** The service's website (the origin the account signed in to): where the account's profile page lives. */
-  siteUrl: string;
-  balance: string;
+  siteUrl?: string;
+  balance?: string;
   wallet?: AccountWalletSummary;
   /** The host could not refresh; this is the last value it has. */
-  stale: boolean;
+  stale?: boolean;
   /** Unix milliseconds. */
-  fetchedAt: number;
+  fetchedAt?: number;
+  /**
+   * Redacted third-party quota snapshots (ADR 0073 section 4). Only `providerId`, display metadata and percentages;
+   * no token, cookie or raw account header. Absent when no account has a usable window.
+   */
+  providerQuotas?: ThirdPartyQuotaSnapshot[];
 }
 
 /** The two periodic jobs of the poller; tests fire them by hand. */

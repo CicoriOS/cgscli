@@ -239,11 +239,15 @@ describe("the host answers get_history_page", () => {
     const { all } = sessionEntries();
     await call(host, id, link, { type: "set_entries", entries: all, leafId: all.at(-1)!.id });
     await call(host, id, link, { type: "get_history_page", id: "p1", bridgeSnapshot: true, turns: 2 });
-    const order = frames(link).filter((f) => f.type === "bridge_snapshot" || (f.type === "response" && f.id === "p1")).map((f) => f.type);
-    expect(order).toEqual(["bridge_snapshot", "response"]);
-    const first = frames(link).find((f) => f.id === "p1")!;
+    const p1Frames = frames(link);
+    const p1Response = p1Frames.findIndex((f) => f.type === "response" && f.id === "p1");
+    const p1Snapshot = p1Frames.reduce((last, f, index) => (f.type === "bridge_snapshot" && index < p1Response ? index : last), -1);
+    expect(p1Snapshot).toBeGreaterThanOrEqual(0);
+    const snapshots = p1Frames.filter((f) => f.type === "bridge_snapshot").length;
+    const first = p1Frames.find((f) => f.id === "p1")!;
     await call(host, id, link, { type: "get_history_page", id: "p2", bridgeSnapshot: true, turns: 2, before: first.data.before });
-    expect(frames(link).filter((f) => f.type === "bridge_snapshot").length).toBe(1);
+    // An older page is answered from the cached read: no second snapshot.
+    expect(frames(link).filter((f) => f.type === "bridge_snapshot").length).toBe(snapshots);
   });
 
   test("a viewer that does not control the conversation may read pages", async () => {

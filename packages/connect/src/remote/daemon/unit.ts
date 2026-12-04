@@ -1,6 +1,7 @@
 // One device's remote access inside the omp daemon (ADR 0025, 0036): the persistent switch and credentials, the outbound
 // relay link, the sessions behind it and the session host. Everything is injected so it runs and tests without omp.
 // The omp-facing shell is module.ts.
+import fs from "node:fs";
 import { createHost, type ChildStatus, type Host, type HostOptions, type HostResponse, type SocketHandlers, type Who } from "../host/index.ts";
 import { createTokenManager, readAccount, type TokenManager } from "../../account.ts";
 import { DeviceRelay, remoteApi, type RelayAccount, type RelayCallbacks } from "./relay.ts";
@@ -18,12 +19,32 @@ import {
   forgetCredentials,
   fromBase64,
   revokeBrowser,
+  UNKNOWN_CHILD_REASON,
   type PasswordVerifier,
 } from "../wire/index.ts";
 import { RemoteStateFile, lockDurationMs, type RemoteState } from "./store.ts";
+import type { InputModality, ModelCapability } from "../../contracts.ts";
+import {
+  CliProviderCommands,
+  ProviderService,
+  cliBase,
+  type OAuthStartResult,
+  type ProviderCommandPort,
+  type ProviderServiceEvent,
+  type ProvidersView,
+  type ThirdPartyQuotaSnapshot,
+} from "../../providers/third-party.ts";
 
 /** The daemon-facing shell passes the same `who` the host defines (ADR 0047). */
 export type { Who } from "../host/index.ts";
+
+/** Machine facts the provider backend needs before (or without) a CGS account: where omp stores third-party logins. */
+export interface ProviderConfigure {
+  agentDir: string;
+  /** The omp command whose CLI is reused for login, logout and usage. */
+  command: string[];
+  env: Record<string, string>;
+}
 
 /** What the omp process knows and the daemon must not guess: the account, the device and how to launch a session. */
 export interface Configure {
@@ -35,6 +56,8 @@ export interface Configure {
   /** The omp command for a session: `[cgs, "--mode", "rpc-ui"]`. */
   command: string[];
   env: Record<string, string>;
+  /** ADR 0065 §2: pre-warm this absolute workspace as soon as the unit is configured; absent keeps the host lazy. */
+  warmCwd?: string;
 }
 /** The parts of the live-terminal registry the unit uses. Tests inject a stub; `LiveRegistry` implements it. */
 export interface LiveSessions {
@@ -81,6 +104,10 @@ export interface UnitDeps {
   accountIntervalMs?: number;
   /** Test seam for gateway WebSocket connections opened by `infer:` channels. */
   gatewayWebSocket?: (url: string, init: SocketInit) => WebSocket;
+  /** Third-party provider commands: tests inject a fake; the default runs this cgs CLI so omp owns OAuth and storage. */
+  providerCommands?: ProviderCommandPort;
+  /** How often logged-in third-party quotas are probed; default 5 minutes (ADR 0073). */
+  providerQuotaIntervalMs?: number;
 }
 export function defaultDeps(file: string): UnitDeps {
   return {
@@ -129,6 +156,7 @@ export class RemoteUnit {
   readonly #deps: UnitDeps;
   readonly #file: RemoteStateFile;
   #cfg: Configure | null = null;
+  #providerCfg: ProviderConfigure | null = null;
   #link: Link | null = null;
   #host: Host | null = null;
   #refused: number | null = null;
@@ -140,6 +168,10 @@ export class RemoteUnit {
   readonly #infers = new Set<DaemonInferChannel>();
   readonly #gateways = new Map<string, { client: GatewayMuxClient; router: RouterImpl }>();
   #accountPoller: AccountPoller | null = null;
+  #providers: ProviderService | null = null;
+  #providerQuotas: ThirdPartyQuotaSnapshot[] = [];
+  #providerTimer: unknown = null;
+  #providerPolling: Promise<void> | null = null;
   constructor(deps: UnitDeps) {
     this.#deps = deps;
     this.#live = deps.live?.() ?? new LiveRegistry(() => this.#cfg?.deviceName ?? "this computer", { desktopHolds: (sessionPath) => this.#host?.desktopHolds(sessionPath) ?? false });
@@ -175,14 +207,35 @@ export class RemoteUnit {
         ? cfg.deviceId === this.#cfg.deviceId
         : this.#cfg.accessToken === cfg.accessToken);
     this.#cfg = cfg;
+    this.#providerCfg = { agentDir: cfg.agentDir, command: cfg.command, env: cfg.env };
+    // ADR 0065 §2: a configured warm workspace starts the standby now, not on the first desktop request.
+    if (cfg.warmCwd) {
+      if (this.#host) this.#host.setActiveWorkspace(cfg.warmCwd);
+      else this.#ensureHost();
+    }
     if (!sameIdentity) {
       this.#refused = null;
       this.#stopLink();
       // New credentials: the old poller's last value and revoked flag belong to the old account.
       this.#stopAccount();
+      this.#stopProviders();
+      this.#providerQuotas = [];
     }
     await this.#syncLink();
     this.#startAccount();
+    this.#startProviders();
+    return this.status();
+  }
+
+  /** Provider-only configuration: the desktop can manage third-party logins before a CGS account exists. */
+  async configureProviders(cfg: ProviderConfigure): Promise<UnitStatus> {
+    const same = this.#providerCfg !== null && this.#providerCfg.agentDir === cfg.agentDir && this.#providerCfg.command.join("\u0000") === cfg.command.join("\u0000");
+    this.#providerCfg = cfg;
+    if (!same) {
+      this.#stopProviders();
+      this.#providerQuotas = [];
+    }
+    this.#startProviders();
     return this.status();
   }
 
@@ -288,9 +341,44 @@ export class RemoteUnit {
     return { connections };
   }
 
-  /** The account the desktop shows; null when signed out (local-channel.md section 7). */
+  /** The account the desktop shows; null when signed out and no third-party quota exists (local-channel.md section 7). */
   account(): AccountSnapshot | null {
-    return this.#accountPoller?.snapshot() ?? null;
+    return withProviderQuotas(this.#accountPoller?.snapshot() ?? null, this.#providerQuotas);
+  }
+
+  // ---- third-party providers (ADR 0073): all work stays in this process's local CLI, never on the CGS gateway ----
+
+  async providersRead(): Promise<ProvidersView> {
+    return this.#providerService().read();
+  }
+
+  async providersOAuthStart(params: unknown): Promise<OAuthStartResult> {
+    return this.#providerService().startOAuth(providerParam(params, "providerId"));
+  }
+
+  providersOAuthSubmitInput(params: unknown): { accepted: true } {
+    return this.#providerService().submitOAuthInput(providerParam(params, "flowId"), providerParam(params, "value"));
+  }
+
+  providersOAuthCancel(params: unknown): { cancelled: true } {
+    return this.#providerService().cancelOAuth(providerParam(params, "flowId"));
+  }
+
+  async providersLogout(params: unknown): Promise<ProvidersView> {
+    return this.#providerService().logout(providerParam(params, "providerId"));
+  }
+
+  async providersSaveCustom(params: unknown): Promise<ProvidersView> {
+    return this.#providerService().saveCustom(objectParam(params).provider);
+  }
+
+  async providersRemoveCustom(params: unknown): Promise<ProvidersView> {
+    return this.#providerService().removeCustom(providerParam(params, "id"));
+  }
+
+  async providersRefreshQuotas(): Promise<{ quotas: ThirdPartyQuotaSnapshot[] }> {
+    const quotas = await this.#providerService().refreshQuotas();
+    return { quotas };
   }
 
   /** Signing out: stop polling and the children started with the old credential; the host is recreated on next use. */
@@ -302,6 +390,9 @@ export class RemoteUnit {
     this.#stopGateways();
     await this.#host?.shutdown();
     this.#host = null;
+    // Third-party accounts are independent of the CGS login: keep their last snapshots and let settings open a
+    // fresh provider service, but stop the background probe until a device is configured again.
+    this.#stopProviders();
     this.#broadcastAccount(null);
   }
 
@@ -323,6 +414,8 @@ export class RemoteUnit {
   async stop(): Promise<void> {
     this.#stopLink();
     this.#stopAccount();
+    this.#stopProviders();
+    this.#providerQuotas = [];
     for (const channel of [...this.#locals]) channel.shutdown();
     this.#stopGateways();
     // The registration is local (ADR 0047 section 6), so only the unit stopping ends it.
@@ -359,18 +452,33 @@ export class RemoteUnit {
   }
 
   /** The session host is created on first use: a device nobody connects to never spawns an omp child. */
+  #ensureHost(): Host {
+    if (this.#host) return this.#host;
+    const cfg = this.#cfg;
+    if (!cfg) throw new Error("not_configured");
+    this.#host = this.#deps.createHost({
+      agentDir: cfg.agentDir, device: cfg.deviceName, command: cfg.command, env: cfg.env,
+      ...(cfg.warmCwd ? { warmCwd: cfg.warmCwd } : {}),
+      // ADR 0065 §1: every desktop channel sees each child's marks as soon as the host reports them.
+      onTiming: (timing) => {
+        for (const channel of this.#locals) channel.event("timing", timing);
+      },
+      terminalHolds: (sessionPath) => this.#live.list().some((live) => {
+        if (live.sessionPath === sessionPath) return true;
+        if (!live.sessionPath) return false;
+        try { return fs.realpathSync(live.sessionPath) === sessionPath; } catch { return false; }
+      }),
+    });
+    return this.#host;
+  }
+
   #lazyHost(): Host {
-    const ensure = (): Host => {
-      if (this.#host) return this.#host;
-      const cfg = this.#cfg;
-      if (!cfg) throw new Error("not_configured");
-      this.#host = this.#deps.createHost({ agentDir: cfg.agentDir, device: cfg.deviceName, command: cfg.command, env: cfg.env });
-      return this.#host;
-    };
+    const pendingLive = new Map<string, symbol>();
     return {
       request: async (req, who) => {
         const url = new URL(req.path, "http://host.invalid");
         if (req.method === "GET" && url.pathname === "/api/account") return this.#accountResponse();
+        if (req.method === "GET" && url.pathname === "/api/capabilities") return this.#capabilitiesResponse(who, url);
         if (req.method === "POST" && url.pathname === "/api/children") {
           const body: unknown = req.body;
           const file = typeof body === "object" && body !== null && "sessionPath" in body ? body.sessionPath : undefined;
@@ -384,33 +492,65 @@ export class RemoteUnit {
             if (!(await this.#yieldToDesktop(sessionPath))) return { status: 504, body: { error: "terminal_did_not_exit" } };
           } else if (live) {
             // A session file a live terminal already runs is that terminal: the browser joins it, no second child spawns.
+            if (sessionPath && await this.#ensureHost().isArchived(sessionPath)) return { status: 404, body: { error: "session_not_found" } };
             return { status: 200, body: live };
           }
         }
-        const res = await ensure().request(req, who);
+        const res = await this.#ensureHost().request(req, who);
         if (req.method !== "GET" || url.pathname !== "/api/children") return res;
         const body: unknown = res.body;
         if (typeof body !== "object" || body === null || !("children" in body) || !Array.isArray(body.children)) return res;
-        const live = this.#live.list();
+        const terminals = this.#live.list();
+        const live = who?.kind === "desktop" ? terminals : (await Promise.all(terminals.map(async (child) =>
+          child.sessionPath && await this.#ensureHost().isArchived(child.sessionPath) ? undefined : child,
+        ))).filter((child) => child !== undefined);
         const liveFiles = new Set(live.map((c) => c.sessionPath));
         const children = (body.children as ChildStatus[]).filter((c) => c.sessionPath === undefined || !liveFiles.has(c.sessionPath));
         return { ...res, body: { ...body, children: [...children, ...live] } };
       },
       open: (cid, path, handlers, who) => {
-        if (who?.kind === "desktop" && liveChild(path) !== undefined) {
+        const id = liveChild(path);
+        if (id === undefined) {
+          this.#ensureHost().open(cid, path, handlers, who);
+          return;
+        }
+        if (who?.kind === "desktop") {
           // A desktop never joins a live terminal: it opens the session by its file so the terminal yields (ADR 0047).
           handlers.onClose(cid, USE_SESSION_PATH);
           return;
         }
-        if (!this.#live.open(cid, path, handlers)) ensure().open(cid, path, handlers, who);
+        const file = this.#live.list().find((child) => child.id === id)?.sessionPath;
+        if (!file) {
+          this.#live.open(cid, path, handlers);
+          return;
+        }
+        const token = Symbol();
+        pendingLive.set(cid, token);
+        const finish = (archived: boolean): void => {
+          if (pendingLive.get(cid) !== token) return;
+          pendingLive.delete(cid);
+          if (archived || this.#live.list().find((child) => child.id === id)?.sessionPath !== file) {
+            handlers.onClose(cid, UNKNOWN_CHILD_REASON);
+          } else {
+            this.#live.open(cid, path, handlers);
+          }
+        };
+        void this.#ensureHost().isArchived(file).then(finish, () => finish(true));
       },
       frame: (cid, text) => {
-        if (!this.#live.frame(cid, text)) ensure().frame(cid, text);
+        if (!this.#live.frame(cid, text)) this.#ensureHost().frame(cid, text);
       },
       close: (cid) => {
+        if (pendingLive.delete(cid)) return;
         if (!this.#live.close(cid)) this.#host?.close(cid);
       },
       desktopHolds: (sessionPath) => this.#host?.desktopHolds(sessionPath) ?? false,
+      isArchived: (sessionPath) => this.#ensureHost().isArchived(sessionPath),
+      // The host is created by the first request (or by configure's warmCwd); these must not create one just to
+      // retarget or refresh it.
+      setActiveWorkspace: (cwd) => this.#host?.setActiveWorkspace(cwd),
+      refreshWarm: () => this.#host?.refreshWarm(),
+      timing: (childId) => this.#host?.timing(childId),
       shutdown: async () => this.#host?.shutdown(),
     };
   }
@@ -418,6 +558,31 @@ export class RemoteUnit {
   #accountResponse(): HostResponse {
     const account = this.account();
     return account ? { status: 200, body: account } : { status: 404, body: { error: "not_signed_in" } };
+  }
+
+  /**
+   * Desktop-only, read-only model capabilities (ADR 0072): the signed-in account's cached `capabilities`, projected to
+   * the fields the desktop needs. Unknown fields are dropped and nothing is filled in locally (ADR 0056).
+   */
+  #capabilitiesResponse(who: Who | undefined, url: URL): HostResponse {
+    if (who?.kind !== "desktop") return { status: 403, body: { error: "desktop_only" } };
+    const cfg = this.#cfg;
+    const account = cfg ? readAccount(cfg.agentDir) : null;
+    if (!account) return { status: 404, body: { error: "not_signed_in" } };
+    const capabilities: Record<string, CapabilityProjection> = {};
+    for (const [id, raw] of Object.entries(account.capabilities)) {
+      const cap = projectCapability(raw);
+      if (cap) capabilities[id] = cap;
+    }
+    const model = url.searchParams.get("model");
+    if (model !== null) {
+      const capability = capabilities[model];
+      return capability
+        ? { status: 200, body: { model, capability } }
+        : { status: 404, body: { error: "capability_not_found" } };
+    }
+    if (Object.keys(capabilities).length === 0) return { status: 404, body: { error: "capability_not_found" } };
+    return { status: 200, body: { capabilities } };
   }
 
   /** Waits for the terminal running `sessionPath` to exit; false on timeout (ADR 0047 section 4: at most 5 s). */
@@ -531,7 +696,80 @@ export class RemoteUnit {
   }
 
   #broadcastAccount(snapshot: AccountSnapshot | null): void {
-    for (const channel of this.#locals) channel.event("account", snapshot);
+    const merged = withProviderQuotas(snapshot, this.#providerQuotas);
+    for (const channel of this.#locals) channel.event("account", merged);
+  }
+
+  #providerService(): ProviderService {
+    const cfg = this.#providerCfg;
+    if (!cfg) throw new Error("not_configured");
+    this.#providers ??= new ProviderService({
+      agentDir: cfg.agentDir,
+      commands:
+        this.#deps.providerCommands ??
+        new CliProviderCommands(cliBase(cfg.command), { cwd: cfg.agentDir, env: cfg.env }),
+      now: this.#deps.now,
+      onEvent: (event) => this.#providerEvent(event),
+    });
+    return this.#providers;
+  }
+
+  #providerEvent(event: ProviderServiceEvent): void {
+    if (event.type === "providerOAuth") {
+      for (const channel of this.#locals) channel.event("providerOAuth", event.data);
+      return;
+    }
+    if (event.type === "providerQuotas") {
+      this.#providerQuotas = event.data;
+      this.#broadcastAccount(this.#accountPoller?.snapshot() ?? null);
+      return;
+    }
+    // OAuth login/logout or a models.yml edit changed the local provider set: make the standby reload it.
+    // Running children keep their process; the next new session loads the new configuration (ADR 0073).
+    this.#host?.refreshWarm();
+    for (const channel of this.#locals) channel.event("providers", event.data);
+  }
+
+  #startProviders(): void {
+    if (!this.#providerCfg || this.#providerTimer !== null) return;
+    void this.#refreshProviderQuotas();
+    const interval = this.#deps.providerQuotaIntervalMs ?? 5 * 60_000;
+    const handler = (): void => void this.#refreshProviderQuotas();
+    if (this.#deps.timers) {
+      this.#providerTimer = this.#deps.timers.setInterval(handler, interval);
+    } else {
+      const timer = setInterval(handler, interval) as unknown as { unref?: () => void };
+      timer.unref?.();
+      this.#providerTimer = timer;
+    }
+  }
+
+  #refreshProviderQuotas(): Promise<void> {
+    if (this.#providerPolling) return this.#providerPolling;
+    const run = (async (): Promise<void> => {
+      try {
+        await this.#providerService().refreshQuotas();
+      } catch {
+        // No quota endpoint, no credentials or an offline machine: the last snapshot (if any) stays as it is.
+      }
+    })();
+    const polling = run.finally(() => {
+      this.#providerPolling = null;
+    });
+    this.#providerPolling = polling;
+    return polling;
+  }
+
+  /** Stops polling and any login child; the last quota snapshots stay unless the caller clears them. */
+  #stopProviders(): void {
+    if (this.#providerTimer !== null) {
+      if (this.#deps.timers) this.#deps.timers.clearInterval(this.#providerTimer);
+      else clearInterval(this.#providerTimer as ReturnType<typeof setInterval>);
+      this.#providerTimer = null;
+    }
+    this.#providers?.dispose();
+    this.#providers = null;
+    this.#providerPolling = null;
   }
 
   async #syncLink(): Promise<void> {
@@ -621,6 +859,42 @@ function liveChild(path: string): string | undefined {
 /** Host bodies travel as JSON (the same rule the relay path applies: undefined fields do not exist). */
 function jsonBody(body: unknown): unknown {
   return JSON.parse(JSON.stringify(body ?? null));
+}
+
+/** A quota-only snapshot still reaches the desktop/PWA when no CGS account is signed in (ADR 0073 section 4). */
+function withProviderQuotas(snapshot: AccountSnapshot | null, quotas: readonly ThirdPartyQuotaSnapshot[]): AccountSnapshot | null {
+  if (!snapshot) return quotas.length > 0 ? { providerQuotas: [...quotas] } : null;
+  if (quotas.length === 0) return snapshot;
+  return { ...snapshot, providerQuotas: [...quotas] };
+}
+
+interface CapabilityProjection {
+  input?: InputModality[];
+  context_window?: number;
+  auto_compact_threshold?: number;
+}
+
+const INPUT_MODALITIES: Record<string, true> = { text: true, image: true, audio: true, video: true, pdf: true };
+
+/** ADR 0072: expose only the fields the desktop consumes; anything absent or invalid stays absent (ADR 0056). */
+function projectCapability(value: ModelCapability): CapabilityProjection | null {
+  const input = Array.isArray(value.input) ? value.input.filter((modality) => typeof modality === "string" && Object.hasOwn(INPUT_MODALITIES, modality)) : [];
+  const context = value.context_window;
+  const threshold = value.auto_compact_threshold;
+  const out: CapabilityProjection = {
+    ...(input.length > 0 ? { input } : {}),
+    ...(typeof context === "number" && Number.isInteger(context) && context > 0 ? { context_window: context } : {}),
+    ...(typeof threshold === "number" && Number.isInteger(threshold) && threshold >= 1 && threshold <= 100 ? { auto_compact_threshold: threshold } : {}),
+  };
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function objectParam(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+}
+
+function providerParam(params: unknown, name: string): unknown {
+  return objectParam(params)[name];
 }
 
 /**

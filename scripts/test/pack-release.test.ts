@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
-import { bundleDependencies, setBundleVersion } from "../pack-release.ts";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { bundleDependencies, ENTRY_SHELLS, PREBUILT_ENTRIES, setBundleVersion, stageExtension } from "../pack-release.ts";
 
 const manifest = {
   version: "19.2.1",
@@ -45,4 +48,38 @@ test("release VERSION changes without changing stock workspace metadata", () => 
   expect(setBundleVersion(bundled, "19.2.1", "19.2.1-cgs.3"))
     .toBe('var $v="19.2.1",engines;var metadata={version:"19.2.1"};a=[],version="19.2.1-cgs.3",ua=`omp/${version}`;');
   expect(() => setBundleVersion(bundled, "19.2.2", "19.2.2-cgs.1")).toThrow("omp VERSION is not the expected 19.2.2");
+});
+
+test("release stages compiled entries behind stable TS shells", async () => {
+  const stage = await mkdtemp(path.join(os.tmpdir(), "cgs-pack-test-"));
+  try {
+    await stageExtension(stage);
+
+    // Every runtime entry is compiled beside its source, and the checkout's TS tree is not shipped.
+    for (const entry of PREBUILT_ENTRIES) {
+      expect(await Bun.file(path.join(stage, entry.replace(/\.ts$/, ".js"))).exists()).toBe(true);
+    }
+    expect(await Bun.file(path.join(stage, "packages/connect/src/remote/daemon/unit.ts")).exists()).toBe(false);
+    expect([...new Bun.Glob("**/*.ts").scanSync({ cwd: stage })].sort()).toEqual(Object.keys(ENTRY_SHELLS).sort());
+    for (const [file, text] of Object.entries(ENTRY_SHELLS)) {
+      expect(await Bun.file(path.join(stage, file)).text()).toBe(text);
+    }
+
+    expect([...new Bun.Glob("dist/cgs/*.js").scanSync({ cwd: stage })].length).toBeGreaterThan(0);
+    if (process.platform !== "win32") expect((await stat(path.join(stage, "scripts/cgs.ts"))).mode & 0o777).toBe(0o755);
+
+    // Relative `import.meta.url` lookups resolve at exactly the source depth.
+    const sidecar = await readFile(path.join(stage, "packages/connect/src/desktop/sidecar.js"), "utf8");
+    expect(sidecar).toContain('"../remote/daemon/module.ts"');
+    expect(sidecar).toContain('"../../../../package.json"');
+    const launcher = await readFile(path.join(stage, "scripts/release-launcher.js"), "utf8");
+    expect(launcher).toContain("import.meta.dir");
+    expect(launcher).toMatch(/from "\.\.\/dist\/cgs\/[^"]+\.js"/);
+
+    // The bundled yaml and @noble/* still ship their licenses.
+    expect(await Bun.file(path.join(stage, "vendor/yaml.LICENSE")).exists()).toBe(true);
+    expect(await Bun.file(path.join(stage, "vendor/-noble-hashes.LICENSE")).exists()).toBe(true);
+  } finally {
+    await rm(stage, { recursive: true, force: true });
+  }
 });

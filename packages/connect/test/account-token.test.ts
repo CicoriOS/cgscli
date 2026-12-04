@@ -11,6 +11,7 @@ import {
   fetchBootstrap,
   formatNanoAmount,
   getFreshAccount,
+  parseModelCapabilities,
   readAccount,
   refreshAccount,
   writeAccount,
@@ -24,6 +25,15 @@ const tmp = () => {
 };
 afterEach(() => {
   for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
+});
+
+test("automatic compaction declarations accept only integers in 1..100", () => {
+  const models = parseModelCapabilities(Object.fromEntries([1, 40, 100, 0, 101, 1.25, "40", true].map(
+    (auto_compact_threshold, i) => [i, { input: ["text"], auto_compact_threshold }],
+  )));
+  expect(Object.values(models ?? {}).map((cap) => cap.auto_compact_threshold)).toEqual(
+    [1, 40, 100, undefined, undefined, undefined, undefined, undefined],
+  );
 });
 
 test("formatNanoAmount converts *_nano values into display currency units", () => {

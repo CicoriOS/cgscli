@@ -16,6 +16,8 @@ export interface ChildStatus {
   level: string;
   unseen: boolean;
   controller?: { kind: "desktop" | "remote" | "terminal"; name: string; mine?: boolean };
+  incognito?: boolean;
+  fresh?: true;
 }
 
 export const FAKE_OMP = path.join(import.meta.dir, "fixtures", "fake-omp.ts");
