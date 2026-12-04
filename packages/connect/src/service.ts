@@ -27,10 +27,15 @@ export interface ConnectService {
   stop(): void;
 }
 
-/** cgsconnect as a library inside the omp process: provider traffic leaves through the router (direct first, relay tunnel on failure). */
-export function createConnect(o: RouterOptions & { tokenManager?: TokenManager }): ConnectService {
+/** cgsconnect as a library inside the omp process: provider traffic leaves through the router or injected gateway transport. */
+export function createConnect(o: RouterOptions & { tokenManager?: TokenManager; transport?: (req: Request) => Promise<Response> }): ConnectService {
   const router = createRouter(o);
-  const hub = createProviderHub({ router, deviceSeed: deviceSeed(o.dataDir), ...(o.tokenManager ? { tokenManager: o.tokenManager } : {}) });
+  const hub = createProviderHub({
+    router,
+    deviceSeed: deviceSeed(o.dataDir),
+    ...(o.tokenManager ? { tokenManager: o.tokenManager } : {}),
+    ...(o.transport ? { transport: o.transport } : {}),
+  });
   return {
     router,
     hub,

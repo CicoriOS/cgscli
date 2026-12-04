@@ -7,8 +7,9 @@ import { DeviceRelay, remoteApi, type RelayAccount, type RelayCallbacks } from "
 import { Sessions, type SessionsStatus } from "./sessions.ts";
 import { LIVE_PREFIX, LiveRegistry, type LiveTunnel } from "./live.ts";
 import { trafficFor } from "../../desktop/traffic.ts";
+import { createRouter, type RouterImpl, type SocketInit } from "../../router/index.ts";
+import { DaemonInferChannel, GatewayMuxClient, INFER_CHANNEL_PREFIX, type GatewayStatus, type IpcGatewayCtrl } from "../../gateway/index.ts";
 import { AccountPoller, type AccountFetch, type AccountSnapshot, type AccountTimers } from "./account.ts";
-import { RemoteStateFile, type RemoteState } from "./store.ts";
 import {
   addBrowser,
   changePassword,
@@ -19,7 +20,7 @@ import {
   revokeBrowser,
   type PasswordVerifier,
 } from "../wire/index.ts";
-import { lockDurationMs } from "./store.ts";
+import { RemoteStateFile, lockDurationMs, type RemoteState } from "./store.ts";
 
 /** The daemon-facing shell passes the same `who` the host defines (ADR 0047). */
 export type { Who } from "../host/index.ts";
@@ -78,6 +79,8 @@ export interface UnitDeps {
   timers?: AccountTimers;
   syncIntervalMs?: number;
   accountIntervalMs?: number;
+  /** Test seam for gateway WebSocket connections opened by `infer:` channels. */
+  gatewayWebSocket?: (url: string, init: SocketInit) => WebSocket;
 }
 export function defaultDeps(file: string): UnitDeps {
   return {
@@ -134,8 +137,9 @@ export class RemoteUnit {
   readonly #live: LiveSessions;
   /** The desktop channels of this unit: their streams live and die with them. */
   readonly #locals = new Set<LocalChannel>();
+  readonly #infers = new Set<DaemonInferChannel>();
+  readonly #gateways = new Map<string, { client: GatewayMuxClient; router: RouterImpl }>();
   #accountPoller: AccountPoller | null = null;
-
   constructor(deps: UnitDeps) {
     this.#deps = deps;
     this.#live = deps.live?.() ?? new LiveRegistry(() => this.#cfg?.deviceName ?? "this computer", { desktopHolds: (sessionPath) => this.#host?.desktopHolds(sessionPath) ?? false });
@@ -269,7 +273,19 @@ export class RemoteUnit {
 
   /** In-flight work: a unit with a signed-in browser is never idle-stopped. */
   busy(): boolean {
-    return this.#sessions.status().authenticated > 0;
+    if (this.#sessions.status().authenticated > 0) return true;
+    for (const gw of this.#gateways.values()) {
+      if (gw.client.activeRequestCount() > 0) return true;
+    }
+    return false;
+  }
+
+  gatewayStatus(): { connections: Array<{ key: string } & GatewayStatus> } {
+    const connections: Array<{ key: string } & GatewayStatus> = [];
+    for (const [key, gw] of this.#gateways) {
+      connections.push({ key, ...gw.client.status() });
+    }
+    return { connections };
   }
 
   /** The account the desktop shows; null when signed out (local-channel.md section 7). */
@@ -283,6 +299,7 @@ export class RemoteUnit {
     this.#refused = null;
     this.#stopLink();
     this.#stopAccount();
+    this.#stopGateways();
     await this.#host?.shutdown();
     this.#host = null;
     this.#broadcastAccount(null);
@@ -294,6 +311,7 @@ export class RemoteUnit {
    */
   attach(tunnel: LiveTunnel, channel: string | undefined): void {
     if (channel?.startsWith(LOCAL_PREFIX)) this.#attachLocal(tunnel, channel.slice(LOCAL_PREFIX.length));
+    else if (channel?.startsWith(INFER_CHANNEL_PREFIX)) this.#attachInfer(tunnel);
     else this.#live.attach(channel ?? "", tunnel);
   }
 
@@ -306,6 +324,7 @@ export class RemoteUnit {
     this.#stopLink();
     this.#stopAccount();
     for (const channel of [...this.#locals]) channel.shutdown();
+    this.#stopGateways();
     // The registration is local (ADR 0047 section 6), so only the unit stopping ends it.
     this.#live.closeAll();
     await this.#host?.shutdown();
@@ -433,6 +452,56 @@ export class RemoteUnit {
     });
     this.#locals.add(channel);
     channel.start();
+  }
+
+  #attachInfer(tunnel: LiveTunnel): void {
+    const channel = new DaemonInferChannel(
+      tunnel,
+      (hello) => this.#gatewayFor(hello),
+      () => {
+        this.#infers.delete(channel);
+      },
+    );
+    this.#infers.add(channel);
+    channel.start();
+  }
+
+  #gatewayFor(hello: Extract<IpcGatewayCtrl, { type: "ipc_hello" }>): GatewayMuxClient {
+    const key = JSON.stringify({ agentDir: hello.agentDir, upstream: hello.upstream });
+    const existing = this.#gateways.get(key);
+    if (existing) return existing.client;
+    const env = { ...process.env, ...(hello.env ?? {}) };
+    const router = createRouter({
+      upstream: hello.upstream,
+      ...(hello.cloudflare ? { cloudflare: hello.cloudflare } : {}),
+      ...(hello.dataDir ? { dataDir: hello.dataDir } : {}),
+      env,
+    });
+    const tokenManager = this.#deps.tokenManager ?? createTokenManager({
+      agentDir: hello.agentDir,
+      via: (r) => router.fetch(r),
+      env,
+    });
+    const client = new GatewayMuxClient({
+      upstream: hello.upstream,
+      ...(hello.cloudflare ? { cloudflare: hello.cloudflare } : {}),
+      ...(hello.dataDir ? { dataDir: hello.dataDir } : {}),
+      env,
+      tokenManager,
+      ...(this.#deps.gatewayWebSocket ? { webSocket: this.#deps.gatewayWebSocket } : {}),
+    });
+    this.#gateways.set(key, { client, router });
+    return client;
+  }
+
+  #stopGateways(): void {
+    for (const ch of [...this.#infers]) ch.shutdown();
+    this.#infers.clear();
+    for (const gw of this.#gateways.values()) {
+      gw.client.stop();
+      gw.router.stop();
+    }
+    this.#gateways.clear();
   }
 
   #startAccount(): void {

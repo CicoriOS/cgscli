@@ -49,7 +49,7 @@ export interface UnitStatus {
 }
 
 export interface TunnelPort {
-  send(data: string): boolean;
+  send(data: string | Uint8Array): boolean;
   start(onData: (chunk: Uint8Array) => void, onClose: (reason: string | null) => void): void;
   close(): void;
 }
@@ -147,6 +147,23 @@ async function openDaemonUnit(file: string): Promise<UnitPort> {
     call: <T>(method: string, params?: unknown) => client.call<T>("cgsconnect", method, params, { unit: opened.unit.id }),
     attach: (channel: string) => client.attach(opened.unit.id, channel),
   };
+}
+
+/** Opens a binary `infer:` tunnel to the shared `cgsconnect` daemon unit, or returns null when running on stock omp without P12. */
+export async function openDaemonInferTunnel(file: string, channel: string): Promise<TunnelPort | null> {
+  // Host-exported daemonClient only exists in patched cgs/omp builds (P12) and is absent in standalone extension tests.
+  const host = (await import("@oh-my-pi/pi-coding-agent").catch(() => ({}))) as { daemonClient?: () => Promise<DaemonClientLike> };
+  if (typeof host.daemonClient !== "function") return null;
+  const client = await host.daemonClient();
+  const opened = await client.open({
+    kind: "cgsconnect",
+    scope: { kind: "global" },
+    key: UNIT_KEY,
+    label: "CGS remote access",
+    lease: true,
+    params: { impl: here(), stateFile: file },
+  });
+  return client.attach(opened.unit.id, channel);
 }
 
 const MESSAGES: Record<string, string> = {

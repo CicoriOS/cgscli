@@ -13,4 +13,5 @@ export { startDaemon, type Daemon, type DaemonOptions } from "./daemon.ts";
 export * from "./router/index.ts";
 export * from "./providers/index.ts";
 export * from "./remote/index.ts";
+export * from "./gateway/index.ts";
 export * from "./service.ts";

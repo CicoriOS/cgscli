@@ -84,6 +84,8 @@ export async function open(stateDir: string, key: string, params: unknown): Prom
           return unit.account();
         case "unconfigure":
           return unit.unconfigure();
+        case "gatewayStatus":
+          return unit.gatewayStatus();
         default:
           throw new Error(`unknown cgsconnect method ${method}`);
       }

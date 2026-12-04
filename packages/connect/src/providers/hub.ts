@@ -19,6 +19,8 @@ export interface ProviderHubOptions {
   deviceSeed?: string;
   /** Cross-process token manager: ensures fresh `cgc_` Bearer token and refreshes once on `401`. */
   tokenManager?: TokenManager;
+  /** Optional inference transport override (e.g. daemon `/cgi/gateway/ws` MUX); defaults to `router.fetch`. */
+  transport?: (req: Request) => Promise<Response>;
 }
 
 export interface ProviderHubImpl extends ProviderHub {
@@ -125,7 +127,7 @@ export function createProviderHub(o: ProviderHubOptions): ProviderHubImpl {
         usedToken = activeToken;
         headers.set("Authorization", `Bearer ${activeToken}`);
       }
-      return o.router.fetch(
+      return (o.transport ?? o.router.fetch)(
         new Request(`http://local${rest}${u.search}`, {
           method: req.method,
           headers,

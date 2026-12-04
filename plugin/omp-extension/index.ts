@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -22,9 +23,12 @@ import { oauthLogin, type OAuthFlowMode } from "./login.ts";
 import {
   CGSCONNECT_ORIGIN,
   CHANNELS,
+  GatewayMuxClient,
   applyDefaultLayout,
   createConnect,
+  createDaemonGatewayTransport,
   resolveAgentDir,
+  type DaemonGatewayTransport,
   type LayoutResult,
   type ModelManifest,
   type ProviderHubImpl,
@@ -32,7 +36,7 @@ import {
 } from "@cgscli/connect";
 import { candidatesFrom, cloudflareFrom, logicalOrigin } from "./defaults.ts";
 import { createUsageProvider } from "./usage.ts";
-import { registerConnectCommand, type ConnectExtensionApi } from "./connect.ts";
+import { openDaemonInferTunnel, registerConnectCommand, remoteStateFile, type ConnectExtensionApi } from "./connect.ts";
 import { registerClaudeTools, type ClaudeToolsExtensionApi } from "./claude-tools.ts";
 import { registerCodexTaskReminder } from "./codex-task-reminder.ts";
 import { providerTransport } from "./provider-transport.ts";
@@ -421,11 +425,56 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
     via: (r) => routerFetch(r),
     env: process.env,
   });
+  const connectDir = path.join(home, "connect");
+  const upstream = candidatesFrom();
+  const cloudflare = cloudflareFrom();
+  let daemonGateway: DaemonGatewayTransport | null = null;
+  let fallbackMux: GatewayMuxClient | null = null;
+  let resolvedGateway: ((req: Request) => Promise<Response>) | null = null;
+  let resolvingGateway: Promise<(req: Request) => Promise<Response>> | null = null;
+
+  const gatewayTransport = async (req: Request): Promise<Response> => {
+    if (resolvedGateway) return resolvedGateway(req);
+    resolvingGateway ??= (async () => {
+      const probe = await openDaemonInferTunnel(remoteStateFile(agentDir), `infer:${randomUUID()}`);
+      if (probe) {
+        let firstTunnel: typeof probe | null = probe;
+        const bridge = createDaemonGatewayTransport({
+          agentDir,
+          dataDir: connectDir,
+          upstream,
+          cloudflare,
+          env: process.env,
+          openTunnel: async () => {
+            if (firstTunnel) {
+              const t = firstTunnel;
+              firstTunnel = null;
+              return t;
+            }
+            const reopened = await openDaemonInferTunnel(remoteStateFile(agentDir), `infer:${randomUUID()}`);
+            if (!reopened) throw new Error("cgsconnect daemon unit is unavailable");
+            return reopened;
+          },
+        });
+        daemonGateway = bridge;
+        return (resolvedGateway = (r) => bridge.fetch(r));
+      }
+      const mux = new GatewayMuxClient({ upstream, cloudflare, dataDir: connectDir, env: process.env, tokenManager });
+      fallbackMux = mux;
+      return (resolvedGateway = (r) => mux.fetch(r));
+    })().finally(() => {
+      resolvingGateway = null;
+    });
+    const fn = await resolvingGateway;
+    return fn(req);
+  };
+
   const connect = createConnect({
-    upstream: candidatesFrom(),
-    cloudflare: cloudflareFrom(),
-    dataDir: path.join(home, "connect"),
+    upstream,
+    cloudflare,
+    dataDir: connectDir,
     tokenManager,
+    transport: gatewayTransport,
   });
   routerFetch = (r) => connect.router.fetch(r);
 
@@ -484,6 +533,8 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
   process.once("exit", () => {
     clearInterval(timer);
     sharedSlotVault().clear();
+    daemonGateway?.close();
+    fallbackMux?.stop();
     connect.stop();
   });
 }
