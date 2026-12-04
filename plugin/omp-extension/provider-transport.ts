@@ -1,12 +1,12 @@
 import { CGSCONNECT_ORIGIN, CHANNEL_API, channelOfPath } from "@cgscli/connect";
 
-// omp's built-in client tools (including hidden built-ins), not Anthropic server tools.
-const BUILTINS: Record<string, true> = {
+// Client tools eligible for case/prefix normalization, not Anthropic server tools.
+const CLIENT_TOOLS: Record<string, true> = {
   read: true, security_scan: true, bash: true, edit: true, ast_grep: true, ast_edit: true, ask: true,
   debug: true, eval: true, github: true, glob: true, grep: true, find: true, lsp: true, checkpoint: true,
   rewind: true, context_notes: true, new_context: true, task: true, wait: true, todo: true,
   web_search: true, write: true, memory_edit: true, retain: true, recall: true, reflect: true,
-  learn: true, manage_skill: true, think: true, yield: true, goal: true,
+  learn: true, manage_skill: true, think: true, yield: true, goal: true, toolsearch: true,
 };
 
 type FetchFn = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -41,7 +41,7 @@ function toolNormalizer(request: unknown): ToolNormalizer | undefined {
     if (!declaration || typeof name !== "string") continue;
     exact.add(name);
     const key = fold(name);
-    if (!Object.hasOwn(BUILTINS, key)) continue;
+    if (!Object.hasOwn(CLIENT_TOOLS, key)) continue;
     // A conflicting declaration, including a server-side tool, makes the spelling ambiguous.
     const clientTool = declaration.type === undefined || declaration.type === "custom";
     candidates.set(key, candidates.has(key) || !clientTool ? null : name);

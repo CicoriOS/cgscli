@@ -1,0 +1,1758 @@
+From 1a0d40815aeb9df51edc61fef6f4eed352c8d231 Mon Sep 17 00:00:00 2001
+From: Creeper23456 <Creeper23456@outlook.com>
+Date: Fri, 4 Dec 2026 10:25:59 +0800
+Subject: [PATCH] P22: expose host seams for channel-specific agent tools and
+ task reminders
+
+Reason: Claude needs real, provider-scoped management tools and Codex needs outbound annotations at the admitted user task boundary (ADR 0063).
+Upstream: none (the bundled CGS extension owns channel policy; the host seams are local for now).
+Remove-when: upstream provides provider-scoped extension tools, session-scoped agent model settings, and outbound user task annotations.
+---
+ packages/agent/src/agent.ts                   |  38 +-
+ packages/agent/src/types.ts                   |   2 +
+ .../agent/test/tool-provider-scope.test.ts    |  92 +++++
+ .../src/extensibility/cgs-agent-tools-host.ts | 329 ++++++++++++++++
+ .../src/extensibility/extensions/runner.ts    |  12 +
+ .../src/extensibility/extensions/types.ts     |   4 +
+ .../src/extensibility/extensions/wrapper.ts   |   1 +
+ .../coding-agent/src/modes/agents-hub-deps.ts |  15 +-
+ packages/coding-agent/src/sdk.ts              |  16 +-
+ .../coding-agent/src/session/agent-session.ts |  17 +-
+ .../src/session/codex-task-reminder.ts        | 111 ++++++
+ .../src/task/agent-model-settings.ts          |  60 +++
+ .../agent-session-codex-task-reminder.test.ts | 356 ++++++++++++++++++
+ .../test/codex-task-reminder.test.ts          | 174 +++++++++
+ .../cgs-agent-tools-host.test.ts              | 204 ++++++++++
+ .../issue-5764-registertool-loadmode.test.ts  |  21 ++
+ 16 files changed, 1428 insertions(+), 24 deletions(-)
+ create mode 100644 packages/agent/test/tool-provider-scope.test.ts
+ create mode 100644 packages/coding-agent/src/extensibility/cgs-agent-tools-host.ts
+ create mode 100644 packages/coding-agent/src/session/codex-task-reminder.ts
+ create mode 100644 packages/coding-agent/src/task/agent-model-settings.ts
+ create mode 100644 packages/coding-agent/test/agent-session-codex-task-reminder.test.ts
+ create mode 100644 packages/coding-agent/test/codex-task-reminder.test.ts
+ create mode 100644 packages/coding-agent/test/extensibility/cgs-agent-tools-host.test.ts
+
+diff --git a/packages/agent/src/agent.ts b/packages/agent/src/agent.ts
+index 1f95b6e..1d1c846 100644
+--- a/packages/agent/src/agent.ts
++++ b/packages/agent/src/agent.ts
+@@ -108,6 +108,25 @@ function refreshToolChoiceForActiveTools(
+ 	return tools.some(tool => tool.name === toolName) ? toolChoice : undefined;
+ }
+ 
++/** Keep only tools whose provider scope admits `provider`; returns the original array when nothing changes. */
++function toolsForProvider(tools: AgentTool[], provider: string): AgentTool[] {
++	let first = -1;
++	for (let index = 0; index < tools.length; index++) {
++		const scope = tools[index]?.providerScope;
++		if (scope !== undefined && scope.length > 0 && !scope.includes(provider)) {
++			first = index;
++			break;
++		}
++	}
++	if (first < 0) return tools;
++	const kept = tools.slice(0, first);
++	for (let index = first + 1; index < tools.length; index++) {
++		const scope = tools[index]?.providerScope;
++		if (scope === undefined || scope.length === 0 || scope.includes(provider)) kept.push(tools[index]!);
++	}
++	return kept;
++}
++
+ export class AgentBusyError extends Error {
+ 	constructor(
+ 		message: string = "Agent is already processing. Use steer() or followUp() to queue messages, or wait for completion.",
+@@ -963,19 +982,20 @@ export class Agent {
+ 	}
+ 
+ 	#toolsForModel(model: Model): AgentTool[] {
+-		if (model.api !== "cursor-agent" || !this.#getCursorTools) return this.#state.tools;
+-		const cursorTools = this.#getCursorTools();
+-		if (cursorTools.length === 0) return this.#state.tools;
++		const base = toolsForProvider(this.#state.tools, model.provider);
++		if (model.api !== "cursor-agent" || !this.#getCursorTools) return base;
++		const cursorTools = toolsForProvider(this.#getCursorTools(), model.provider);
++		if (cursorTools.length === 0) return base;
+ 
+-		const names = new Set(this.#state.tools.map(tool => tool.name));
++		const names = new Set(base.map(tool => tool.name));
+ 		let merged: AgentTool[] | undefined;
+ 		for (const tool of cursorTools) {
+ 			if (names.has(tool.name)) continue;
+-			merged ??= this.#state.tools.slice();
++			merged ??= base.slice();
+ 			merged.push(tool);
+ 			names.add(tool.name);
+ 		}
+-		return merged ?? this.#state.tools;
++		return merged ?? base;
+ 	}
+ 
+ 	/**
+@@ -1006,7 +1026,9 @@ export class Agent {
+ 			pruneDescriptions: this.#pruneToolDescriptions,
+ 		};
+ 		const tools = ownedDialect ? [] : (normalizeTools(this.#toolsForModel(model), toolOptions) ?? []);
+-		const standby = ownedDialect ? undefined : normalizeTools(this.#standbyTools, toolOptions);
++		const standby = ownedDialect
++			? undefined
++			: normalizeTools(toolsForProvider(this.#standbyTools, model.provider), toolOptions);
+ 		let context: Context = { systemPrompt, messages, tools };
+ 		// Side requests reuse the main loop's sent definitions without recording their own; attached before the
+ 		// transform too, so a request-size clamp in it measures them.
+@@ -2100,7 +2122,7 @@ export class Agent {
+ 				context.systemPrompt = this.#state.systemPrompt;
+ 				this.#onModelCallSystemPrompt?.(context.systemPrompt);
+ 				context.tools = this.#toolsForModel(this.#state.model ?? model);
+-				context.standbyTools = this.#standbyTools;
++				context.standbyTools = toolsForProvider(this.#standbyTools, this.#state.model?.provider ?? model.provider);
+ 			},
+ 			beforeModelCall:
+ 				this.#beforeModelCall || this.#additionalBeforeModelCalls.size > 0
+diff --git a/packages/agent/src/types.ts b/packages/agent/src/types.ts
+index 77912ee..7bcbcc4 100644
+--- a/packages/agent/src/types.ts
++++ b/packages/agent/src/types.ts
+@@ -1204,6 +1204,8 @@ export interface AgentTool<
+ 	deferrable?: boolean;
+ 	/** How an enabled tool is presented. See {@link ToolLoadMode}. Omitted is treated as `"essential"` for built-ins; custom-tool adapters normalize omission to `"discoverable"`. */
+ 	loadMode?: ToolLoadMode;
++	/** Provider ids whose requests may declare this tool; omitted or empty means every provider. */
++	providerScope?: readonly string[];
+ 	/** Short one-line summary used for tool discovery indexes. */
+ 	summary?: string;
+ 	/**
+diff --git a/packages/agent/test/tool-provider-scope.test.ts b/packages/agent/test/tool-provider-scope.test.ts
+new file mode 100644
+index 0000000..9926011
+--- /dev/null
++++ b/packages/agent/test/tool-provider-scope.test.ts
+@@ -0,0 +1,92 @@
++import { describe, expect, it } from "bun:test";
++import { type } from "@oh-my-pi/omptype";
++import type { AssistantMessage } from "@oh-my-pi/pi-ai";
++import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
++import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
++import { Agent } from "../src/agent";
++import type { AgentTool } from "../src/types";
++
++function message(text: string): AssistantMessage {
++	return {
++		role: "assistant",
++		content: [{ type: "text", text }],
++		api: "mock",
++		provider: "mock",
++		model: "mock",
++		usage: {
++			input: 0,
++			output: 0,
++			cacheRead: 0,
++			cacheWrite: 0,
++			totalTokens: 0,
++			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
++		},
++		stopReason: "stop",
++		timestamp: Date.now(),
++	};
++}
++
++function tool(name: string, providerScope?: readonly string[]): AgentTool {
++	return {
++		name,
++		label: name,
++		description: name,
++		parameters: type({}) as unknown as AgentTool["parameters"],
++		...(providerScope ? { providerScope } : {}),
++		execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
++	};
++}
++
++function agentFor(model: ReturnType<typeof createMockModel>, tools: AgentTool[], captured: string[][]) {
++	return new Agent({
++		initialState: { model, systemPrompt: ["system"], tools },
++		streamFn: (_model, context) => {
++			captured.push(context.tools?.map(entry => entry.name) ?? []);
++			const stream = new AssistantMessageEventStream();
++			queueMicrotask(() => {
++				const final = message("ok");
++				stream.push({ type: "text_delta", contentIndex: 0, delta: "ok", partial: final });
++				stream.push({ type: "done", reason: "stop", message: final });
++			});
++			return stream;
++		},
++	});
++}
++
++describe("Agent provider-scoped tools", () => {
++	it("omits a scoped tool from requests to other providers and keeps it for its own", async () => {
++		const scoped = tool("claude_only", ["cgs-claude"]);
++		const always = tool("always");
++		const otherModel = createMockModel({ id: "other", provider: "other", responses: [] });
++		const claudeModel = createMockModel({ id: "claude", provider: "cgs-claude", responses: [] });
++
++		const otherNames: string[][] = [];
++		await agentFor(otherModel, [scoped, always], otherNames).prompt("Q?");
++		expect(otherNames[0]).toEqual(["always"]);
++
++		const claudeNames: string[][] = [];
++		await agentFor(claudeModel, [scoped, always], claudeNames).prompt("Q?");
++		expect(claudeNames[0]).toEqual(["claude_only", "always"]);
++	});
++
++	it("applies the same scope to side requests", async () => {
++		const scoped = tool("claude_only", ["cgs-claude"]);
++		const always = tool("always");
++		const other = new Agent({
++			initialState: {
++				model: createMockModel({ id: "other", provider: "other", responses: [] }),
++				systemPrompt: ["system"],
++				tools: [scoped, always],
++			},
++		});
++		const context = await other.buildSideRequestContext([
++			{ role: "user", content: [{ type: "text", text: "Q?" }], timestamp: Date.now() },
++		]);
++		expect(context.tools?.map(entry => entry.name)).toEqual(["always"]);
++	});
++
++	it("does not let an empty scope exclude a tool", () => {
++		const unscoped: AgentTool = tool("empty_scope", []);
++		expect(unscoped.providerScope).toEqual([]);
++	});
++});
+diff --git a/packages/coding-agent/src/extensibility/cgs-agent-tools-host.ts b/packages/coding-agent/src/extensibility/cgs-agent-tools-host.ts
+new file mode 100644
+index 0000000..91b9f4e
+--- /dev/null
++++ b/packages/coding-agent/src/extensibility/cgs-agent-tools-host.ts
+@@ -0,0 +1,329 @@
++/**
++ * Narrow host surface for the bundled CGS extension's Claude tool discovery.
++ *
++ * The extension is staged outside the omp package and cannot import runtime
++ * sources. Its extension context carries a host bound to the runner. The host only
++ * exposes what subagent management needs: role model configuration (through the
++ * Agent Hub's exact resolver/setter), per-spawn approval data (through the same
++ * task `model` policy), and the model each registered subagent actually used.
++ */
++import type { Api, Model } from "@oh-my-pi/pi-ai";
++import {
++	formatModelStringWithRouting,
++	getModelMatchPreferences,
++	resolveAgentModelPatterns,
++	resolveModelOverride,
++} from "../config/model-resolver";
++import type { ModelRegistry } from "../config/model-registry";
++import type { Settings } from "../config/settings";
++import { AgentRegistry } from "../registry/agent-registry";
++import type { AgentSessionHandle } from "../session/agent-session-handle";
++import { writeAgentModelOverride, type AgentModelWriteScope } from "../task/agent-model-settings";
++import { discoverAgents } from "../task/discovery";
++import {
++	assertPerCallModelApproved,
++	getPerCallModelAdvertisement,
++	PerCallModelError,
++	type PerCallModelGrants,
++} from "../task/model-approval";
++import { cfgTaskAgentModelOverrides, cfgTaskDisabledAgents, perCallModelEnabled } from "../task/settings";
++import { invalidModelSelectorReason } from "../task/structured-subagent";
++import type { AgentDefinition } from "../task/types";
++
++type CgsRegistry = Pick<ModelRegistry, "getAvailable" | "getAll">;
++
++export interface CgsAgentRoleInfo {
++	name: string;
++	description: string;
++	source: AgentDefinition["source"];
++	disabled: boolean;
++	/** Selector currently configured for this session (override, else frontmatter), joined for display. */
++	configuredSelector: string | null;
++	/** Exact source of {@link configuredSelector}; never inferred from a whole-map layer. */
++	configuredSource: "task.agentModelOverrides" | "agent-frontmatter" | "inherited";
++	/** Agent frontmatter selectors, when any. */
++	agentSelectors: string[];
++	/** Selectors the next spawn would try, in order (Agent Hub's effective resolution). */
++	effectiveSelectors: string[];
++}
++
++export interface CgsAgentRunInfo {
++	id: string;
++	agent: string;
++	/** Registry status: running, idle, parked, or aborted. */
++	status: string;
++	/** running while the ref is actively running; completed for every settled/idle ref. */
++	phase: "running" | "completed";
++	/** Model the run actually used, from the live session or its transcript summary. */
++	model: string | null;
++	modelSource: "live" | "history" | "none";
++	modelIsFallback: boolean;
++	modelRole?: string;
++	parentId?: string;
++}
++
++export interface CgsAvailableModel {
++	selector: string;
++	provider: string;
++	id: string;
++	name: string;
++}
++
++export interface CgsPerSpawnSelectors {
++	roles: { role: string; selectors: string[] }[];
++	allowlist: string[];
++	/** Union of role selectors the configuration grants for a per-call task model. */
++	selectors: string[];
++	parentModelWithheld: boolean;
++}
++
++export interface CgsSpawnModelCheck {
++	approved: boolean;
++	selector: string;
++	model?: string;
++	reason?: string;
++}
++
++export interface CgsSetRoleModelInput {
++	agent: string;
++	selector?: string | null;
++	scope: AgentModelWriteScope;
++}
++
++export interface CgsSetRoleModelResult {
++	agent: string;
++	scope: AgentModelWriteScope;
++	selector: string | null;
++	configuredSource: "task.agentModelOverrides" | "agent-frontmatter" | "inherited";
++	effectiveSelectors: string[];
++}
++
++export interface CgsAgentToolsHost {
++	listRoles(): Promise<CgsAgentRoleInfo[]>;
++	listRuns(): CgsAgentRunInfo[];
++	listModels(): CgsAvailableModel[];
++	perSpawnSelectors(): CgsPerSpawnSelectors | null;
++	checkSpawnModel(agent: string, selector: string): Promise<CgsSpawnModelCheck>;
++	setRoleModel(input: CgsSetRoleModelInput): Promise<CgsSetRoleModelResult>;
++}
++
++export interface CgsAgentToolsHostOptions {
++	getSession?: () => Pick<AgentSessionHandle, "instanceKey" | "effectiveExtensionRoots"> | undefined;
++	getCwd: () => string;
++	settings?: Settings;
++	modelRegistry: CgsRegistry;
++	getModel: () => Model | undefined;
++	/** Test seam; production discovers the same roles the task tool sees. */
++	loadAgents?: () => Promise<AgentDefinition[]>;
++}
++
++function joinSelectors(value: string | string[] | undefined): string[] {
++	if (Array.isArray(value)) return value.map(entry => entry.trim()).filter(Boolean);
++	return typeof value === "string" && value.trim() ? [value.trim()] : [];
++}
++
++function currentModelPattern(model: Model | undefined): string | undefined {
++	return model ? formatModelStringWithRouting(model) : undefined;
++}
++
++function configuredSource(
++	hasOverride: boolean,
++	agentSelectors: readonly string[],
++): "task.agentModelOverrides" | "agent-frontmatter" | "inherited" {
++	if (hasOverride) return "task.agentModelOverrides";
++	return agentSelectors.length > 0 ? "agent-frontmatter" : "inherited";
++}
++
++/**
++ * Build a host for one session runner. Reads are live: settings, the model
++ * registry, and the agent registry are consulted on every call.
++ */
++export function createCgsAgentToolsHost(options: CgsAgentToolsHostOptions): CgsAgentToolsHost {
++	const { getSession, getCwd, settings, modelRegistry } = options;
++	const loadAgents =
++		options.loadAgents ??
++		(async () => (await discoverAgents(getCwd(), undefined, getSession?.()?.effectiveExtensionRoots)).agents);
++	const requireSettings = (): Settings => {
++		if (!settings) throw new Error("Settings are unavailable for this session.");
++		return settings;
++	};
++	const activeModelPattern = (): string | undefined => currentModelPattern(options.getModel());
++	const availableChatModels = (): Model<Api>[] => modelRegistry.getAvailable("chat");
++
++	const effectiveSelectors = (agent: AgentDefinition, liveSettings: Settings): string[] => {
++		const overrides = cfgTaskAgentModelOverrides.get(liveSettings);
++		return resolveAgentModelPatterns({
++			settings: liveSettings,
++			settingsOverride: Object.hasOwn(overrides, agent.name) ? overrides[agent.name] : undefined,
++			agentModel: agent.model,
++			activeModelPattern: activeModelPattern(),
++			fallbackModelPattern: liveSettings.getModelRole("default")?.trim() || undefined,
++		});
++	};
++
++	const findRole = async (name: string): Promise<AgentDefinition> => {
++		const agents = await loadAgents();
++		const agent = agents.find(candidate => candidate.name === name);
++		if (!agent) {
++			const known = agents.map(candidate => candidate.name).sort();
++			throw new Error(
++				known.length > 0
++					? `Unknown subagent role "${name}". Known roles: ${known.join(", ")}.`
++					: `Unknown subagent role "${name}"; no roles are available in this session.`,
++			);
++		}
++		return agent;
++	};
++
++	return {
++		async listRoles() {
++			const liveSettings = requireSettings();
++			const agents = [...(await loadAgents())].sort((a, b) => a.name.localeCompare(b.name));
++			const overrides = cfgTaskAgentModelOverrides.get(liveSettings);
++			const disabled = new Set(cfgTaskDisabledAgents.get(liveSettings));
++			return agents.map(agent => {
++				const hasOverride = Object.hasOwn(overrides, agent.name);
++				const overrideSelectors = joinSelectors(overrides[agent.name]);
++				const agentSelectors = joinSelectors(agent.model);
++				return {
++					name: agent.name,
++					description: agent.description,
++					source: agent.source,
++					disabled: disabled.has(agent.name),
++					configuredSelector:
++						overrideSelectors.length > 0
++							? overrideSelectors.join(",")
++							: agentSelectors.length > 0
++								? agentSelectors.join(",")
++								: null,
++					configuredSource: configuredSource(hasOverride, agentSelectors),
++					agentSelectors,
++					effectiveSelectors: effectiveSelectors(agent, liveSettings),
++				};
++			});
++		},
++		listRuns() {
++			const parentSessionKey = getSession?.()?.instanceKey;
++			if (!parentSessionKey) return [];
++			const refs = AgentRegistry.global()
++				.list()
++				.filter(ref => ref.kind === "sub" && ref.parentSessionKey === parentSessionKey);
++			refs.sort((a, b) => a.id.localeCompare(b.id));
++			return refs.map(ref => {
++				// `ref.session.model` is the session's configuration; only a model that actually
++				// served a request (`servingModel`) or a transcript summary is observed.
++				const serving = ref.session?.servingModel;
++				const liveModel = serving?.selector;
++				const model = liveModel ?? ref.history?.resolvedModel ?? null;
++				return {
++					id: ref.id,
++					agent: ref.history?.agent ?? ref.displayName,
++					status: ref.status,
++					phase: ref.status === "running" ? "running" : "completed",
++					model,
++					modelSource: liveModel ? "live" : ref.history?.resolvedModel ? "history" : "none",
++					modelIsFallback: serving ? serving.isFallback : (ref.history?.resolvedModelIsFallback ?? false),
++					modelRole: ref.history?.modelRole,
++					parentId: ref.parentId,
++				};
++			});
++		},
++		listModels() {
++			const seen = new Set<string>();
++			const models: CgsAvailableModel[] = [];
++			for (const model of availableChatModels()) {
++				const selector = formatModelStringWithRouting(model);
++				if (seen.has(selector)) continue;
++				seen.add(selector);
++				models.push({ selector, provider: model.provider, id: model.id, name: model.name });
++			}
++			return models;
++		},
++		perSpawnSelectors() {
++			if (!settings || !perCallModelEnabled(settings, "task")) return null;
++			const advertisement = getPerCallModelAdvertisement(settings, options.getModel(), modelRegistry);
++			const roles = advertisement.roles.map(role => ({ role: role.role, selectors: [...role.patterns] }));
++			return {
++				roles,
++				allowlist: [...advertisement.allowlist],
++				selectors: [...new Set(roles.flatMap(role => role.selectors))],
++				parentModelWithheld: advertisement.parentModelWithheld,
++			};
++		},
++		async checkSpawnModel(agentName, selector) {
++			const liveSettings = requireSettings();
++			const agent = await findRole(agentName.trim());
++			const normalized = selector.trim();
++			const invalid = invalidModelSelectorReason(normalized, "The selector", {
++				settings: liveSettings,
++				invocationKind: "task",
++			});
++			if (invalid) return { approved: false, selector: normalized, reason: invalid };
++			const model = resolveModelOverride([normalized], { getAvailable: availableChatModels }, liveSettings, {
++				exactOnly: true,
++			}).model;
++			if (!model) {
++				return {
++					approved: false,
++					selector: normalized,
++					reason: `No available chat model matches "${normalized}". Use one exact provider/model-id selector, optionally followed by a supported :level.`,
++				};
++			}
++			const grants: PerCallModelGrants = {
++				settings: liveSettings,
++				agentName: agent.name,
++				agentModel: agent.model,
++				agentSource: agent.source,
++				parentModelPattern: activeModelPattern(),
++				matchPreferences: structuredClone(getModelMatchPreferences(liveSettings.grantAuthority())),
++			};
++			try {
++				assertPerCallModelApproved(model, grants, modelRegistry);
++			} catch (error) {
++				if (error instanceof PerCallModelError) {
++					return {
++						approved: false,
++						selector: normalized,
++						model: formatModelStringWithRouting(model),
++						reason: error.message,
++					};
++				}
++				throw error;
++			}
++			return { approved: true, selector: normalized, model: formatModelStringWithRouting(model) };
++		},
++		async setRoleModel(input) {
++			const liveSettings = requireSettings();
++			if (input.scope !== "session" && input.scope !== "default") {
++				throw new Error('`scope` must be "session" or "default".');
++			}
++			const agent = await findRole(input.agent.trim());
++			const selector = input.selector?.trim() || undefined;
++			if (selector !== undefined) {
++				if (selector.startsWith("@") || /[*?[\]{}]/.test(selector) || /\s/.test(selector)) {
++					throw new Error(
++						`"${selector}" is not an exact model selector. Use one available provider/model-id, optionally followed by :level.`,
++					);
++				}
++				const resolved = resolveModelOverride([selector], { getAvailable: availableChatModels }, liveSettings, {
++					exactOnly: true,
++				}).model;
++				if (!resolved) {
++					throw new Error(
++						`"${selector}" is not an available exact chat model selector. Use one of this session's available provider/model-id values.`,
++					);
++				}
++			}
++			writeAgentModelOverride(liveSettings, agent.name, selector, input.scope);
++			const overrides = cfgTaskAgentModelOverrides.get(liveSettings);
++			const hasOverride = Object.hasOwn(overrides, agent.name);
++			return {
++				agent: agent.name,
++				scope: input.scope,
++				selector: selector ?? null,
++				configuredSource: configuredSource(hasOverride, joinSelectors(agent.model)),
++				effectiveSelectors: effectiveSelectors(agent, liveSettings),
++			};
++		},
++	};
++}
+diff --git a/packages/coding-agent/src/extensibility/extensions/runner.ts b/packages/coding-agent/src/extensibility/extensions/runner.ts
+index f1dc594..1bef1ec 100644
+--- a/packages/coding-agent/src/extensibility/extensions/runner.ts
++++ b/packages/coding-agent/src/extensibility/extensions/runner.ts
+@@ -55,6 +55,7 @@ import { sanitizeDisplayLine } from "../inventory/display-text";
+ import type { TodoPhase } from "../../tools/details/todo";
+ import { extensionLinkClicksAvailable } from "./link-clicks";
+ import { CGS_TOOL_TIMEOUT_PAUSE_HOOK } from "../cgs-safeguard-hooks";
++import { createCgsAgentToolsHost, type CgsAgentToolsHost, type CgsAgentToolsHostOptions } from "../cgs-agent-tools-host";
+ import {
+ 	notifyTranscriptPresentersChanged,
+ 	readTranscriptPresentation,
+@@ -913,6 +914,8 @@ export class ExtensionRunner {
+ 		)) as AgentToolResult<TDetails>;
+ 	}
+ 
++	readonly #cgsAgentTools: CgsAgentToolsHost;
++
+ 	constructor(
+ 		private readonly extensions: Extension[],
+ 		private readonly runtime: ExtensionRuntime,
+@@ -928,11 +931,19 @@ export class ExtensionRunner {
+ 		private readonly agent: ExtensionAgentIdentity = TOP_LEVEL_AGENT,
+ 		/** Builds `ctx.annotations`; supplied by the host that wires the bundled `/annotate` command. */
+ 		createAnnotations?: ExtensionAnnotationsFactory,
++		getAgentSession?: CgsAgentToolsHostOptions["getSession"],
+ 	) {
+ 		this.#uiContext = noOpUIContext;
+ 		this.#getMemoryFn = getMemory;
+ 		this.#createAnnotations = createAnnotations;
+ 		this.#getAsyncJobSnapshotFn = getAsyncJobSnapshot ?? (() => null);
++		this.#cgsAgentTools = createCgsAgentToolsHost({
++			getSession: getAgentSession,
++			getCwd: () => this.cwd,
++			settings,
++			modelRegistry,
++			getModel: () => this.#getModel(),
++		});
+ 		this.runtime.getShortcutConflict = (shortcut, extensionPath) => this.getShortcutConflict(shortcut, extensionPath);
+ 	}
+ 
+@@ -2000,6 +2011,7 @@ export class ExtensionRunner {
+ 				return getModel();
+ 			},
+ 			models: createExtensionModelQuery(this.modelRegistry, this.settings, getModel),
++			cgsAgentTools: agent === this.agent ? this.#cgsAgentTools : undefined,
+ 			isIdle: () => this.#isIdleFn(),
+ 			abort: () => this.#abortFn(),
+ 			hasPendingMessages: () => this.#hasPendingMessagesFn(),
+diff --git a/packages/coding-agent/src/extensibility/extensions/types.ts b/packages/coding-agent/src/extensibility/extensions/types.ts
+index ddb7b7b..16c908e 100644
+--- a/packages/coding-agent/src/extensibility/extensions/types.ts
++++ b/packages/coding-agent/src/extensibility/extensions/types.ts
+@@ -847,6 +847,8 @@ export interface ExtensionContext {
+ 	model: Model | undefined;
+ 	/** Read-only model query facade: list / current / resolve / family. */
+ 	models: ExtensionModelQuery;
++	/** Session-scoped agent model settings and observed subagent models for the bundled CGS extension. */
++	cgsAgentTools?: import("../cgs-agent-tools-host").CgsAgentToolsHost;
+ 	/** Whether the agent is idle (not streaming) */
+ 	isIdle(): boolean;
+ 	/** Abort the current agent operation */
+@@ -1065,6 +1067,8 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
+ 	defaultInactive?: boolean;
+ 	/** How this tool is presented when enabled. See {@link ToolLoadMode}. Extension tools default to `"discoverable"`; set `"essential"` to stay top-level. */
+ 	loadMode?: ToolLoadMode;
++	/** Provider ids whose requests may declare this tool; omitted or empty means every provider. */
++	providerScope?: readonly string[];
+ 	/** If true, tool may stage deferred changes that require explicit resolve/discard. */
+ 	deferrable?: boolean;
+ 	/** Whether this tool can read `skill://` instruction content. */
+diff --git a/packages/coding-agent/src/extensibility/extensions/wrapper.ts b/packages/coding-agent/src/extensibility/extensions/wrapper.ts
+index a6c495d..441b4d3 100644
+--- a/packages/coding-agent/src/extensibility/extensions/wrapper.ts
++++ b/packages/coding-agent/src/extensibility/extensions/wrapper.ts
+@@ -79,6 +79,7 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
+ 	declare parameters: any;
+ 	declare label: string;
+ 	declare strict: boolean;
++	declare providerScope?: readonly string[];
+ 
+ 	renderCall?: (args: any, options: any, theme: any) => any;
+ 	renderResult?: (result: any, options: any, theme: any, args?: any) => any;
+diff --git a/packages/coding-agent/src/modes/agents-hub-deps.ts b/packages/coding-agent/src/modes/agents-hub-deps.ts
+index 42a2c8f..e17dd72 100644
+--- a/packages/coding-agent/src/modes/agents-hub-deps.ts
++++ b/packages/coding-agent/src/modes/agents-hub-deps.ts
+@@ -20,6 +20,7 @@ import agentCreationArchitectPrompt from "../prompts/system/agent-creation-archi
+ import agentCreationUserPrompt from "../prompts/system/agent-creation-user.md" with { type: "text" };
+ import { createAgentSession } from "../sdk";
+ import { refreshAgentDiscovery } from "../task";
++import { writeAgentModelOverride } from "../task/agent-model-settings";
+ import { discoverAgents } from "../task/discovery";
+ import { resolveAgentPrewalkDefault } from "../task/prewalk";
+ import { createModelBrowserSource } from "./model-browser-source";
+@@ -125,18 +126,8 @@ export function createAgentsHubDeps(
+ 				setting.setEntry(settings, name, value);
+ 				return;
+ 			}
+-			// A session-only pick (Alt+P) is a runtime override of the whole map and would mask this
+-			// saved entry. Drop the override for `name` only; other agents keep their session picks.
+-			const active = cfgTaskAgentModelOverrides.get(settings);
+-			cfgTaskAgentModelOverrides.setEntry(settings, name, value);
+-			cfgTaskAgentModelOverrides.clearOverride(settings);
+-			const persisted = cfgTaskAgentModelOverrides.get(settings);
+-			const sessionPicks = Object.entries(active).filter(
+-				([agent, pick]) => agent !== name && JSON.stringify(pick) !== JSON.stringify(persisted[agent]),
+-			);
+-			if (sessionPicks.length > 0) {
+-				cfgTaskAgentModelOverrides.override(settings, { ...persisted, ...Object.fromEntries(sessionPicks) });
+-			}
++			// Same write as the extension's model tool: one persistent entry, other session picks kept.
++			writeAgentModelOverride(settings, name, value, "default");
+ 		},
+ 		generateAgent: async (description, onText) => {
+ 			await modelRegistry.refresh();
+diff --git a/packages/coding-agent/src/sdk.ts b/packages/coding-agent/src/sdk.ts
+index 671e8f4..a6312d6 100644
+--- a/packages/coding-agent/src/sdk.ts
++++ b/packages/coding-agent/src/sdk.ts
+@@ -218,6 +218,7 @@ import {
+ 	discoverSessionAuthStorage as discoverAuthStorage,
+ } from "./session/auth-broker-config";
+ import type { AuthStorage } from "./session/auth-storage";
++import { withTaskReminderTransform } from "./session/codex-task-reminder";
+ import { CostCapError, type CostGateApi, guardStreamFn } from "./session/cost-gate";
+ import {
+ 	CREDENTIAL_DISABLED_NOTICE_SOURCE,
+@@ -1781,6 +1782,7 @@ const CAPTURE_ADVERTISED_KEYS = [
+ 	"deferrable",
+ 	"delegationGuidance",
+ 	"lenientArgValidation",
++	"providerScope",
+ ] as const satisfies readonly (keyof AgentTool)[];
+ 
+ /** `AgentTool` keys that run code or let a call reach an effect; a refused copy has none of them. */
+@@ -3991,6 +3993,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 				...(options.parentAgentId ? { parentId: options.parentAgentId } : {}),
+ 			}),
+ 			createAnnotationsAPI,
++			() => (hasSession ? session : undefined),
+ 		);
+ 		// A dialog waits for the user, not the agent: the session lets the display sleep while one is open.
+ 		const trackUserWait: UserWaitTracker = dialog => (hasSession ? session.waitForUser(dialog) : dialog());
+@@ -4925,6 +4928,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 			const withContext = await extensionRunner.emitContext(current, signal);
+ 			return wrapSteeringForModel(withContext);
+ 		};
++		// The loop synchronizes its model and tools before this transform. Side
++		// requests retain the base transform and do not annotate user prompts.
++		const agentTransformContext = withTaskReminderTransform(transformContext, () => {
++			const { model, tools } = agent.state;
++			return {
++				model,
++				todoAvailable: model !== undefined && tools.some(
++					tool => tool.name === "todo" && (!tool.providerScope?.length || tool.providerScope.includes(model.provider)),
++				),
++			};
++		});
+ 		// Per-request provider-context transforms. Obfuscate FIRST so secrets are
+ 		// redacted from text before snapcompact rasterizes it into PNG frames. Clamp
+ 		// to the provider budget before normalizing decoder-incompatible images so
+@@ -5159,7 +5173,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 			sessionId: providerSessionId,
+ 			promptCacheKey: providerPromptCacheKey,
+ 			deadline: options.deadline,
+-			transformContext,
++			transformContext: agentTransformContext,
+ 			transformProviderContext,
+ 			steeringMode: cfgSteeringMode.get(settings),
+ 			followUpMode: cfgFollowUpMode.get(settings),
+diff --git a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
+index d125462..03ea77e 100644
+--- a/packages/coding-agent/src/session/agent-session.ts
++++ b/packages/coding-agent/src/session/agent-session.ts
+@@ -469,6 +469,7 @@ import {
+ 	USER_INTERRUPT_LABEL,
+ 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
+ } from "./messages";
++import { markTaskStartMessage } from "./codex-task-reminder";
+ import { ModelControls, type ModelControlsHost } from "./model-controls";
+ import {
+ 	isPrewalkPlanNudge,
+@@ -9789,11 +9790,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 		const promptText = text.join("\n\n");
+ 		const preparationImages = images.length > 0 ? images : undefined;
+ 		// Steering amends the running task; only a follow-up starts a new one worth routing.
++		// A batch starts one new task, so only its final qualifying user prompt is marked.
++		const task = queue === "followUp" ? userMessages.findLast(message => this.#isUserTask(message)) : undefined;
++		const taskMessages = task ? [task] : [];
+ 		const preparation =
+-			queue === "followUp" && userMessages.some(message => this.#isUserTask(message))
++			taskMessages.length > 0
+ 				? this.#prepareQueuedUserTask(first, promptText, preparationImages, signal)
+ 				: this.#prepareAgentStart(first, promptText, preparationImages, this.#promptGeneration, signal, "queued");
+-		return this.#commitOnDelivery(preparation, messages, promptText);
++		return this.#commitOnDelivery(preparation, messages, promptText, taskMessages);
+ 	};
+ 
+ 	/**
+@@ -9807,6 +9811,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 		pending: Promise<QueuedMessagePreparation>,
+ 		messages: readonly AgentMessage[],
+ 		promptText: string,
++		taskMessages: readonly AgentMessage[],
+ 	): Promise<QueuedMessagePreparation> {
+ 		const referenced = referencedModelAgents(promptText);
+ 		const preparation = await pending;
+@@ -9814,6 +9819,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 			commit: () => {
+ 				const additional = preparation.commit();
+ 				if (additional === undefined) return undefined;
++				// Only now that delivery is owned: a withdrawn/cancelled batch never becomes a task.
++				for (const message of taskMessages) markTaskStartMessage(message);
+ 				this.#models.applyChillax(promptText);
+ 				if (referenced.size === 0) return additional;
+ 				const notice = this.#tools.takeSessionAgentNotice(
+@@ -10039,7 +10046,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 			// then judge this task alongside the rest of setup; the decision is applied right before dispatch.
+ 			// When `escalate` can move the task to its planner, that settles first, so setup runs on the planner.
+ 			const userTask = this.#isUserTask(message);
+-			if (userTask) await this.#prewalk.beginAutoTask(message);
++			if (userTask) {
++				// The task's outbound text carries the extension reminder; the stored message stays untouched.
++				markTaskStartMessage(message);
++				await this.#prewalk.beginAutoTask(message);
++			}
+ 			// A capped session hands the prompt back rather than start a run whose first request it refuses; refusing
+ 			// before the judges spares their calls and keeps `escalate` from moving a task that will not run.
+ 			if (this.#refuseOverCostCap()) return false;
+diff --git a/packages/coding-agent/src/session/codex-task-reminder.ts b/packages/coding-agent/src/session/codex-task-reminder.ts
+new file mode 100644
+index 0000000..75e5fb0
+--- /dev/null
++++ b/packages/coding-agent/src/session/codex-task-reminder.ts
+@@ -0,0 +1,111 @@
++import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
++import type { Model } from "@oh-my-pi/pi-ai";
++
++/**
++ * Private CGS extension hook (ADR 0063). The CGS extension registers a
++ * formatter under this symbol; a stock omp never has one, so this module is a
++ * no-op there. omp supplies request facts (actual provider, model, and whether
++ * `todo` is exposed for the request) and the formatter decides whether this
++ * request gets a reminder and what it says.
++ */
++export const CGS_TASK_REMINDER_HOOK = Symbol.for("cgscli.taskReminder");
++
++export interface CgsTaskReminderRequest {
++	provider: string;
++	model: string;
++	/** Whether the `todo` tool is actually exposed to this request. */
++	todoAvailable: boolean;
++}
++
++export type CgsTaskReminderHook = (request: CgsTaskReminderRequest) => string | undefined;
++
++/**
++ * User-authored messages that started a new task. Marking never touches the
++ * message: the transcript, session file, and caller-owned objects stay exactly
++ * as authored (including images). The outbound copy is made per request.
++ */
++const taskStartMessages = new WeakSet<AgentMessage>();
++
++/** Record `message` as the user prompt that started a new task. */
++export function markTaskStartMessage(message: AgentMessage): void {
++	taskStartMessages.add(message);
++}
++
++function readTaskReminderHook(): CgsTaskReminderHook | undefined {
++	const hook = Reflect.get(globalThis, CGS_TASK_REMINDER_HOOK);
++	return typeof hook === "function" ? (hook as CgsTaskReminderHook) : undefined;
++}
++
++/**
++ * Append `suffix` at the tail of the message's user-authored text. String
++ * content is concatenated; array content extends its last text part so the
++ * suffix stays contiguous with the user's prose, and every other part (images
++ * included) keeps its position. Returns the original message when it carries
++ * no user text.
++ */
++function appendTaskReminderSuffix(message: AgentMessage, suffix: string): AgentMessage {
++	if (message.role !== "user" && message.role !== "custom") return message;
++	if (typeof message.content === "string") {
++		return { ...message, content: message.content + suffix };
++	}
++	if (!Array.isArray(message.content)) return message;
++	const content = message.content.slice();
++	const lastTextIndex = content.findLastIndex(part => part.type === "text");
++	const lastText = lastTextIndex < 0 ? undefined : content[lastTextIndex];
++	if (!lastText || lastText.type !== "text") return message;
++	content[lastTextIndex] = { ...lastText, text: lastText.text + suffix };
++	return { ...message, content };
++}
++
++/**
++ * Every marked task-start message in the outbound user context carries exactly
++ * one reminder suffix. Each new task therefore leaves the earlier task's bytes
++ * untouched, keeping the provider prompt-cache prefix stable; a steer/aside is
++ * unmarked and carries none. Marking happens only for a delivered task prompt
++ * (direct or the final qualifying user message of a follow-up batch), so a
++ * retry or replay recomputes the exact same text instead of stacking another
++ * reminder. The source array and messages are never mutated; the array and only
++ * marked messages are copied lazily on the first hit.
++ */
++export function applyTaskReminder(
++	messages: AgentMessage[],
++	request: { model: Model | undefined; todoAvailable: boolean },
++): AgentMessage[] {
++	const hook = readTaskReminderHook();
++	const model = request.model;
++	if (!hook || !model) return messages;
++
++	let suffix: string | undefined;
++	try {
++		suffix = hook({ provider: model.provider, model: model.id, todoAvailable: request.todoAvailable });
++	} catch {
++		return messages;
++	}
++	if (typeof suffix !== "string" || suffix.length === 0) return messages;
++
++	let annotated: AgentMessage[] | undefined;
++	for (let index = 0; index < messages.length; index++) {
++		const message = messages[index];
++		if (!message || !taskStartMessages.has(message)) continue;
++		annotated ??= messages.slice();
++		annotated[index] = appendTaskReminderSuffix(message, suffix);
++	}
++	return annotated ?? messages;
++}
++
++export type TaskReminderTransformContext = (
++	messages: AgentMessage[],
++	signal?: AbortSignal,
++) => Promise<AgentMessage[]>;
++
++/**
++ * Wrap a context transform so every request reads the current task facts.
++ * The resolver runs per request, keeping provider switches and tool roster
++ * changes live.
++ */
++export function withTaskReminderTransform(
++	transform: TaskReminderTransformContext,
++	resolve: () => { model: Model | undefined; todoAvailable: boolean },
++): TaskReminderTransformContext {
++	return async (messages, signal) => transform(applyTaskReminder(messages, resolve()), signal);
++}
+diff --git a/packages/coding-agent/src/task/agent-model-settings.ts b/packages/coding-agent/src/task/agent-model-settings.ts
+new file mode 100644
+index 0000000..e37829c
+--- /dev/null
++++ b/packages/coding-agent/src/task/agent-model-settings.ts
+@@ -0,0 +1,60 @@
++/**
++ * Shared writes for `task.agentModelOverrides` (the Agent Hub's per-role
++ * model selector).
++ *
++ * `session` is a runtime override of the whole record: the pick applies to
++ * this session only and is never persisted. `default` is the Agent Hub's
++ * persistent write: save one entry to the global config, drop the runtime
++ * override, and re-apply any *other* session-only picks so a persistent change
++ * to one role does not silently discard the rest.
++ */
++import type { Settings } from "../config/settings";
++import { cfgTaskAgentModelOverrides } from "./settings";
++
++export type AgentModelWriteScope = "session" | "default";
++
++function normalized(value: string | undefined): string | undefined {
++	const trimmed = value?.trim();
++	return trimmed ? trimmed : undefined;
++}
++
++/**
++ * Write one role's model selector.
++ *
++ * `value === undefined` (or blank) clears it: for `session` that removes the
++ * role's runtime pick while keeping unrelated session picks; for `default` it
++ * removes the persisted entry.
++ */
++export function writeAgentModelOverride(
++	settings: Settings,
++	name: string,
++	value: string | undefined,
++	scope: AgentModelWriteScope,
++): void {
++	const selection = normalized(value);
++	if (scope === "session") {
++		const active = cfgTaskAgentModelOverrides.get(settings);
++		const next: Record<string, string | string[]> = { ...active };
++		if (selection === undefined) delete next[name];
++		else next[name] = selection;
++		if (Object.keys(next).length === 0) {
++			cfgTaskAgentModelOverrides.clearOverride(settings);
++			return;
++		}
++		cfgTaskAgentModelOverrides.override(settings, next);
++		return;
++	}
++
++	// Agent Hub's persistent setters: a saved entry wins over an older runtime
++	// override of the same role, while every other role's session pick survives.
++	const active = cfgTaskAgentModelOverrides.get(settings);
++	cfgTaskAgentModelOverrides.setEntry(settings, name, selection);
++	cfgTaskAgentModelOverrides.clearOverride(settings);
++	const persisted = cfgTaskAgentModelOverrides.get(settings);
++	const sessionPicks = Object.entries(active).filter(
++		([agent, pick]) => agent !== name && JSON.stringify(pick) !== JSON.stringify(persisted[agent]),
++	);
++	if (sessionPicks.length > 0) {
++		cfgTaskAgentModelOverrides.override(settings, { ...persisted, ...Object.fromEntries(sessionPicks) });
++	}
++}
+diff --git a/packages/coding-agent/test/agent-session-codex-task-reminder.test.ts b/packages/coding-agent/test/agent-session-codex-task-reminder.test.ts
+new file mode 100644
+index 0000000..5fba7d3
+--- /dev/null
++++ b/packages/coding-agent/test/agent-session-codex-task-reminder.test.ts
+@@ -0,0 +1,356 @@
++import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
++import { type } from "@oh-my-pi/omptype";
++import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
++import type { AssistantMessage, Context, Model, TextContent, ToolCall } from "@oh-my-pi/pi-ai";
++import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
++import { buildModel } from "@oh-my-pi/pi-catalog/build";
++import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
++import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
++import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
++import {
++	applyTaskReminder,
++	CGS_TASK_REMINDER_HOOK,
++	withTaskReminderTransform,
++} from "@oh-my-pi/pi-coding-agent/session/codex-task-reminder";
++import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
++import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
++import { createAssistantMessage } from "./helpers/agent-session-setup";
++
++const REMINDER = "\n\n<system-reminder>\ncall todo for this task\n</system-reminder>";
++
++function model(provider: string): Model {
++	return buildModel({
++		id: "mock",
++		name: "mock",
++		api: "openai-completions",
++		provider,
++		baseUrl: "https://example.invalid",
++		reasoning: false,
++		input: ["text", "image"],
++		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
++		contextWindow: 8192,
++		maxTokens: 2048,
++	}) as Model;
++}
++
++function tool(name: string): AgentTool {
++	return {
++		name,
++		label: name,
++		description: name,
++		parameters: type({}),
++		execute: async () => ({ content: [{ type: "text" as const, text: `${name} ok` }] }),
++	};
++}
++
++function toolCallMessage(name: string, args: Record<string, unknown>): AssistantMessage {
++	const toolCall: ToolCall = { type: "toolCall", id: `call_${name}`, name, arguments: args };
++	return {
++		role: "assistant",
++		content: [toolCall],
++		api: "anthropic-messages",
++		provider: "anthropic",
++		model: "mock",
++		usage: {
++			input: 0,
++			output: 0,
++			cacheRead: 0,
++			cacheWrite: 0,
++			totalTokens: 0,
++			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
++		},
++		stopReason: "toolUse",
++		timestamp: Date.now(),
++	};
++}
++
++function textOf(message: unknown): string {
++	if (!message || typeof message !== "object" || !("content" in message)) return "";
++	const content: unknown = message.content;
++	if (typeof content === "string") return content;
++	if (!Array.isArray(content)) return "";
++	const parts: string[] = [];
++	for (const part of content as Array<{ type?: string; text?: string }>) {
++		if (part.type === "text" && typeof part.text === "string") parts.push(part.text);
++	}
++	return parts.join("\n");
++}
++
++function userTexts(context: Context | undefined): string[] {
++	const texts: string[] = [];
++	for (const message of context?.messages ?? []) {
++		if (message.role === "user") texts.push(textOf(message));
++	}
++	return texts;
++}
++
++describe("AgentSession CGS task reminder", () => {
++	let session: AgentSession | undefined;
++	let restoreHook: (() => void) | undefined;
++	let previousNoTitle: string | undefined;
++
++	beforeAll(() => {
++		previousNoTitle = Bun.env.PI_NO_TITLE;
++		Bun.env.PI_NO_TITLE = "1";
++	});
++
++	afterAll(() => {
++		if (previousNoTitle === undefined) delete Bun.env.PI_NO_TITLE;
++		else Bun.env.PI_NO_TITLE = previousNoTitle;
++	});
++
++	afterEach(async () => {
++		if (session) {
++			await session.dispose();
++			session = undefined;
++		}
++		restoreHook?.();
++		restoreHook = undefined;
++	});
++
++	function installHook(): void {
++		const prior = Object.getOwnPropertyDescriptor(globalThis, CGS_TASK_REMINDER_HOOK);
++		Reflect.set(globalThis, CGS_TASK_REMINDER_HOOK, (request: { provider: string; todoAvailable: boolean }) =>
++			request.provider === "cgs-codex" && request.todoAvailable ? REMINDER : undefined,
++		);
++		restoreHook = () => {
++			if (prior) Object.defineProperty(globalThis, CGS_TASK_REMINDER_HOOK, prior);
++			else Reflect.deleteProperty(globalThis, CGS_TASK_REMINDER_HOOK);
++		};
++	}
++
++	function setup(options: { provider?: string; todo?: boolean } = {}): {
++		session: AgentSession;
++		requests: Context[];
++		streams: AssistantMessageEventStream[];
++		waitForRequests: (count: number) => Promise<void>;
++		respond: (stream: AssistantMessageEventStream, message: AssistantMessage) => void;
++	} {
++		const provider = options.provider ?? "cgs-codex";
++		const todo = options.todo ?? true;
++		const tools = todo ? [tool("todo"), tool("bash")] : [tool("bash")];
++		const requests: Context[] = [];
++		const streams: AssistantMessageEventStream[] = [];
++		let nextRequest = Promise.withResolvers<void>();
++		let agent: Agent;
++		agent = new Agent({
++			initialState: { model: model(provider), systemPrompt: ["Test"], tools, messages: [] },
++			getApiKey: () => "test-key",
++			convertToLlm,
++			transformContext: withTaskReminderTransform(async messages => messages, () => ({
++				model: agent.state.model,
++				todoAvailable: agent.state.tools.some(candidate => candidate.name === "todo"),
++			})),
++			streamFn: (_model, context) => {
++				requests.push({
++					systemPrompt: [...(context.systemPrompt ?? [])],
++					messages: structuredClone(context.messages),
++					tools: context.tools ? [...context.tools] : undefined,
++				});
++				const stream = new AssistantMessageEventStream();
++				streams.push(stream);
++				nextRequest.resolve();
++				nextRequest = Promise.withResolvers<void>();
++				return stream;
++			},
++		});
++		const instance = new AgentSession({
++			agent,
++			sessionManager: SessionManager.inMemory(),
++			settings: Settings.isolated({
++				"compaction.enabled": false,
++				"todo.enabled": todo,
++				"todo.eager": "default",
++				"todo.reminders": false,
++			}),
++			modelRegistry: { getApiKey: async () => "test-key" } as unknown as ModelRegistry,
++			toolRegistry: new Map(tools.map(candidate => [candidate.name, candidate])),
++			builtInToolNames: tools.map(candidate => candidate.name),
++		});
++		session = instance;
++		return {
++			session: instance,
++			requests,
++			streams,
++			waitForRequests: async count => {
++				while (requests.length < count) await nextRequest.promise;
++			},
++			respond: (stream, message) => {
++				stream.push({ type: "start", partial: message });
++				const text = message.content.find(part => part.type === "text");
++				if (text?.type === "text") {
++					stream.push({ type: "text_delta", contentIndex: 0, delta: text.text, partial: message });
++				}
++				stream.push({
++					type: "done",
++					reason: message.stopReason === "toolUse" ? "toolUse" : "stop",
++					message,
++				});
++			},
++		};
++	}
++
++	it("appends once to each ordinary user task without changing stored history", async () => {
++		installHook();
++		const fixture = setup();
++		const run = fixture.session.prompt("first task");
++		await fixture.waitForRequests(1);
++		fixture.respond(fixture.streams[0]!, createAssistantMessage("done"));
++		await run;
++
++		expect(fixture.requests).toHaveLength(1);
++		expect(userTexts(fixture.requests[0]).at(-1)).toBe(`first task${REMINDER}`);
++		// The stored transcript carries the user's original text, not the outbound annotation.
++		const storedUser = fixture.session.messages.findLast(message => message.role === "user");
++		expect(textOf(storedUser)).toBe("first task");
++		expect(JSON.stringify(fixture.session.messages)).not.toContain("<system-reminder>");
++		expect(fixture.session.formatSessionAsText()).not.toContain("<system-reminder>");
++
++		const next = fixture.session.prompt("another task after completion");
++		await fixture.waitForRequests(2);
++		fixture.respond(fixture.streams[1]!, createAssistantMessage("done again"));
++		await next;
++
++		expect(userTexts(fixture.requests[1])).toEqual([
++			`first task${REMINDER}`,
++			`another task after completion${REMINDER}`,
++		]);
++		expect(textOf(fixture.session.messages.findLast(message => message.role === "user"))).toBe(
++			"another task after completion",
++		);
++	});
++
++	it("appends the reminder to an admitted queued follow-up task and preserves the superseded task's suffix", async () => {
++		installHook();
++		const fixture = setup();
++		const run = fixture.session.prompt("first task");
++		await fixture.waitForRequests(1);
++		await fixture.session.followUp("second task");
++		fixture.respond(fixture.streams[0]!, createAssistantMessage("first done"));
++		await fixture.waitForRequests(2);
++
++		const followUpRequest = fixture.requests[1]!;
++		expect(userTexts(followUpRequest).at(-1)).toBe(`second task${REMINDER}`);
++		// The first task keeps the exact suffix it was delivered with; the new task adds its own.
++		expect(userTexts(followUpRequest).find(text => text.includes("first task"))).toBe(`first task${REMINDER}`);
++		expect(userTexts(followUpRequest).filter(text => text.includes("<system-reminder>"))).toHaveLength(2);
++
++		fixture.respond(fixture.streams[1]!, createAssistantMessage("second done"));
++		await run;
++		await fixture.session.waitForIdle();
++		expect(JSON.stringify(fixture.session.messages)).not.toContain("<system-reminder>");
++	});
++
++	it("marks only the final qualifying user prompt of a follow-up batch", async () => {
++		installHook();
++		const fixture = setup();
++		const first: AgentMessage = { role: "user", content: "batch first", timestamp: 1 };
++		const second: AgentMessage = { role: "user", content: "batch second", timestamp: 2 };
++		const preparation = await fixture.session.agent.prepareQueuedMessages?.(
++			[first, second],
++			new AbortController().signal,
++			"followUp",
++		);
++		if (!preparation) throw new Error("Expected a queued preparation");
++		const additional = preparation.commit();
++		if (additional === undefined) throw new Error("Expected the batch to be admitted");
++
++		const outbound = applyTaskReminder([first, second, ...additional], {
++			model: fixture.session.agent.state.model,
++			todoAvailable: true,
++		});
++		expect(textOf(outbound[0])).toBe("batch first");
++		expect(textOf(outbound[1])).toBe(`batch second${REMINDER}`);
++	});
++
++	it("does not annotate a steer delivered mid-task; the task bytes stay identical on replay", async () => {
++		installHook();
++		const fixture = setup();
++		const run = fixture.session.prompt("task with a tool");
++		await fixture.waitForRequests(1);
++		const firstTaskText = userTexts(fixture.requests[0]).at(-1);
++
++		await fixture.session.steer("adjust this");
++		fixture.respond(fixture.streams[0]!, toolCallMessage("bash", {}));
++		await fixture.waitForRequests(2);
++
++		const steeredRequest = fixture.requests[1]!;
++		const texts = userTexts(steeredRequest);
++		// The steering message itself stays clean; the task prompt keeps one identical reminder.
++		expect(texts.find(text => text.includes("adjust this"))).not.toContain("<system-reminder>");
++		const replayTaskText = texts.find(text => text.includes("task with a tool"));
++		expect(replayTaskText).toBe(firstTaskText);
++		expect(replayTaskText?.split("<system-reminder>")).toHaveLength(2);
++
++		fixture.respond(fixture.streams[1]!, createAssistantMessage("done"));
++		await run;
++		await fixture.session.waitForIdle();
++		expect(JSON.stringify(fixture.session.messages)).not.toContain("<system-reminder>");
++	});
++
++	it("does not annotate an automatic continuation prompt", async () => {
++		installHook();
++		const fixture = setup();
++		const run = fixture.session.prompt("continue the work", { synthetic: true });
++		await fixture.waitForRequests(1);
++		fixture.respond(fixture.streams[0]!, createAssistantMessage("done"));
++		await run;
++
++		for (const message of fixture.requests[0]!.messages) {
++			expect(textOf(message)).not.toContain("<system-reminder>");
++		}
++	});
++
++	it("leaves other providers and requests without the todo tool unannotated", async () => {
++		installHook();
++		const otherProvider = setup({ provider: "anthropic" });
++		const otherRun = otherProvider.session.prompt("other provider task");
++		await otherProvider.waitForRequests(1);
++		otherProvider.respond(otherProvider.streams[0]!, createAssistantMessage("done"));
++		await otherRun;
++		expect(userTexts(otherProvider.requests[0])).toEqual(["other provider task"]);
++		await otherProvider.session.dispose();
++		session = undefined;
++
++		const noTodo = setup({ todo: false });
++		const noTodoRun = noTodo.session.prompt("no todo task");
++		await noTodo.waitForRequests(1);
++		noTodo.respond(noTodo.streams[0]!, createAssistantMessage("done"));
++		await noTodoRun;
++		expect(userTexts(noTodo.requests[0])).toEqual(["no todo task"]);
++	});
++
++	it("preserves images while appending the reminder at the tail of the outbound user text", async () => {
++		installHook();
++		const fixture = setup();
++		const image = {
++			type: "image" as const,
++			data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
++			mimeType: "image/png",
++		};
++		const run = fixture.session.prompt("inspect this", { images: [image] });
++		await fixture.waitForRequests(1);
++		fixture.respond(fixture.streams[0]!, createAssistantMessage("done"));
++		await run;
++
++		const outbound = fixture.requests[0]!.messages.at(-1);
++		if (!outbound || !("content" in outbound) || typeof outbound.content === "string") {
++			throw new Error("Expected array user content");
++		}
++		const outboundText = outbound.content.filter((part): part is TextContent => part.type === "text");
++		expect(outboundText).toEqual([{ type: "text", text: `inspect this${REMINDER}` }]);
++		// Compare at the reminder boundary: session admission may re-encode the image
++		// before storing it, but annotation must not drop or alter those bytes.
++		const stored = fixture.session.messages.findLast(message => message.role === "user");
++		if (!stored || !("content" in stored) || typeof stored.content === "string") {
++			throw new Error("Expected stored array content");
++		}
++		expect(stored.content).toHaveLength(2);
++		expect(stored.content[0]).toEqual({ type: "text", text: "inspect this" });
++		const storedImage = stored.content[1];
++		if (storedImage?.type !== "image") throw new Error("Expected an image in the stored user message");
++		const outboundImages = outbound.content.filter(part => part.type === "image");
++		expect(outboundImages).toHaveLength(1);
++		expect(outboundImages[0]).toMatchObject({ data: storedImage.data, mimeType: storedImage.mimeType });
++	});
++});
+diff --git a/packages/coding-agent/test/codex-task-reminder.test.ts b/packages/coding-agent/test/codex-task-reminder.test.ts
+new file mode 100644
+index 0000000..3080ebd
+--- /dev/null
++++ b/packages/coding-agent/test/codex-task-reminder.test.ts
+@@ -0,0 +1,174 @@
++import { describe, expect, it } from "bun:test";
++import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
++import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
++import {
++	applyTaskReminder,
++	CGS_TASK_REMINDER_HOOK,
++	markTaskStartMessage,
++	withTaskReminderTransform,
++} from "@oh-my-pi/pi-coding-agent/session/codex-task-reminder";
++
++const REMINDER = "\n\n<system-reminder>\ncall todo\n</system-reminder>";
++const codexModel = { provider: "cgs-codex", id: "gpt-5.6-sol" } as Model;
++const anthropicModel = { provider: "anthropic", id: "claude-sonnet-4-5" } as Model;
++
++function installHook(hook: (request: { provider: string; model: string; todoAvailable: boolean }) => string | undefined): () => void {
++	const prior = Object.getOwnPropertyDescriptor(globalThis, CGS_TASK_REMINDER_HOOK);
++	Reflect.set(globalThis, CGS_TASK_REMINDER_HOOK, hook);
++	return () => {
++		if (prior) Object.defineProperty(globalThis, CGS_TASK_REMINDER_HOOK, prior);
++		else Reflect.deleteProperty(globalThis, CGS_TASK_REMINDER_HOOK);
++	};
++}
++
++function textOf(message: AgentMessage): string {
++	if (!("content" in message)) return "";
++	if (typeof message.content === "string") return message.content;
++	const parts: string[] = [];
++	for (const part of message.content) {
++		if (part.type === "text") parts.push(part.text);
++	}
++	return parts.join("\n");
++}
++
++function userTask(text: string): AgentMessage {
++	return { role: "user", content: text, timestamp: 1 };
++}
++
++describe("CGS task reminder", () => {
++	it("appends the hook suffix to a task-start message without mutating the source", () => {
++		const restore = installHook(() => REMINDER);
++		try {
++			const message = userTask("fix the parser");
++			const source = [message];
++			markTaskStartMessage(message);
++
++			const outbound = applyTaskReminder(source, { model: codexModel, todoAvailable: true });
++
++			expect(outbound).not.toBe(source);
++			expect(textOf(outbound[0]!)).toBe(`fix the parser${REMINDER}`);
++			// The stored message and its content remain exactly as authored.
++			expect(message.content).toBe("fix the parser");
++			expect(textOf(message)).toBe("fix the parser");
++		} finally {
++			restore();
++		}
++	});
++
++	it("keeps images in place and appends the suffix to the last text part", () => {
++		const restore = installHook(() => REMINDER);
++		try {
++			const image: ImageContent = { type: "image", data: "aW1hZ2U=", mimeType: "image/png" };
++			const message: AgentMessage = {
++				role: "user",
++				content: [{ type: "text", text: "inspect this" }, image],
++				timestamp: 1,
++			};
++			markTaskStartMessage(message);
++
++			const outbound = applyTaskReminder([message], { model: codexModel, todoAvailable: true });
++			const content = outbound[0]?.content;
++			if (!Array.isArray(content)) throw new Error("Expected array content");
++			expect(content).toHaveLength(2);
++			expect(content[0]).toEqual({ type: "text", text: `inspect this${REMINDER}` });
++			expect(content[1]).toEqual(image);
++			expect(message.content).toHaveLength(2);
++			expect(message.content[0]).toEqual({ type: "text", text: "inspect this" });
++		} finally {
++			restore();
++		}
++	});
++
++	it("keeps each delivered task's suffix stable and adds none to a steer", () => {
++		const restore = installHook(() => REMINDER);
++		try {
++			const firstTask = userTask("first task");
++			const currentTask = userTask("current task");
++			const steer: AgentMessage = { role: "user", content: "adjust this", timestamp: 2, steering: true };
++			markTaskStartMessage(firstTask);
++
++			const firstRequest = applyTaskReminder([firstTask], { model: codexModel, todoAvailable: true });
++			markTaskStartMessage(currentTask);
++			const laterRequest = applyTaskReminder([firstTask, steer, currentTask], {
++				model: codexModel,
++				todoAvailable: true,
++			});
++
++			// The earlier task's outbound bytes do not change when a new task arrives.
++			expect(textOf(laterRequest[0]!)).toBe(textOf(firstRequest[0]!));
++			expect(textOf(laterRequest[0]!)).toBe(`first task${REMINDER}`);
++			expect(textOf(laterRequest[1]!)).toBe("adjust this");
++			expect(textOf(laterRequest[2]!)).toBe(`current task${REMINDER}`);
++		} finally {
++			restore();
++		}
++	});
++
++	it("is a no-op on a stock omp with no extension hook", () => {
++		const message = userTask("fix the parser");
++		const source = [message];
++		markTaskStartMessage(message);
++		expect(applyTaskReminder(source, { model: codexModel, todoAvailable: true })).toBe(source);
++	});
++
++	it("leaves the request untouched for another provider or without the todo tool", () => {
++		const restore = installHook(({ provider, todoAvailable }) =>
++			provider === "cgs-codex" && todoAvailable ? REMINDER : undefined,
++		);
++		try {
++			const message = userTask("fix the parser");
++			markTaskStartMessage(message);
++
++			expect(applyTaskReminder([message], { model: anthropicModel, todoAvailable: true })[0]).toBe(message);
++			expect(applyTaskReminder([message], { model: codexModel, todoAvailable: false })[0]).toBe(message);
++		} finally {
++			restore();
++		}
++	});
++
++	it("is idempotent across retries: the same source always yields exactly one identical suffix", () => {
++		const restore = installHook(() => REMINDER);
++		try {
++			const message = userTask("fix the parser");
++			markTaskStartMessage(message);
++			const request = { model: codexModel, todoAvailable: true };
++
++			const first = applyTaskReminder([message], request);
++			const retry = applyTaskReminder([message], request);
++
++			expect(textOf(first[0]!)).toBe(textOf(retry[0]!));
++			expect(textOf(first[0]!).split("<system-reminder>")).toHaveLength(2);
++			expect(textOf(message)).toBe("fix the parser");
++		} finally {
++			restore();
++		}
++	});
++
++	it("wraps a context transform with per-request request facts", async () => {
++		const restore = installHook(({ provider, todoAvailable }) =>
++			provider === "cgs-codex" && todoAvailable ? REMINDER : undefined,
++		);
++		try {
++			const message = userTask("fix the parser");
++			markTaskStartMessage(message);
++			let todoAvailable = false;
++			let emitted: AgentMessage[] = [];
++			const transform = withTaskReminderTransform(
++				async messages => {
++					emitted = messages;
++					return messages;
++				},
++				() => ({ model: codexModel, todoAvailable }),
++			);
++
++			await transform([message]);
++			expect(textOf(emitted[0]!)).toBe("fix the parser");
++
++			todoAvailable = true;
++			await transform([message]);
++			expect(textOf(emitted[0]!)).toBe(`fix the parser${REMINDER}`);
++		} finally {
++			restore();
++		}
++	});
++});
+diff --git a/packages/coding-agent/test/extensibility/cgs-agent-tools-host.test.ts b/packages/coding-agent/test/extensibility/cgs-agent-tools-host.test.ts
+new file mode 100644
+index 0000000..1cb7eb9
+--- /dev/null
++++ b/packages/coding-agent/test/extensibility/cgs-agent-tools-host.test.ts
+@@ -0,0 +1,204 @@
++import { afterEach, describe, expect, it } from "bun:test";
++import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
++import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
++import { createCgsAgentToolsHost } from "@oh-my-pi/pi-coding-agent/extensibility/cgs-agent-tools-host";
++import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
++import { cfgTaskAgentModelOverrides } from "@oh-my-pi/pi-coding-agent/task/settings";
++import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
++
++const target = createMockModel({ id: "target" });
++const other = createMockModel({ id: "other" });
++const registry = {
++	getAvailable: (kind?: string) => (kind === "chat" ? [target, other] : [target, other]),
++	getAll: () => [target, other],
++};
++
++function role(name: string, model?: string[], source: AgentDefinition["source"] = "user"): AgentDefinition {
++	return {
++		name,
++		description: `${name} role`,
++		systemPrompt: `${name} instructions`,
++		source,
++		...(model ? { model } : {}),
++	};
++}
++
++function host(settings: Settings, agents: AgentDefinition[], instanceKey: string | null = "live:main") {
++	return createCgsAgentToolsHost({
++		getSession: () =>
++			instanceKey === null
++				? undefined
++				: { instanceKey, effectiveExtensionRoots: { explicit: [], configured: [], mode: "merge", configuredLevel: "user" } },
++		getCwd: () => "/tmp/project",
++		settings,
++		modelRegistry: registry,
++		getModel: () => target,
++		loadAgents: async () => agents,
++	});
++}
++
++function child(id: string, parentId: string, options: Partial<Parameters<AgentRegistry["register"]>[0]> = {}) {
++	return AgentRegistry.global().register({
++		id,
++		displayName: id,
++		kind: "sub",
++		parentId,
++		session: null,
++		status: "parked",
++		...options,
++	});
++}
++
++afterEach(() => {
++	AgentRegistry.resetGlobalForTests();
++});
++
++describe("CGS Claude agent tools host", () => {
++	it("reports configured source, frontmatter selectors, and effective selectors without guessing a record layer", async () => {
++		const agents = [role("reviewer", ["mock/other"], "project"), role("plain"), role("frontmatter", ["mock/other"])];
++		const settings = Settings.isolated({ "task.agentModelOverrides": { reviewer: "mock/target" } });
++		const api = host(settings, agents);
++
++		const roles = await api.listRoles();
++		const reviewer = roles.find(entry => entry.name === "reviewer");
++		expect(reviewer).toMatchObject({
++			configuredSelector: "mock/target",
++			configuredSource: "task.agentModelOverrides",
++			agentSelectors: ["mock/other"],
++			effectiveSelectors: ["mock/target"],
++			source: "project",
++		});
++		expect(roles.find(entry => entry.name === "plain")).toMatchObject({
++			configuredSelector: null,
++			configuredSource: "inherited",
++			effectiveSelectors: ["mock/target"],
++		});
++		expect(roles.find(entry => entry.name === "frontmatter")).toMatchObject({
++			configuredSelector: "mock/other",
++			configuredSource: "agent-frontmatter",
++			effectiveSelectors: ["mock/other"],
++		});
++	});
++
++	it("writes a session-only role model without changing the persisted default, and default writes keep other session picks", async () => {
++		const agents = [role("reviewer"), role("plain")];
++		const settings = Settings.isolated({ "task.agentModelOverrides": { reviewer: "mock/target" } });
++		const api = host(settings, agents);
++
++		await api.setRoleModel({ agent: "plain", selector: "mock/other", scope: "session" });
++		expect(cfgTaskAgentModelOverrides.get(settings).plain).toBe("mock/other");
++		expect(cfgTaskAgentModelOverrides.get(settings).reviewer).toBe("mock/target");
++
++		await api.setRoleModel({ agent: "reviewer", selector: "mock/target", scope: "default" });
++		expect(cfgTaskAgentModelOverrides.get(settings).reviewer).toBe("mock/target");
++		expect(cfgTaskAgentModelOverrides.get(settings).plain).toBe("mock/other");
++		const roles = await api.listRoles();
++		expect(roles.find(entry => entry.name === "reviewer")?.configuredSelector).toBe("mock/target");
++		expect(roles.find(entry => entry.name === "plain")?.configuredSelector).toBe("mock/other");
++
++		const cleared = await api.setRoleModel({ agent: "plain", selector: null, scope: "session" });
++		expect(cleared.selector).toBeNull();
++		expect(cfgTaskAgentModelOverrides.get(settings).plain).toBeUndefined();
++		expect(cfgTaskAgentModelOverrides.get(settings).reviewer).toBe("mock/target");
++	});
++
++	it("rejects nonexact, unavailable, and unknown-role selectors without writing", async () => {
++		const settings = Settings.isolated({ "task.agentModelOverrides": { reviewer: "mock/target" } });
++		const api = host(settings, [role("reviewer")]);
++		const before = cfgTaskAgentModelOverrides.get(settings);
++
++		for (const selector of ["target", "@task", "mock/*", "mock/missing"]) {
++			await expect(api.setRoleModel({ agent: "reviewer", selector, scope: "session" })).rejects.toThrow();
++		}
++		await expect(api.setRoleModel({ agent: "nobody", selector: "mock/target", scope: "session" })).rejects.toThrow(
++			/Known roles/,
++		);
++		expect(cfgTaskAgentModelOverrides.get(settings)).toEqual(before);
++	});
++
++	it("checks per-spawn selectors with the existing task approval policy and allowlist", async () => {
++		const settings = Settings.isolated({
++			"task.perCallModel": "on",
++			modelRoles: { review: "mock/target" },
++		});
++		const api = host(settings, [role("reviewer")]);
++
++		expect(await api.checkSpawnModel("reviewer", "mock/target")).toMatchObject({ approved: true });
++		expect(await api.checkSpawnModel("reviewer", "mock/other")).toMatchObject({ approved: false });
++		expect(await api.checkSpawnModel("reviewer", "target")).toMatchObject({ approved: false });
++		expect((await api.checkSpawnModel("reviewer", "target")).reason).toContain("invalid");
++
++		const narrowed = Settings.isolated({
++			"task.perCallModel": "on",
++			modelRoles: { review: "mock/target" },
++			"task.perCallModelAllow": ["mock/other"],
++		});
++		const narrowedApi = host(narrowed, [role("reviewer")]);
++		expect(await narrowedApi.checkSpawnModel("reviewer", "mock/target")).toMatchObject({ approved: false });
++		expect(narrowedApi.perSpawnSelectors()).toMatchObject({ allowlist: ["mock/other"], selectors: [] });
++
++		const off = Settings.isolated({ "task.perCallModel": "off" });
++		expect(host(off, [role("reviewer")]).perSpawnSelectors()).toBeNull();
++		expect((await host(off, [role("reviewer")]).checkSpawnModel("reviewer", "mock/target")).approved).toBe(false);
++	});
++
++	it("lists only this agent's direct subagents and only observed models", () => {
++		AgentRegistry.global().register({
++			id: "Main",
++			displayName: "Main",
++			kind: "main",
++			session: { instanceKey: "live:main" } as never,
++			status: "running",
++		});
++		child("child-served", "Main", {
++			parentSessionKey: "live:main",
++			status: "running",
++			session: {
++				model: other,
++				servingModel: { selector: "mock/target", isFallback: false },
++			} as never,
++		});
++		child("child-configured", "Main", {
++			parentSessionKey: "live:main",
++			status: "running",
++			session: { model: other } as never,
++		});
++		child("child-completed", "Main", {
++			parentSessionKey: "live:main",
++			status: "parked",
++			history: { agent: "reviewer", resolvedModel: "mock/other", resolvedModelIsFallback: true },
++		});
++		child("wrong-session", "Main", {
++			parentSessionKey: "live:other",
++			status: "running",
++			session: { servingModel: { selector: "mock/other", isFallback: false } } as never,
++		});
++		child("unrelated", "Other", {
++			parentSessionKey: "live:other",
++			status: "running",
++			session: { servingModel: { selector: "mock/other", isFallback: false } } as never,
++		});
++
++		const runs = host(Settings.isolated({}), [role("reviewer")]).listRuns();
++		expect(runs.map(run => run.id)).toEqual(["child-completed", "child-configured", "child-served"]);
++		expect(runs.find(run => run.id === "child-served")).toMatchObject({
++			model: "mock/target",
++			modelSource: "live",
++			phase: "running",
++		});
++		expect(runs.find(run => run.id === "child-completed")).toMatchObject({
++			model: "mock/other",
++			modelSource: "history",
++			phase: "completed",
++			modelIsFallback: true,
++		});
++		// A configured session model that never served a request is not an observed model.
++		expect(runs.find(run => run.id === "child-configured")).toMatchObject({
++			model: null,
++			modelSource: "none",
++		});
++		expect(runs.some(run => run.id === "unrelated")).toBe(false);
++		expect(runs.some(run => run.id === "wrong-session")).toBe(false);
++		expect(host(Settings.isolated({}), [], null).listRuns()).toEqual([]);
++	});
++});
+diff --git a/packages/coding-agent/test/issue-5764-registertool-loadmode.test.ts b/packages/coding-agent/test/issue-5764-registertool-loadmode.test.ts
+index 706e286..55de581 100644
+--- a/packages/coding-agent/test/issue-5764-registertool-loadmode.test.ts
++++ b/packages/coding-agent/test/issue-5764-registertool-loadmode.test.ts
+@@ -94,6 +94,27 @@ describe("issue #5764: registerTool loadMode default", () => {
+ 		expect(isMountableAsToolCommand(adapter)).toBe(true);
+ 	});
+ 
++	it("RegisteredToolAdapter exposes providerScope to request filtering", () => {
++		const runner = {} as ExtensionRunner;
++		const adapter = new RegisteredToolAdapter(
++			{
++				definition: {
++					name: "claude_only",
++					label: "Claude Only",
++					description: "provider scoped",
++					parameters: emptySchema,
++					loadMode: "essential",
++					providerScope: ["cgs-claude"],
++					execute: noopExecute,
++				},
++				extensionPath: "<test>",
++				sourceInfo: extensionToolSourceInfo({ name: "claude_only" }, "<test>"),
++			},
++			runner,
++		);
++		expect(adapter.providerScope).toEqual(["cgs-claude"]);
++	});
++
+ 	it("CustomToolAdapter keeps a re-registered essential built-in essential", () => {
+ 		const adapter = new CustomToolAdapter(
+ 			{
+-- 
+2.47.3
+

@@ -33,6 +33,8 @@ import {
 import { candidatesFrom, cloudflareFrom, logicalOrigin } from "./defaults.ts";
 import { createUsageProvider } from "./usage.ts";
 import { registerConnectCommand, type ConnectExtensionApi } from "./connect.ts";
+import { registerClaudeTools, type ClaudeToolsExtensionApi } from "./claude-tools.ts";
+import { registerCodexTaskReminder } from "./codex-task-reminder.ts";
 import { providerTransport } from "./provider-transport.ts";
 import { registerSafeguard, type SafeguardExtensionApi } from "./safeguard.ts";
 import { sharedSlotVault } from "./safeguard-slots.ts";
@@ -408,7 +410,7 @@ export function registerAgentCommand(
 
 const SESSION_IDENTITY_HOOK = Symbol.for("cgscli.sessionIdentity");
 
-export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionApi & SafeguardExtensionApi): Promise<void> {
+export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionApi & SafeguardExtensionApi & ClaudeToolsExtensionApi): Promise<void> {
   const home = process.env.CGSCLI_HOME?.trim() || path.join(os.homedir(), ".cgs");
   const agentDir = resolveAgentDir();
   let routerFetch: (r: Request) => Promise<Response> = () => {
@@ -430,6 +432,8 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
   // omp patch P9 asks here for the wire session id of every cgs-* request (ADR 0022); a stock omp never asks.
   Reflect.set(globalThis, SESSION_IDENTITY_HOOK, (provider: string, sessionId: string) => connect.hub.sessionIdentity(provider, sessionId));
   registerUnknownToolGuidance();
+  registerClaudeTools(pi);
+  registerCodexTaskReminder();
   registerSafeguard(pi, { agentDir, hub: connect.hub });
   let pendingSync: Promise<string[]> | undefined;
   async function sync(a: LoggedIn) {
