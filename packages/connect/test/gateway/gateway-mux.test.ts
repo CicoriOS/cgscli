@@ -604,3 +604,132 @@ test("cgsconnect daemon unit infer: IPC disconnect preserves upstream while expl
   expect(gwStatus.connections[0]!.state).toBe("attached");
   expect(gwStatus.connections[0]!.timeline.some((e) => e.event === "req_cancel")).toBe(true);
 });
+
+test("cancelling Response.body ignores late frames without sending CANCEL, while AbortSignal sends CANCEL cleanly", async () => {
+  const dir = tmpDir("gw-cancel-stream-");
+  const agentDir = path.join(dir, "agent");
+  fs.mkdirSync(agentDir, { recursive: true });
+  writeAccount(agentDir, {
+    baseUrl: "https://mux.example",
+    accessToken: "cgc_cancel_test",
+    refreshToken: "cgr_cancel_test",
+    expiresAt: Date.now() + 3600_000,
+    userId: 1,
+    deviceId: 6,
+    models: [],
+    pricing: {},
+  });
+  const verifier = await createPasswordVerifier("pw-12345678");
+  const muxCancels: string[] = [];
+  const muxAcked = Promise.withResolvers<void>();
+  const seenReqIds: string[] = [];
+
+  const srv = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(req, server) {
+      if (server.upgrade(req)) return;
+      return new Response("err", { status: 400 });
+    },
+    websocket: {
+      message(ws, msg) {
+        const { ctrl } = decodeEnvelope<GatewayOutboundCtrl>(msg as Uint8Array);
+        if (ctrl.type === "attach") {
+          ws.send(encodeEnvelope({
+            type: "attach_ok",
+            connection_id: ctrl.connection_id,
+            generation: 1,
+            limits: { max_frame_bytes: 1024 * 1024, max_body_bytes: 1024 * 1024, replay_buffer_bytes: 1024 * 1024 },
+          }));
+          return;
+        }
+        if (ctrl.type === "req_head") {
+          seenReqIds.push(ctrl.request_id);
+          const idx = seenReqIds.length;
+          ws.send(encodeEnvelope({ type: "accepted", request_id: ctrl.request_id, state: "running" }));
+          ws.send(encodeEnvelope({
+            type: "resp_head",
+            request_id: ctrl.request_id,
+            seq: 1,
+            status: 200,
+            headers: [["content-type", "text/event-stream"]],
+          }));
+          ws.send(encodeEnvelope({ type: "resp_body", request_id: ctrl.request_id, seq: 2, eof: false }, new TextEncoder().encode("part1")));
+          if (idx <= 2) {
+            // Trailing chunk + EOF arrive after reader.cancel() has already closed the local stream.
+            setTimeout(() => {
+              ws.send(encodeEnvelope({ type: "resp_body", request_id: ctrl.request_id, seq: 3, eof: true }, new TextEncoder().encode("late")));
+            }, 15);
+          }
+          return;
+        }
+        if (ctrl.type === "cancel") {
+          muxCancels.push(ctrl.request_id);
+          ws.send(encodeEnvelope({ type: "cancel_ack", request_id: ctrl.request_id, state: "cancelled" }));
+          if (muxCancels.length >= 2) muxAcked.resolve();
+        }
+      },
+    },
+  });
+  cleanups.push(() => srv.stop(true));
+
+  const mux = new GatewayMuxClient({
+    upstream: ["https://mux.example"],
+    dataDir: dir,
+    accessToken: "cgc_cancel_test",
+    webSocket: (_url, init) => new WebSocket(`ws://127.0.0.1:${srv.port}/cgi/gateway/ws`, init as unknown as string[]),
+  });
+  cleanups.push(() => mux.stop());
+
+  // 1 & 2: reader.cancel() after reading terminal event must NOT throw Controller closed and must NOT send CANCEL.
+  const r1 = await mux.fetch(new Request("https://local/v1/messages", { method: "POST", body: "{}" }));
+  const reader1 = r1.body!.getReader();
+  expect(new TextDecoder().decode((await reader1.read()).value)).toBe("part1");
+  await reader1.cancel();
+
+  const unit = new RemoteUnit({
+    file: path.join(dir, "remote.json"),
+    createHost: () => { throw new Error("not used"); },
+    createLink: () => { throw new Error("not used"); },
+    api: async () => ({ allowed: false, enabled: false }),
+    createVerifier: async () => verifier,
+    now: Date.now,
+    gatewayWebSocket: (_url, init) => new WebSocket(`ws://127.0.0.1:${srv.port}/cgi/gateway/ws`, init as unknown as string[]),
+  });
+  await unit.init();
+  cleanups.push(() => unit.stop());
+
+  const daemonTransport = createDaemonGatewayTransport({
+    agentDir,
+    dataDir: path.join(dir, "connect"),
+    upstream: ["https://mux.example"],
+    openTunnel: async () => {
+      const pair = makeTunnelPair();
+      unit.attach(pair.daemon as never, `${INFER_CHANNEL_PREFIX}cancel`);
+      return pair.client;
+    },
+  });
+  cleanups.push(() => daemonTransport.close());
+
+  const r2 = await daemonTransport.fetch(new Request("https://local/v1/messages", { method: "POST", body: "{}" }));
+  const reader2 = r2.body!.getReader();
+  expect(new TextDecoder().decode((await reader2.read()).value)).toBe("part1");
+  await reader2.cancel();
+
+  await new Promise((r) => setTimeout(r, 40));
+  expect(muxCancels).toHaveLength(0);
+
+  // 3 & 4: Explicit AbortSignal DOES send CANCEL upstream even while stream readers are active.
+  const ac3 = new AbortController();
+  const r3 = await mux.fetch(new Request("https://local/v1/messages", { method: "POST", body: "{}", signal: ac3.signal }));
+  expect(new TextDecoder().decode((await r3.body!.getReader().read()).value)).toBe("part1");
+  ac3.abort();
+
+  const ac4 = new AbortController();
+  const r4 = await daemonTransport.fetch(new Request("https://local/v1/messages", { method: "POST", body: "{}", signal: ac4.signal }));
+  expect(new TextDecoder().decode((await r4.body!.getReader().read()).value)).toBe("part1");
+  ac4.abort();
+
+  await muxAcked.promise;
+  expect(muxCancels).toHaveLength(2);
+});

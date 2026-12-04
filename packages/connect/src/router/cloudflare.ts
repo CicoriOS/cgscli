@@ -189,31 +189,112 @@ export async function preferIps(host: string, preset: CloudflarePreset, o: Prefe
   return results;
 }
 
+export interface Http2BodyStreamLike {
+  on(event: "data", cb: (chunk: Buffer) => void): unknown;
+  on(event: "end", cb: () => void): unknown;
+  on(event: "error", cb: (err: unknown) => void): unknown;
+  close(code?: number): unknown;
+}
+
+/** Wraps an HTTP/2 response stream as a ReadableStream while ignoring post-close/cancel events (prevents ERR_INVALID_STATE). */
+export function http2ResponseBody(
+  r: Http2BodyStreamLike,
+  signal: AbortSignal,
+  onFinished: () => void,
+  onAbortCleanup: () => void,
+): ReadableStream<Uint8Array> {
+  let closed = false;
+  let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+  const finish = () => {
+    if (closed) return false;
+    closed = true;
+    onAbortCleanup();
+    onFinished();
+    return true;
+  };
+  const onSignalAbort = () => {
+    if (!finish()) return;
+    try { r.close(http2.constants.NGHTTP2_CANCEL); } catch { /* already closed */ }
+    if (controller) {
+      try { controller.error(signal.reason); } catch { /* already closed */ }
+    }
+  };
+  signal.addEventListener("abort", onSignalAbort, { once: true });
+  const dropSignal = () => signal.removeEventListener("abort", onSignalAbort);
+  return new ReadableStream<Uint8Array>({
+    start(c) {
+      controller = c;
+      r.on("data", (d: Buffer) => {
+        if (closed) return;
+        try {
+          c.enqueue(new Uint8Array(d));
+        } catch {
+          closed = true;
+          dropSignal();
+          onAbortCleanup();
+          onFinished();
+        }
+      });
+      r.on("end", () => {
+        dropSignal();
+        if (!finish()) return;
+        try { c.close(); } catch { /* already closed */ }
+      });
+      r.on("error", (e) => {
+        dropSignal();
+        if (!finish()) return;
+        try { c.error(e); } catch { /* already closed */ }
+      });
+    },
+    cancel() {
+      dropSignal();
+      if (!finish()) return;
+      try { r.close(http2.constants.NGHTTP2_CANCEL); } catch { /* already closed */ }
+    },
+  });
+}
+
 /** A `fetch` for `host` that connects to `ip`, with SNI and Host set to `host` (one request per connection, streamed). */
 export function pinnedFetch(host: string, ip: string): (req: Request) => Promise<Response> {
-  return (req) => new Promise<Response>((resolve, reject) => {
+  return (req) => {
+    const { promise, resolve, reject } = Promise.withResolvers<Response>();
     const u = new URL(req.url);
     const sock = tls.connect({ host: ip, port: 443, servername: host, ALPNProtocols: ["h2"] });
     const session = http2.connect(`https://${host}`, { createConnection: () => sock });
-    const fail = (e: unknown) => { session.destroy(); sock.destroy(); reject(e); };
+    let settled = false;
+    const fail = (e: unknown) => {
+      req.signal.removeEventListener("abort", onAbort);
+      session.destroy();
+      sock.destroy();
+      if (!settled) {
+        settled = true;
+        reject(e);
+      }
+    };
     sock.once("error", fail); session.once("error", fail);
     const headers: http2.OutgoingHttpHeaders = { ":method": req.method, ":path": u.pathname + u.search, ":authority": host };
     for (const [k, v] of req.headers) if (k !== "host" && k !== "connection" && k !== "transfer-encoding") headers[k] = v;
     const r = session.request(headers);
-    const onAbort = () => { r.close(http2.constants.NGHTTP2_CANCEL); fail(req.signal.reason); };
+    const onAbort = () => {
+      try { r.close(http2.constants.NGHTTP2_CANCEL); } catch { /* already closed */ }
+      fail(req.signal.reason);
+    };
     req.signal.addEventListener("abort", onAbort, { once: true });
     r.once("error", fail);
     r.once("response", (h) => {
+      req.signal.removeEventListener("abort", onAbort);
+      r.removeListener("error", fail);
       const rh = new Headers();
       for (const [k, v] of Object.entries(h)) if (!k.startsWith(":") && v !== undefined) for (const x of Array.isArray(v) ? v : [v]) rh.append(k, String(x));
       const status = Number(h[":status"]);
-      const body = status === 204 || status === 304 ? null : new ReadableStream<Uint8Array>({
-        start(c) { r.on("data", (d: Buffer) => c.enqueue(new Uint8Array(d))); r.on("end", () => { req.signal.removeEventListener("abort", onAbort); session.close(); c.close(); }); r.on("error", (e) => c.error(e)); },
-        cancel() { r.close(http2.constants.NGHTTP2_CANCEL); session.close(); },
-      });
-      if (!body) { session.close(); req.signal.removeEventListener("abort", onAbort); }
+      const body = status === 204 || status === 304
+        ? null
+        : http2ResponseBody(r, req.signal, () => session.close(), () => {});
+      if (!body) session.close();
+      settled = true;
       resolve(new Response(body, { status, headers: rh }));
     });
     req.arrayBuffer().then((b) => r.end(b.byteLength ? Buffer.from(b) : undefined), fail);
-  });
+    return promise;
+  };
 }

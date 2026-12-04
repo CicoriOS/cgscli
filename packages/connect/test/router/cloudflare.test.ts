@@ -136,3 +136,47 @@ test("Cloudflare IPs are not probed when a candidate answers on the normal route
   expect(r.upstream()).toBe(`http://127.0.0.1:${s.port}`);
   r.stop();
 });
+test("http2ResponseBody ignores trailing end/error/data after cancel or abort without throwing Controller is already closed", async () => {
+  const { EventEmitter } = await import("node:events");
+  const { http2ResponseBody } = await import("../../src/router/cloudflare.ts");
+  class FakeH2 extends EventEmitter {
+    closedCount = 0;
+    close() {
+      this.closedCount++;
+      this.emit("end");
+    }
+  }
+
+  // Case 1: consumer cancels stream, which triggers close() -> synchronous/late end + error + data
+  const h1 = new FakeH2();
+  const ac1 = new AbortController();
+  let finished1 = 0;
+  const body1 = http2ResponseBody(h1, ac1.signal, () => { finished1++; }, () => {});
+  const reader1 = body1.getReader();
+  h1.emit("data", Buffer.from("hello"));
+  expect(new TextDecoder().decode((await reader1.read()).value)).toBe("hello");
+  await reader1.cancel();
+  h1.emit("data", Buffer.from("late"));
+  h1.emit("end");
+  h1.emit("error", new Error("late stream error"));
+  expect(finished1).toBe(1);
+  expect(h1.closedCount).toBe(1);
+
+  // Case 2: stream errors and then Node endReadableNT emits 'end'
+  const h2 = new FakeH2();
+  const ac2 = new AbortController();
+  const body2 = http2ResponseBody(h2, ac2.signal, () => {}, () => {});
+  const reader2 = body2.getReader();
+  h2.emit("error", new Error("boom"));
+  h2.emit("end");
+  await expect(reader2.read()).rejects.toThrow("boom");
+
+  // Case 3: AbortSignal fires mid-stream and stream subsequently emits 'end'
+  const h3 = new FakeH2();
+  const ac3 = new AbortController();
+  const body3 = http2ResponseBody(h3, ac3.signal, () => {}, () => {});
+  const reader3 = body3.getReader();
+  ac3.abort(new Error("aborted"));
+  h3.emit("end");
+  await expect(reader3.read()).rejects.toThrow("aborted");
+});

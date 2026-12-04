@@ -299,3 +299,12 @@ test("resolveAgentDir follows PI_CODING_AGENT_DIR, else <home>/<PI_CONFIG_DIR>/a
   expect(resolveAgentDir({ PI_CODING_AGENT_DIR: "/a/b" } as never, "/h")).toBe("/a/b");
   expect(resolveAgentDir({ PI_CONFIG_DIR: ".cgs" } as never, "/h")).toBe("/h/.cgs/agent");
 });
+
+test("registerChannels sets preferWebsockets: false on cgs-codex and cgs-openai so Codex routes via fetch -> /cgi/gateway/ws", async () => {
+  const s = server();
+  const p = pi();
+  await syncAccount({ pi: p.api, connect: s.connect, agentDir: tmp() }, login);
+  s.connect.stop();
+  expect((p.reg["cgs-codex"]!.models[0] as { preferWebsockets?: boolean }).preferWebsockets).toBe(false);
+  expect((p.reg["cgs-openai"]!.models[0] as { preferWebsockets?: boolean }).preferWebsockets).toBe(false);
+});

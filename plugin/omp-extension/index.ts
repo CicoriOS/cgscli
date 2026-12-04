@@ -212,6 +212,8 @@ export async function registerChannels(pi: ExtensionApi, via: FetchFn): Promise<
         contextWindow: m.contextWindow,
         maxTokens: m.maxTokens,
         ...(m.thinking ? { thinking: m.thinking } : {}),
+        // Keep Codex/OpenAI traffic on CGS's multiplexed /cgi/gateway/ws instead of direct OpenAI WS or raw SSE.
+        ...(p.channel === "cgs-codex" || p.channel === "cgs-openai" ? { preferWebsockets: false } : {}),
         cost: { input: m.price?.input ?? 0, output: m.price?.output ?? 0, cacheRead: m.price?.cacheRead ?? 0, cacheWrite: m.price?.cacheWrite ?? 0 },
       })),
     });
@@ -436,7 +438,12 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
   const gatewayTransport = async (req: Request): Promise<Response> => {
     if (resolvedGateway) return resolvedGateway(req);
     resolvingGateway ??= (async () => {
-      const probe = await openDaemonInferTunnel(remoteStateFile(agentDir), `infer:${randomUUID()}`);
+      let probe: Awaited<ReturnType<typeof openDaemonInferTunnel>> = null;
+      try {
+        probe = await openDaemonInferTunnel(remoteStateFile(agentDir), `infer:${randomUUID()}`);
+      } catch {
+        probe = null;
+      }
       if (probe) {
         let firstTunnel: typeof probe | null = probe;
         const bridge = createDaemonGatewayTransport({

@@ -175,6 +175,15 @@ export function createDaemonGatewayTransport(o: DaemonGatewayBridgeOptions): Dae
       let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
       let settledHead = false;
       let closedStream = false;
+      let cleanupAbort = () => {};
+
+      const sendAbort = (reason: string) => {
+        entry.aborted = true;
+        pending.delete(requestId);
+        try {
+          t.send(encodeIpcPacket(encodeEnvelope({ type: "ipc_abort", request_id: requestId, reason })));
+        } catch { /* ignore */ }
+      };
 
       const entry: PendingIpcRequest = {
         requestId,
@@ -186,24 +195,40 @@ export function createDaemonGatewayTransport(o: DaemonGatewayBridgeOptions): Dae
           for (const [k, v] of respHeaders) h.append(k, v);
           if (status === 204 || status === 304) {
             closedStream = true;
+            cleanupAbort();
             pending.delete(requestId);
             headPromise.resolve(new Response(null, { status, headers: h }));
             return;
           }
           const readable = new ReadableStream<Uint8Array>({
             start(c) { streamController = c; },
+            cancel() {
+              if (closedStream) return;
+              closedStream = true;
+              cleanupAbort();
+            },
           });
           headPromise.resolve(new Response(readable, { status, headers: h }));
         },
         onBody(chunk, eof) {
           if (!streamController || closedStream) return;
-          if (chunk.byteLength > 0) streamController.enqueue(chunk);
+          if (chunk.byteLength > 0) {
+            try {
+              streamController.enqueue(chunk);
+            } catch {
+              closedStream = true;
+              cleanupAbort();
+              return;
+            }
+          }
           if (eof) {
             closedStream = true;
+            cleanupAbort();
             try { streamController.close(); } catch { /* ignore */ }
           }
         },
         onError(error) {
+          cleanupAbort();
           if (!settledHead) {
             settledHead = true;
             headPromise.reject(error);
@@ -216,21 +241,19 @@ export function createDaemonGatewayTransport(o: DaemonGatewayBridgeOptions): Dae
       pending.set(requestId, entry);
 
       const onAbort = () => {
-        entry.aborted = true;
-        pending.delete(requestId);
+        cleanupAbort();
         // Explicit AbortSignal only: tell daemon to send CANCEL(requestId) upstream.
-        try {
-          t.send(encodeIpcPacket(encodeEnvelope({ type: "ipc_abort", request_id: requestId, reason: "signal_aborted" })));
-        } catch { /* ignore */ }
+        sendAbort("signal_aborted");
         const abortErr = req.signal.reason instanceof Error ? req.signal.reason : new DOMException("Aborted", "AbortError");
         if (!settledHead) {
           settledHead = true;
           headPromise.reject(abortErr);
         } else if (streamController && !closedStream) {
           closedStream = true;
-          try { streamController.error(abortErr); } catch { /* ignore */ }
+          try { streamController.error(abortErr); } catch { /* already closed */ }
         }
       };
+      cleanupAbort = () => req.signal.removeEventListener("abort", onAbort);
       req.signal.addEventListener("abort", onAbort, { once: true });
 
       const chunkSize = 65_536;
@@ -266,7 +289,7 @@ export function createDaemonGatewayTransport(o: DaemonGatewayBridgeOptions): Dae
       try {
         return await headPromise.promise;
       } finally {
-        if (closedStream) req.signal.removeEventListener("abort", onAbort);
+        if (closedStream) cleanupAbort();
       }
     },
     close() {

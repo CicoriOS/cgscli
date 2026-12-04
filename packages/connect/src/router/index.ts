@@ -6,7 +6,7 @@ import type { Router, RouterStatus } from "../contracts.ts";
 import { PRODUCTION_ROOT_KEYS, rootsFromHex, verifyBundle, type Roots, type TunnelConfig } from "./bundle.ts";
 import { defaultCarrierUrl, dialTunnel, HEALTH_PATH, makeWsCarrier, ORIGIN_HEADER, targetKey, type Carrier, type Target } from "./tunnel.ts";
 import { bootstrap } from "./bootstrap.ts";
-import { loadRanges, pinnedFetch, preferIps, probeIp, type CloudflarePreset } from "./cloudflare.ts";
+import { http2ResponseBody, loadRanges, pinnedFetch, preferIps, probeIp, type CloudflarePreset } from "./cloudflare.ts";
 import { proxyFor } from "./proxy.ts";
 
 export const CONTROL_PREFIX = "/_cgs-agent/";
@@ -435,19 +435,27 @@ function cleanHeaders(h: Headers): Headers {
 function h2Request(client: http2.ClientHttp2Session, method: string, p: string, headers: Record<string, string>, body: Uint8Array | undefined, signal: AbortSignal): Promise<Response> {
   const { promise, resolve, reject } = Promise.withResolvers<Response>();
   const req = client.request({ ...headers, ":method": method, ":path": p });
-  const onAbort = () => req.close(http2.constants.NGHTTP2_CANCEL);
+  let settled = false;
+  const onAbort = () => { try { req.close(http2.constants.NGHTTP2_CANCEL); } catch { /* ignore */ } };
+  const onPreError = (e: unknown) => {
+    signal.removeEventListener("abort", onAbort);
+    if (!settled) {
+      settled = true;
+      reject(e);
+    }
+  };
   signal.addEventListener("abort", onAbort, { once: true });
-  req.on("error", (e) => { reject(e); });
-  req.on("response", (h) => {
+  req.once("error", onPreError);
+  req.once("response", (h) => {
+    signal.removeEventListener("abort", onAbort);
+    req.removeListener("error", onPreError);
     const rh = new Headers();
     for (const [k, v] of Object.entries(h)) if (!k.startsWith(":") && v !== undefined) for (const x of Array.isArray(v) ? v : [v]) rh.append(k, String(x));
     for (const k of HOP) rh.delete(k);
     const status = Number(h[":status"]);
-    const stream = new ReadableStream<Uint8Array>({
-      start(c) { req.on("data", (d: Buffer) => c.enqueue(new Uint8Array(d))); req.on("end", () => { signal.removeEventListener("abort", onAbort); c.close(); }); req.on("error", (e) => c.error(e)); },
-      cancel() { req.close(http2.constants.NGHTTP2_CANCEL); },
-    });
-    resolve(new Response(status === 204 || status === 304 ? null : stream, { status, headers: rh }));
+    const stream = status === 204 || status === 304 ? null : http2ResponseBody(req, signal, () => {}, () => {});
+    settled = true;
+    resolve(new Response(stream, { status, headers: rh }));
   });
   req.end(body ? Buffer.from(body) : undefined);
   return promise;

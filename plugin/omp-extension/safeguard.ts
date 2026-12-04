@@ -327,6 +327,7 @@ function buildFallbackAuditModel(channel: Channel, modelId: string, account: Acc
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     ...(channel === "cgs-claude" ? { isOAuth: true } : {}),
     ...(channel === "cgs-codex" ? { applyPatchToolType: "freeform" } : {}),
+    ...(channel === "cgs-codex" || channel === "cgs-openai" ? { preferWebsockets: false } : {}),
     identity: { class: identityClass, ...(channel === "cgs-codex" ? { family: "gpt" } : {}) },
     compat: {},
   };
@@ -350,6 +351,7 @@ function resolveAuditModel(
       ...(hasInput ? {} : { input: account?.capabilities?.[modelId]?.input ?? ["text"] }),
       ...(channel === "cgs-claude" ? { isOAuth: true } : {}),
       ...(channel === "cgs-codex" && found.applyPatchToolType === undefined ? { applyPatchToolType: "freeform" } : {}),
+      ...(channel === "cgs-codex" || channel === "cgs-openai" ? { preferWebsockets: false } : {}),
     };
   }
   return buildFallbackAuditModel(channel, modelId, account);
