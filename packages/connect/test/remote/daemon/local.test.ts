@@ -478,3 +478,27 @@ describe("two windows of one desktop channel", () => {
     }
   });
 });
+
+  test("a long-polling request does not head-of-line block subsequent requests on the same local channel", async () => {
+    const gate = Promise.withResolvers<void>();
+    const host = new FakeHost();
+    const origRequest = host.request.bind(host);
+    host.request = async (req, who) => {
+      if (req.path === "/api/slow-poll") {
+        await gate.promise;
+        return { status: 200, body: { events: [] } };
+      }
+      return origRequest(req, who);
+    };
+    const w = await world({ createHost: () => host });
+    await w.unit.configure(CFG);
+    const tunnel = local(w.unit, w.tunnels, "u1");
+    tunnel.push({ type: "req", id: "main:poll", path: "/api/slow-poll", body: {} });
+    tunnel.push({ type: "req", id: "main:fast", path: "/api/info" });
+    await until(tunnel, () => res(tunnel, "main:fast") !== undefined, "fast request resolves while slow poll is blocked");
+    expect(res(tunnel, "main:fast")).toMatchObject({ status: 200 });
+    expect(res(tunnel, "main:poll")).toBeUndefined();
+    gate.resolve();
+    await until(tunnel, () => res(tunnel, "main:poll") !== undefined, "slow poll finishes after gate opens");
+    expect(res(tunnel, "main:poll")).toMatchObject({ status: 200 });
+  });

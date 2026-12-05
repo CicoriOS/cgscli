@@ -24,7 +24,10 @@ let active: Turn | undefined;
 let v2 = false;
 let entries: unknown[] = [];
 let leafId: string | undefined;
-
+let hostToolsLog: unknown[] = [];
+let hostToolResults: unknown[] = [];
+let setHostToolsDelayMs = 0;
+let failNextSetHostTools: string | undefined;
 const write = (frame: Record<string, unknown>): void => {
   fs.writeSync(1, `${JSON.stringify(frame)}\n`);
 };
@@ -59,6 +62,7 @@ function handle(cmd: Cmd): void {
         argv: process.argv.slice(2),
         pid: process.pid,
         sessionFile,
+        sessionId: sessionFile ? `sess:${sessionFile}` : `sess:mem-${process.pid}`,
         thinkingLevel: thinking,
         isStreaming: active !== undefined,
         isSettled: active === undefined,
@@ -136,6 +140,42 @@ function handle(cmd: Cmd): void {
       }
       return;
     }
+    case "set_host_tools": {
+      const tools = Array.isArray(cmd.tools) ? cmd.tools : [];
+      const finish = (): void => {
+        if (failNextSetHostTools) {
+          const err = failNextSetHostTools;
+          failNextSetHostTools = undefined;
+          fail(cmd, err);
+          return;
+        }
+        hostToolsLog.push(tools);
+        ok(cmd, { toolNames: tools.map((t: { name?: string }) => t.name) });
+      };
+      if (setHostToolsDelayMs > 0) {
+        const ms = setHostToolsDelayMs;
+        setHostToolsDelayMs = 0;
+        setTimeout(finish, ms);
+      } else {
+        finish();
+      }
+      return;
+    }
+    case "config_host_tools":
+      if (typeof cmd.delayMs === "number") setHostToolsDelayMs = cmd.delayMs;
+      if (typeof cmd.failNext === "string") failNextSetHostTools = cmd.failNext;
+      return ok(cmd);
+    case "get_host_tools_log":
+      return ok(cmd, { calls: hostToolsLog.slice(), results: hostToolResults.slice() });
+    case "emit_host_tool_call":
+      write({ type: "host_tool_call", id: cmd.callId, toolCallId: cmd.toolCallId ?? cmd.callId, toolName: cmd.toolName, arguments: cmd.arguments });
+      return ok(cmd);
+    case "emit_host_tool_cancel":
+      write({ type: "host_tool_cancel", id: `cancel-${cmd.targetId}`, targetId: cmd.targetId });
+      return ok(cmd);
+    case "host_tool_result":
+      hostToolResults.push(cmd);
+      return;
     default:
       return fail(cmd, `unknown command ${cmd.type}`);
   }

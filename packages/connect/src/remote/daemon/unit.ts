@@ -3,6 +3,7 @@
 // The omp-facing shell is module.ts.
 import fs from "node:fs";
 import { createHost, type ChildStatus, type Host, type HostOptions, type HostResponse, type SocketHandlers, type Who } from "../host/index.ts";
+import { createDesktopPluginAdaptor, type DesktopPluginAdaptor } from "../../desktop-plugin-adaptor/index.ts";
 import { createTokenManager, readAccount, type TokenManager } from "../../account.ts";
 import { DeviceRelay, remoteApi, type RelayAccount, type RelayCallbacks } from "./relay.ts";
 import { Sessions, type SessionsStatus } from "./sessions.ts";
@@ -163,6 +164,7 @@ export class RemoteUnit {
   #state: RemoteState | null = null;
   readonly #sessions: Sessions;
   readonly #live: LiveSessions;
+  readonly #pluginAdaptor: DesktopPluginAdaptor;
   /** The desktop channels of this unit: their streams live and die with them. */
   readonly #locals = new Set<LocalChannel>();
   readonly #infers = new Set<DaemonInferChannel>();
@@ -174,7 +176,14 @@ export class RemoteUnit {
   #providerPolling: Promise<void> | null = null;
   constructor(deps: UnitDeps) {
     this.#deps = deps;
-    this.#live = deps.live?.() ?? new LiveRegistry(() => this.#cfg?.deviceName ?? "this computer", { desktopHolds: (sessionPath) => this.#host?.desktopHolds(sessionPath) ?? false });
+    this.#live = deps.live?.() ?? new LiveRegistry(() => this.#cfg?.deviceName ?? "this computer", {
+      desktopHolds: (sessionPath) => this.#host?.desktopHolds(sessionPath) ?? false,
+      onRegistered: (sessionPath) => this.#host?.terminalTakeover?.(sessionPath),
+    });
+    this.#pluginAdaptor = createDesktopPluginAdaptor({
+      agentDir: () => this.#cfg?.agentDir,
+      terminalHolds: (sessionPath) => this.#terminalHolds(sessionPath),
+    });
     this.#file = new RemoteStateFile(deps.file);
     this.#sessions = new Sessions({
       credentials: () => this.#current().credentials,
@@ -389,6 +398,7 @@ export class RemoteUnit {
     this.#stopAccount();
     this.#stopGateways();
     await this.#host?.shutdown();
+    if (!this.#host) this.#pluginAdaptor.hostExtension.onShutdown?.();
     this.#host = null;
     // Third-party accounts are independent of the CGS login: keep their last snapshots and let settings open a
     // fresh provider service, but stop the background probe until a device is configured again.
@@ -421,6 +431,7 @@ export class RemoteUnit {
     // The registration is local (ADR 0047 section 6), so only the unit stopping ends it.
     this.#live.closeAll();
     await this.#host?.shutdown();
+    if (!this.#host) this.#pluginAdaptor.hostExtension.onShutdown?.();
     this.#host = null;
   }
 
@@ -451,6 +462,14 @@ export class RemoteUnit {
     };
   }
 
+  #terminalHolds(sessionPath: string): boolean {
+    return this.#live.list().some((live) => {
+      if (live.sessionPath === sessionPath) return true;
+      if (!live.sessionPath) return false;
+      try { return fs.realpathSync(live.sessionPath) === sessionPath; } catch { return false; }
+    });
+  }
+
   /** The session host is created on first use: a device nobody connects to never spawns an omp child. */
   #ensureHost(): Host {
     if (this.#host) return this.#host;
@@ -463,11 +482,8 @@ export class RemoteUnit {
       onTiming: (timing) => {
         for (const channel of this.#locals) channel.event("timing", timing);
       },
-      terminalHolds: (sessionPath) => this.#live.list().some((live) => {
-        if (live.sessionPath === sessionPath) return true;
-        if (!live.sessionPath) return false;
-        try { return fs.realpathSync(live.sessionPath) === sessionPath; } catch { return false; }
-      }),
+      terminalHolds: (sessionPath) => this.#terminalHolds(sessionPath),
+      extensions: [this.#pluginAdaptor.hostExtension],
     });
     return this.#host;
   }
@@ -477,6 +493,8 @@ export class RemoteUnit {
     return {
       request: async (req, who) => {
         const url = new URL(req.path, "http://host.invalid");
+        const adapted = this.#pluginAdaptor.handleUnitRequest(req, who);
+        if (adapted !== undefined) return adapted;
         if (req.method === "GET" && url.pathname === "/api/account") return this.#accountResponse();
         if (req.method === "GET" && url.pathname === "/api/capabilities") return this.#capabilitiesResponse(who, url);
         if (req.method === "POST" && url.pathname === "/api/children") {
@@ -546,6 +564,8 @@ export class RemoteUnit {
       },
       desktopHolds: (sessionPath) => this.#host?.desktopHolds(sessionPath) ?? false,
       isArchived: (sessionPath) => this.#ensureHost().isArchived(sessionPath),
+      releaseDesktop: (key) => this.#host?.releaseDesktop?.(key),
+      terminalTakeover: (sessionPath) => this.#host?.terminalTakeover?.(sessionPath),
       // The host is created by the first request (or by configure's warmCwd); these must not create one just to
       // retarget or refresh it.
       setActiveWorkspace: (cwd) => this.#host?.setActiveWorkspace(cwd),
@@ -612,6 +632,9 @@ export class RemoteUnit {
       who: (token) => ({ kind: "desktop", name: this.#cfg?.deviceName ?? "this computer", key: token ? `${key}:${token}` : key }),
       host: () => this.#lazyHost(),
       closed: (closed) => {
+        // The desktop app is gone: its plugin catalog, pending tool calls and long poll must not outlive the channel.
+        if (this.#host?.releaseDesktop) this.#host.releaseDesktop(closed.key);
+        else this.#pluginAdaptor.hostExtension.onDesktopDisconnect?.(closed.key);
         this.#locals.delete(closed);
       },
     });
@@ -962,7 +985,9 @@ class LocalChannel {
     }
     switch (message.type) {
       case "req":
-        return this.#request(message);
+        // HTTP-style requests (including long polls) must never head-of-line block stream frames or other requests.
+        void this.#request(message);
+        return;
       case "open":
         return this.#open(message);
       case "frame":
