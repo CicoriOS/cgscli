@@ -3,13 +3,13 @@
 // takes the first healthy one in this order, waiting a few seconds for better-ranked ones. The Cloudflare-fronted host
 // leads because it is the route we want by default.
 export const DEFAULT_CANDIDATES: readonly string[] = [
-  "https://apia.bmpss.top",
-  "https://ai.cicori.com",
-  "https://ai.cnklp.cn",
+  "https://apib.bmpss.top",
+  "https://aiapi.cnklp.cn",
+  "https://api.cicori.com",
 ];
 
 /** The server's own name: what a credential records as its origin, whichever candidate carried the login. */
-const LOGICAL_ORIGIN = "https://ai.cicori.com";
+const LOGICAL_ORIGIN = "https://api.cicori.com";
 
 /** CGS_BASE_URL replaces the whole list: a test server must never fall back to production. */
 export function candidatesFrom(env: NodeJS.ProcessEnv = process.env): string[] {

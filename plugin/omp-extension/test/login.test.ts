@@ -176,8 +176,10 @@ test("cgsLoginProvider auto-selects Device Code under SSH, stores logical origin
     },
     signal: undefined,
   });
-  expect(routed.every((u) => u.startsWith("https://mirror.example/cgi/client/"))).toBe(true);
-  expect(seen[0]).toBe("POST /cgi/client/auth/device-codes");
+  expect(routed).toContain("https://mirror.example/cgi/domains");
+  expect(routed.every((u) => u.startsWith("https://mirror.example/cgi/"))).toBe(true);
+  expect(seen[0]).toBe("GET /cgi/domains");
+  expect(seen[1]).toBe("POST /cgi/client/auth/device-codes");
   expect(shown[0]!.url).toBe("https://mirror.example/auth/device?user_code=ABCD-1234");
   expect(shown[0]!.instructions).toContain("code: ABCD-1234");
   expect(cred).toMatchObject({ access: "cgc_1", refresh: "cgr_1", enterpriseUrl: "https://logical.example", email: "alice@example.com" });

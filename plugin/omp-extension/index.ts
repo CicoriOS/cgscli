@@ -27,6 +27,8 @@ import {
   applyDefaultLayout,
   createConnect,
   createDaemonGatewayTransport,
+  fetchSiteDomains,
+  loginOrigin,
   resolveAgentDir,
   type DaemonGatewayTransport,
   type LayoutResult,
@@ -109,8 +111,14 @@ export function cgsLoginProvider(
     async login(cb: LoginCallbacks): Promise<CgsCredentials> {
       await route.ready();
       const trafficBase = route.upstream();
+      const loginBase = loginOrigin(
+        trafficBase,
+        await fetchSiteDomains(via, trafficBase, cb.signal),
+        candidatesFrom(env),
+        { allowServerListed: !env.CGS_BASE_URL?.trim() },
+      );
       const tokens = await oauthLogin({
-        baseUrl: trafficBase,
+        baseUrl: loginBase,
         signal: cb.signal,
         env,
         ...(options.mode ? { mode: options.mode } : {}),

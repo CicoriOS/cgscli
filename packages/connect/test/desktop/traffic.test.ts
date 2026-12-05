@@ -2,8 +2,8 @@ import { expect, test } from "bun:test";
 import { createTraffic } from "../../src/desktop/traffic.ts";
 import { ORIGIN_HEADER } from "../../src/router/tunnel.ts";
 
-const BLOCKED = "https://ai.cicori.com";
-const MIRROR = "https://apia.bmpss.top";
+const BLOCKED = "https://api.cicori.com";
+const MIRROR = "https://apib.bmpss.top";
 
 /** A network where only the mirror answers; the build-time logical origin is unreachable. */
 function mirrorOnly() {
