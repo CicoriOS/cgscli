@@ -6,7 +6,7 @@ import type { Router, RouterStatus } from "../contracts.ts";
 import { PRODUCTION_ROOT_KEYS, rootsFromHex, verifyBundle, type Roots, type TunnelConfig } from "./bundle.ts";
 import { defaultCarrierUrl, dialTunnel, HEALTH_PATH, makeWsCarrier, ORIGIN_HEADER, targetKey, type Carrier, type Target } from "./tunnel.ts";
 import { bootstrap } from "./bootstrap.ts";
-import { http2ResponseBody, loadRanges, pinnedFetch, preferIps, probeIp, type CloudflarePreset } from "./cloudflare.ts";
+import { http2Response, loadRanges, pinnedFetch, preferIps, probeIp, type CloudflarePreset, type PreferOptions } from "./cloudflare.ts";
 import { proxyFor } from "./proxy.ts";
 
 export const CONTROL_PREFIX = "/_cgs-agent/";
@@ -36,7 +36,7 @@ export interface RouterOptions {
    */
   cloudflare?: CloudflarePreset;
   /** Test seams for the Cloudflare selection. */
-  cloudflareHooks?: { probe?: typeof probeIp; pinned?: typeof pinnedFetch };
+  cloudflareHooks?: { probe?: typeof probeIp; pinned?: typeof pinnedFetch; resolve?: PreferOptions["resolve"] };
   /** Environment the proxy variables are read from (default `process.env`); see ADR 0029. */
   env?: NodeJS.ProcessEnv;
   /** How long a better-ranked candidate may still answer once a lower-ranked one has passed Bootstrap (default 3000 ms). */
@@ -127,28 +127,52 @@ export function createRouter(o: RouterOptions): RouterImpl {
 
   function closeSession() {
     const s = session; session = null;
-    void s?.then((c) => c.close(), () => {});
+    void s?.then((c) => c.close()).catch(() => {});
   }
 
   async function openSession(t: Target, keys: Uint8Array[], signal: AbortSignal): Promise<http2.ClientHttp2Session> {
     const stream = await dialTunnel(t, keys, signal, carrier);
-    const client = http2.connect(`http://${up.host}`, { createConnection: () => stream });
+    // A failed connect must not leave an unowned Duplex or a pending handshake.
+    stream.on("error", () => {});
+    let client: http2.ClientHttp2Session;
+    try {
+      client = http2.connect(`http://${up.host}`, { createConnection: () => stream });
+    } catch (error) {
+      stream.destroy();
+      throw error;
+    }
     const ready = Promise.withResolvers<void>();
     client.once("connect", () => ready.resolve());
-    client.on("error", (e) => ready.reject(e));
-    client.on("close", () => { if (session && client.destroyed) session = null; });
-    await ready.promise;
-    client.removeAllListeners("error");
-    client.on("error", () => {});
-    return client;
+    client.on("error", ready.reject);
+    client.once("close", () => ready.reject(new Error("HTTP/2 session closed during connect")));
+    const abort = () => ready.reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    try {
+      await ready.promise;
+      return client;
+    } catch (error) {
+      client.destroy();
+      throw error;
+    } finally {
+      signal.removeEventListener("abort", abort);
+    }
   }
 
   async function relayTarget(signal: AbortSignal): Promise<Target> {
     for (;;) {
+      signal.throwIfAborted();
       if (!cfg) throw new Error("no tunnel configuration");
       if (current) return current;
       if (!selecting) startSelect();
-      await Promise.race([selecting, new Promise<never>((_, rej) => signal.addEventListener("abort", () => rej(signal.reason), { once: true }))]);
+      const aborted = Promise.withResolvers<never>();
+      const abort = () => aborted.reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      try {
+        await Promise.race([selecting, aborted.promise]);
+      } finally {
+        signal.removeEventListener("abort", abort);
+      }
       if (!current) throw new Error("no relay endpoint is reachable");
     }
   }
@@ -248,17 +272,29 @@ export function createRouter(o: RouterOptions): RouterImpl {
     const u = new URL(req.url);
     for (let i = 0; i < RELAY_ATTEMPTS; i++) {
       let target: Target;
-      try { target = await relayTarget(req.signal); } catch (e) { last = e; break; }
+      try { target = await relayTarget(req.signal); } catch (e) {
+        req.signal.throwIfAborted();
+        last = e;
+        break;
+      }
       let dialed = false;
       try {
-        session ??= openSession(target, cfg!.gateway_keys, req.signal);
+        if (!session) {
+          const opening = openSession(target, cfg!.gateway_keys, req.signal).then((client) => {
+            client.once("close", () => { if (session === opening) session = null; });
+            return client;
+          }, (error: unknown) => {
+            if (session === opening) session = null;
+            throw error;
+          });
+          session = opening;
+        }
         const client = await session;
         dialed = true;
         return await h2Request(client, req.method, u.pathname + u.search, Object.fromEntries(cleanHeaders(req.headers)), body, req.signal);
       } catch (e) {
         last = e;
         if (req.signal.aborted) throw e;
-        if (!dialed) closeSession();
         tunnelFailed(target, e);
         if (dialed && !idempotent(req.method)) throw e; // request may have reached the server
       }
@@ -354,7 +390,8 @@ export function createRouter(o: RouterOptions): RouterImpl {
     const hosts = [...new Set(candidates.filter((c) => c.protocol === "https:").map((c) => c.hostname))];
     const { cidrs, source } = await loadRanges({ dir: o.dataDir, fetch: plainDirect, log });
     log(`cloudflare ranges: ${cidrs.length} (${source})`);
-    const per = await Promise.all(hosts.map(async (h) => ({ h, best: (await preferIps(h, cf!, { probe: o.cloudflareHooks?.probe, ranges: cidrs, log }))[0] })));
+    const { probe, resolve } = o.cloudflareHooks ?? {};
+    const per = await Promise.all(hosts.map(async (h) => ({ h, best: (await preferIps(h, cf!, { probe, resolve, ranges: cidrs, log }))[0] })));
     const win = per.filter((x) => x.best).sort((a, b) => a.best!.ms - b.best!.ms)[0];
     if (!win) return null;
     pin = { host: candidates.find((c) => c.hostname === win.h)!.host, ip: win.best!.ip, fetch: (o.cloudflareHooks?.pinned ?? pinnedFetch)(win.h, win.best!.ip) };
@@ -366,7 +403,10 @@ export function createRouter(o: RouterOptions): RouterImpl {
     if (candidates.length < 2 && !cf) return Promise.resolve();
     booting ??= (async () => {
       let won = await bootstrap(candidates, { direct, log, patienceMs: o.patienceMs });
-      if (!won && cf) won = await cloudflareSelect();
+      if (!won && cf) {
+        try { won = await cloudflareSelect(); }
+        catch (error) { log(`cloudflare selection failed: ${error instanceof Error ? error.message : error}`); }
+      }
       else if (won && pin && won.host !== pin.host) pin = null;
       if (won && won.origin !== up.origin) { log(`API origin selected: ${won.host}`); up = won; closeSession(); bump(); }
     })().finally(() => { booting = null; });
@@ -403,7 +443,11 @@ export function createRouter(o: RouterOptions): RouterImpl {
     let opened = false;
     let counted = false;
     ws.addEventListener("open", () => { opened = true; if (socketNode === node) handshakeFailures = 0; });
-    const refused = () => { if (!opened && !counted) { counted = true; void socketFailed(node); } };
+    const refused = () => {
+      if (opened || counted) return;
+      counted = true;
+      void socketFailed(node).catch((error) => log(`socket health check failed: ${error instanceof Error ? error.message : error}`));
+    };
     ws.addEventListener("error", refused);
     ws.addEventListener("close", refused);
     return ws;
@@ -433,32 +477,9 @@ function cleanHeaders(h: Headers): Headers {
 
 /** One HTTP/2 request on a tunnel session, returned as a streaming Response. */
 function h2Request(client: http2.ClientHttp2Session, method: string, p: string, headers: Record<string, string>, body: Uint8Array | undefined, signal: AbortSignal): Promise<Response> {
-  const { promise, resolve, reject } = Promise.withResolvers<Response>();
+  signal.throwIfAborted();
   const req = client.request({ ...headers, ":method": method, ":path": p });
-  let settled = false;
-  const onAbort = () => { try { req.close(http2.constants.NGHTTP2_CANCEL); } catch { /* ignore */ } };
-  const onPreError = (e: unknown) => {
-    signal.removeEventListener("abort", onAbort);
-    if (!settled) {
-      settled = true;
-      reject(e);
-    }
-  };
-  signal.addEventListener("abort", onAbort, { once: true });
-  req.once("error", onPreError);
-  req.once("response", (h) => {
-    signal.removeEventListener("abort", onAbort);
-    req.removeListener("error", onPreError);
-    const rh = new Headers();
-    for (const [k, v] of Object.entries(h)) if (!k.startsWith(":") && v !== undefined) for (const x of Array.isArray(v) ? v : [v]) rh.append(k, String(x));
-    for (const k of HOP) rh.delete(k);
-    const status = Number(h[":status"]);
-    const stream = status === 204 || status === 304 ? null : http2ResponseBody(req, signal, () => {}, () => {});
-    settled = true;
-    resolve(new Response(stream, { status, headers: rh }));
-  });
-  req.end(body ? Buffer.from(body) : undefined);
-  return promise;
+  return http2Response(req, method, body, signal, undefined, HOP);
 }
 
 export { rootsFromHex, seal, keyId, PRODUCTION_ROOT_KEYS, verifyBundle } from "./bundle.ts";

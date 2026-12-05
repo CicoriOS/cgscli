@@ -3,6 +3,7 @@ import http2 from "node:http2";
 import { Duplex } from "node:stream";
 import { ed25519, x25519 } from "@noble/curves/ed25519.js";
 import { createRouter, rootsFromHex, seal, keyId, makeWsCarrier, noiseResponder, type RouterImpl } from "../../src/router/index.ts";
+import { dialTunnel } from "../../src/router/tunnel.ts";
 
 const enc = (o: unknown) => new TextEncoder().encode(JSON.stringify(o));
 const b64 = (b: Uint8Array) => Buffer.from(b).toString("base64");
@@ -90,6 +91,47 @@ test("direct failure switches to the relay and the request completes over Noise+
   expect(router.status().version).toBeGreaterThan(v0);
   expect(router.status().endpoint).toBe("a@dns");
 });
+
+test("WebSocket upgrade failures settle and a successful carrier outlives its dial signal", async () => {
+  const server = Bun.serve({
+    port: 0,
+    fetch: (req, server) => new URL(req.url).pathname === "/echo" && server.upgrade(req) ? undefined : new Response(null, { status: 403 }),
+    websocket: { message(ws, data) { ws.send(data); } },
+  });
+  cleanup.push(() => server.stop(true));
+  const target = { endpoint: { id: "a", host: "127.0.0.1", port: server.port!, tls: false } };
+  const carrier = (path: string) => makeWsCarrier(() => `ws://127.0.0.1:${server.port}${path}`, {});
+  await expect(carrier("/refuse")(target, new AbortController().signal)).rejects.toThrow(/carrier/);
+  const ac = new AbortController();
+  const conn = await carrier("/echo")(target, ac.signal);
+  try {
+    ac.abort();
+    conn.write(Uint8Array.of(1, 2, 3));
+    expect(await conn.read()).toEqual(Uint8Array.of(1, 2, 3));
+    const pending = conn.read();
+    conn.close();
+    await expect(pending).rejects.toThrow("tunnel carrier closed");
+  } finally {
+    conn.close();
+  }
+}, 1000);
+
+test("aborting while the relay's handshake reply is pending closes the carrier", async () => {
+  const ac = new AbortController();
+  const read = Promise.withResolvers<Uint8Array>();
+  const waiting = Promise.withResolvers<void>();
+  let closed = 0;
+  const dial = dialTunnel({ endpoint: { id: "a", host: "localhost", port: 443, tls: true } }, [gwPub], ac.signal, async () => ({
+    write() {},
+    read() { waiting.resolve(); return read.promise; },
+    close() { closed++; read.reject(new Error("closed")); },
+  }));
+  const result = dial.catch((error: unknown) => error);
+  await waiting.promise;
+  ac.abort(new Error("test abort"));
+  expect(await result).toMatchObject({ message: "tunnel a@dns: test abort" });
+  expect(closed).toBe(1);
+}, 1000);
 
 test("without a tunnel config a direct failure is a 502, not a hang", async () => {
   router = createRouter({ upstream: "https://api.example.com", roots, directFetch: async () => { throw new Error("down"); } });

@@ -64,6 +64,10 @@ const SYSTEM_TIMERS: AccountTimers = {
   clearInterval: (id) => clearInterval(id as ReturnType<typeof setInterval>),
 };
 
+function reportPollError(error: unknown): void {
+  console.error("cgsconnect: account refresh failed:", error);
+}
+
 export interface AccountCredentials {
   baseUrl: string;
   accessToken: string;
@@ -136,8 +140,8 @@ export class AccountPoller {
   /** One check of each kind now, then on their intervals. */
   start(): void {
     this.#schedule();
-    void this.refreshSync();
-    void this.refreshAccount();
+    void this.refreshSync().catch(reportPollError);
+    void this.refreshAccount().catch(reportPollError);
   }
 
   stop(): void {
@@ -167,8 +171,8 @@ export class AccountPoller {
 
   #schedule(): void {
     if (this.#syncTimer !== null || this.#revoked) return;
-    this.#syncTimer = this.#timers.setInterval(() => void this.refreshSync(), this.#o.syncIntervalMs ?? SYNC_INTERVAL_MS);
-    this.#accountTimer = this.#timers.setInterval(() => void this.refreshAccount(), this.#o.accountIntervalMs ?? ACCOUNT_INTERVAL_MS);
+    this.#syncTimer = this.#timers.setInterval(() => void this.refreshSync().catch(reportPollError), this.#o.syncIntervalMs ?? SYNC_INTERVAL_MS);
+    this.#accountTimer = this.#timers.setInterval(() => void this.refreshAccount().catch(reportPollError), this.#o.accountIntervalMs ?? ACCOUNT_INTERVAL_MS);
   }
 
   async #resolveCreds(): Promise<AccountCredentials | null> {

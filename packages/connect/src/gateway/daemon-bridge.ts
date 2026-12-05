@@ -3,12 +3,14 @@
 // only an explicit `AbortSignal` triggers `ipc_abort` -> `CANCEL`.
 import { randomUUID } from "node:crypto";
 import type { CloudflarePreset } from "../router/cloudflare.ts";
+import { createGatewayResponse, gatewayAbortError } from "./response.ts";
 import {
   GatewayError,
   type GatewayMuxClient,
   type GatewayRequestSpec,
 } from "./client.ts";
 import {
+  DEFAULT_CHUNK_BYTES,
   INFER_CHANNEL_PREFIX,
   IpcPacketReader,
   decodeEnvelope,
@@ -39,12 +41,41 @@ export interface DaemonGatewayTransport {
   close(): void;
 }
 
-interface PendingIpcRequest {
-  requestId: string;
-  aborted: boolean;
-  onHead(status: number, headers: HeaderPair[]): void;
-  onBody(chunk: Uint8Array, eof: boolean): void;
-  onError(err: Error): void;
+interface IpcConnection {
+  tunnel?: DaemonTunnelLike;
+  attached: boolean;
+  error?: Error;
+  waiters: Set<ReturnType<typeof Promise.withResolvers<DaemonTunnelLike>>>;
+  pending: Map<string, ReturnType<typeof createGatewayResponse>>;
+}
+
+function closedTransport(): GatewayError {
+  return new GatewayError("gateway_closed", "Daemon gateway transport closed");
+}
+
+function closeTunnel(tunnel: DaemonTunnelLike): void {
+  try { tunnel.close(); } catch { /* disconnected; preserve the original failure */ }
+}
+
+function sendPacket(tunnel: DaemonTunnelLike, ctrl: IpcGatewayCtrl, payload?: Uint8Array): void {
+  if (!tunnel.send(encodeIpcPacket(encodeEnvelope(ctrl, payload)))) {
+    throw new GatewayError("daemon_ipc_closed", "Daemon gateway IPC send failed");
+  }
+}
+
+async function waitForReady(connection: IpcConnection, signal: AbortSignal): Promise<DaemonTunnelLike> {
+  if (signal.aborted) throw gatewayAbortError(signal);
+  if (connection.error) throw connection.error;
+  const waiter = Promise.withResolvers<DaemonTunnelLike>();
+  const abort = () => waiter.reject(gatewayAbortError(signal));
+  connection.waiters.add(waiter);
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    return await waiter.promise;
+  } finally {
+    connection.waiters.delete(waiter);
+    signal.removeEventListener("abort", abort);
+  }
 }
 
 function collectProxyEnv(env: NodeJS.ProcessEnv): Record<string, string> {
@@ -57,107 +88,82 @@ function collectProxyEnv(env: NodeJS.ProcessEnv): Record<string, string> {
 }
 
 export function createDaemonGatewayTransport(o: DaemonGatewayBridgeOptions): DaemonGatewayTransport {
-  let tunnel: DaemonTunnelLike | null = null;
-  let connecting: Promise<DaemonTunnelLike> | null = null;
+  let connection: IpcConnection | undefined;
   let closed = false;
-  const pending = new Map<string, PendingIpcRequest>();
 
-  const dropTunnel = (err: Error) => {
-    tunnel = null;
-    connecting = null;
-    for (const [id, req] of pending) {
-      pending.delete(id);
-      if (!req.aborted) req.onError(err);
-    }
+  const dropTunnel = (target: IpcConnection, error: Error, close = true) => {
+    if (connection !== target) return;
+    connection = undefined;
+    target.error = error;
+    for (const waiter of target.waiters) waiter.reject(error);
+    target.waiters.clear();
+    for (const req of target.pending.values()) req.onError(error);
+    if (close && target.tunnel) closeTunnel(target.tunnel);
   };
 
-  const ensureTunnel = (): Promise<DaemonTunnelLike> => {
-    if (closed) return Promise.reject(new GatewayError("gateway_closed", "Daemon gateway transport closed"));
-    if (tunnel) return Promise.resolve(tunnel);
-    if (connecting) return connecting;
-
-    connecting = (async () => {
+  const connect = async (target: IpcConnection) => {
+    try {
       const t = await o.openTunnel();
-      if (closed) {
-        t.close();
-        throw new GatewayError("gateway_closed", "Daemon gateway transport closed");
+      if (connection !== target) {
+        closeTunnel(t);
+        return;
       }
-      const ready = Promise.withResolvers<void>();
+      target.tunnel = t;
       const reader = new IpcPacketReader();
 
       t.start(
         (chunk) => {
+          if (connection !== target) return;
           try {
             reader.push(chunk, (packet) => {
+              if (connection !== target) return;
               const { ctrl, payload } = decodeEnvelope<IpcGatewayCtrl>(packet);
-              if (ctrl.type === "ipc_hello_ok") {
-                ready.resolve();
-                return;
-              }
-              if (ctrl.type === "resp_head") {
-                pending.get(ctrl.request_id)?.onHead(ctrl.status, ctrl.headers);
-                return;
-              }
-              if (ctrl.type === "resp_body") {
-                const req = pending.get(ctrl.request_id);
-                if (!req) return;
-                req.onBody(payload, ctrl.eof);
-                if (ctrl.eof) pending.delete(ctrl.request_id);
-                return;
-              }
-              if (ctrl.type === "stream_error") {
-                const req = pending.get(ctrl.request_id);
-                if (!req) return;
-                pending.delete(ctrl.request_id);
-                req.onError(new GatewayError(ctrl.code, ctrl.message));
+              switch (ctrl.type) {
+                case "ipc_hello_ok":
+                  target.attached = true;
+                  for (const waiter of target.waiters) waiter.resolve(t);
+                  target.waiters.clear();
+                  break;
+                case "resp_head":
+                  target.pending.get(ctrl.request_id)?.onHead(ctrl.status, ctrl.headers);
+                  break;
+                case "resp_body":
+                  target.pending.get(ctrl.request_id)?.onBody(payload, ctrl.eof);
+                  break;
+                case "stream_error":
+                  target.pending.get(ctrl.request_id)?.onError(new GatewayError(ctrl.code, ctrl.message));
+                  break;
               }
             });
           } catch (e) {
-            const err = e instanceof Error ? e : new Error(String(e));
-            ready.reject(err);
-            t.close();
-            dropTunnel(err);
+            dropTunnel(target, e instanceof Error ? e : new Error(String(e)));
           }
         },
         (reason) => {
           const err = new GatewayError("daemon_ipc_closed", reason ? `Daemon gateway IPC closed: ${reason}` : "Daemon gateway IPC closed");
-          ready.reject(err);
-          dropTunnel(err);
+          dropTunnel(target, err, false);
         },
       );
 
-      t.send(
-        encodeIpcPacket(
-          encodeEnvelope({
-            type: "ipc_hello",
-            agentDir: o.agentDir,
-            ...(o.dataDir ? { dataDir: o.dataDir } : {}),
-            upstream: o.upstream,
-            ...(o.cloudflare ? { cloudflare: o.cloudflare } : {}),
-            env: collectProxyEnv(o.env ?? process.env),
-          }),
-        ),
-      );
-      await ready.promise;
-      tunnel = t;
-      connecting = null;
-      return t;
-    })().catch((e) => {
-      connecting = null;
-      throw e;
-    });
-    return connecting;
+      if (connection === target) {
+        sendPacket(t, {
+          type: "ipc_hello",
+          agentDir: o.agentDir,
+          ...(o.dataDir ? { dataDir: o.dataDir } : {}),
+          upstream: o.upstream,
+          ...(o.cloudflare ? { cloudflare: o.cloudflare } : {}),
+          env: collectProxyEnv(o.env ?? process.env),
+        });
+      }
+    } catch (e) {
+      dropTunnel(target, e instanceof Error ? e : new Error(String(e)));
+    }
   };
 
   return {
     async fetch(req: Request): Promise<Response> {
-      if (req.signal.aborted) {
-        throw req.signal.reason instanceof Error ? req.signal.reason : new DOMException("Aborted", "AbortError");
-      }
-      const t = await ensureTunnel();
-      if (req.signal.aborted) {
-        throw req.signal.reason instanceof Error ? req.signal.reason : new DOMException("Aborted", "AbortError");
-      }
+      if (req.signal.aborted) throw gatewayAbortError(req.signal);
+      if (closed) throw closedTransport();
       const u = new URL(req.url);
       const headers: HeaderPair[] = [];
       req.headers.forEach((value, key) => {
@@ -166,137 +172,56 @@ export function createDaemonGatewayTransport(o: DaemonGatewayBridgeOptions): Dae
         }
       });
       const body = req.body ? new Uint8Array(await req.arrayBuffer()) : new Uint8Array(0);
-      if (req.signal.aborted) {
-        throw req.signal.reason instanceof Error ? req.signal.reason : new DOMException("Aborted", "AbortError");
+      if (req.signal.aborted) throw gatewayAbortError(req.signal);
+      if (closed) throw closedTransport();
+
+      let target = connection;
+      if (!target) {
+        target = { attached: false, waiters: new Set(), pending: new Map() };
+        connection = target;
+        void connect(target);
       }
+      const t = target.attached ? target.tunnel! : await waitForReady(target, req.signal);
+      if (req.signal.aborted) throw gatewayAbortError(req.signal);
+      // A close racing the hello acknowledgement must not publish or use the dead tunnel.
+      if (target.error) throw target.error;
 
       const requestId = randomUUID();
-      const headPromise = Promise.withResolvers<Response>();
-      let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
-      let settledHead = false;
-      let closedStream = false;
-      let cleanupAbort = () => {};
-
-      const sendAbort = (reason: string) => {
-        entry.aborted = true;
-        pending.delete(requestId);
+      const pending = target.pending;
+      const response = createGatewayResponse(req, () => {
+        // Only an explicit signal abort sends ipc_abort; close and reader.cancel only detach locally.
         try {
-          t.send(encodeIpcPacket(encodeEnvelope({ type: "ipc_abort", request_id: requestId, reason })));
-        } catch { /* ignore */ }
-      };
-
-      const entry: PendingIpcRequest = {
-        requestId,
-        aborted: false,
-        onHead(status, respHeaders) {
-          if (settledHead) return;
-          settledHead = true;
-          const h = new Headers();
-          for (const [k, v] of respHeaders) h.append(k, v);
-          if (status === 204 || status === 304) {
-            closedStream = true;
-            cleanupAbort();
-            pending.delete(requestId);
-            headPromise.resolve(new Response(null, { status, headers: h }));
-            return;
-          }
-          const readable = new ReadableStream<Uint8Array>({
-            start(c) { streamController = c; },
-            cancel() {
-              if (closedStream) return;
-              closedStream = true;
-              cleanupAbort();
-            },
-          });
-          headPromise.resolve(new Response(readable, { status, headers: h }));
-        },
-        onBody(chunk, eof) {
-          if (!streamController || closedStream) return;
-          if (chunk.byteLength > 0) {
-            try {
-              streamController.enqueue(chunk);
-            } catch {
-              closedStream = true;
-              cleanupAbort();
-              return;
-            }
-          }
-          if (eof) {
-            closedStream = true;
-            cleanupAbort();
-            try { streamController.close(); } catch { /* ignore */ }
-          }
-        },
-        onError(error) {
-          cleanupAbort();
-          if (!settledHead) {
-            settledHead = true;
-            headPromise.reject(error);
-          } else if (streamController && !closedStream) {
-            closedStream = true;
-            try { streamController.error(error); } catch { /* ignore */ }
-          }
-        },
-      };
-      pending.set(requestId, entry);
-
-      const onAbort = () => {
-        cleanupAbort();
-        // Explicit AbortSignal only: tell daemon to send CANCEL(requestId) upstream.
-        sendAbort("signal_aborted");
-        const abortErr = req.signal.reason instanceof Error ? req.signal.reason : new DOMException("Aborted", "AbortError");
-        if (!settledHead) {
-          settledHead = true;
-          headPromise.reject(abortErr);
-        } else if (streamController && !closedStream) {
-          closedStream = true;
-          try { streamController.error(abortErr); } catch { /* already closed */ }
+          sendPacket(t, { type: "ipc_abort", request_id: requestId, reason: "signal_aborted" });
+        } catch (e) {
+          dropTunnel(target, e instanceof Error ? e : new Error(String(e)));
         }
-      };
-      cleanupAbort = () => req.signal.removeEventListener("abort", onAbort);
-      req.signal.addEventListener("abort", onAbort, { once: true });
+      }, () => pending.delete(requestId));
+      pending.set(requestId, response);
 
-      const chunkSize = 65_536;
-      const firstEnd = Math.min(chunkSize, body.byteLength);
-      t.send(
-        encodeIpcPacket(
-          encodeEnvelope(
-            {
-              type: "req_head",
-              request_id: requestId,
-              method: req.method.toUpperCase(),
-              path: `${u.pathname}${u.search}`,
-              headers,
-              eof: firstEnd >= body.byteLength,
-            },
-            body.subarray(0, firstEnd),
-          ),
-        ),
-      );
-      let seq = 1;
-      for (let off = firstEnd; off < body.byteLength; off += chunkSize) {
-        const end = Math.min(off + chunkSize, body.byteLength);
-        t.send(
-          encodeIpcPacket(
-            encodeEnvelope(
-              { type: "req_body", request_id: requestId, seq: seq++, eof: end >= body.byteLength },
-              body.subarray(off, end),
-            ),
-          ),
-        );
-      }
-
+      const firstEnd = Math.min(DEFAULT_CHUNK_BYTES, body.byteLength);
       try {
-        return await headPromise.promise;
-      } finally {
-        if (closedStream) cleanupAbort();
+        sendPacket(t, {
+          type: "req_head",
+          request_id: requestId,
+          method: req.method.toUpperCase(),
+          path: `${u.pathname}${u.search}`,
+          headers,
+          eof: firstEnd >= body.byteLength,
+        }, body.subarray(0, firstEnd));
+        let seq = 1;
+        for (let off = firstEnd; off < body.byteLength && pending.has(requestId); off += DEFAULT_CHUNK_BYTES) {
+          const end = Math.min(off + DEFAULT_CHUNK_BYTES, body.byteLength);
+          sendPacket(t, { type: "req_body", request_id: requestId, seq: seq++, eof: end >= body.byteLength }, body.subarray(off, end));
+        }
+      } catch (e) {
+        dropTunnel(target, e instanceof Error ? e : new Error(String(e)));
       }
+      return response.promise;
     },
     close() {
+      if (closed) return;
       closed = true;
-      const t = tunnel;
-      dropTunnel(new GatewayError("gateway_closed", "Daemon gateway transport closed"));
-      t?.close();
+      if (connection) dropTunnel(connection, closedTransport());
     },
   };
 }
@@ -308,7 +233,7 @@ export class DaemonInferChannel {
   readonly #onClose: () => void;
   readonly #reader = new IpcPacketReader();
   readonly #uploads = new Map<string, { method: string; path: string; headers: HeaderPair[]; chunks: Uint8Array[]; nextSeq: number }>();
-  readonly #attachedRequests = new Set<string>();
+  readonly #attachedRequests = new Map<string, { cancel: ReturnType<GatewayMuxClient["submit"]>["cancel"]; nextSeq: number }>();
   #client: GatewayMuxClient | null = null;
   #ended = false;
 
@@ -323,22 +248,27 @@ export class DaemonInferChannel {
   }
 
   start(): void {
-    this.#tunnel.start(
-      (chunk) => {
-        if (this.#ended) return;
-        try {
-          this.#reader.push(chunk, (packet) => this.#handlePacket(packet));
-        } catch {
-          this.shutdown();
-        }
-      },
-      () => this.#detach(),
-    );
+    try {
+      this.#tunnel.start(
+        (chunk) => {
+          if (this.#ended) return;
+          try {
+            this.#reader.push(chunk, (packet) => this.#handlePacket(packet));
+          } catch {
+            this.shutdown();
+          }
+        },
+        () => this.#detach(),
+      );
+    } catch {
+      this.shutdown();
+    }
   }
 
   shutdown(): void {
+    if (this.#ended) return;
     this.#detach();
-    try { this.#tunnel.close(); } catch { /* ignore */ }
+    closeTunnel(this.#tunnel);
   }
 
   #detach(): void {
@@ -347,15 +277,21 @@ export class DaemonInferChannel {
     // Intentional: local IPC teardown only stops forwarding to this dead CLI; NEVER cancels in-flight upstream requests!
     this.#uploads.clear();
     this.#attachedRequests.clear();
-    this.#onClose();
+    this.#client = null;
+    try { this.#onClose(); } catch { /* owner teardown must not escape the tunnel callback */ }
   }
 
   #send(ctrl: IpcGatewayCtrl, payload?: Uint8Array): void {
     if (this.#ended) return;
-    this.#tunnel.send(encodeIpcPacket(encodeEnvelope(ctrl, payload)));
+    try {
+      sendPacket(this.#tunnel, ctrl, payload);
+    } catch {
+      this.shutdown();
+    }
   }
 
   #handlePacket(packet: Uint8Array): void {
+    if (this.#ended) return;
     const { ctrl, payload } = decodeEnvelope<IpcGatewayCtrl>(packet);
     if (ctrl.type === "ipc_hello") {
       this.#client = this.#resolveClient(ctrl);
@@ -365,6 +301,10 @@ export class DaemonInferChannel {
     if (!this.#client) return;
 
     if (ctrl.type === "req_head") {
+      if (this.#uploads.has(ctrl.request_id) || this.#attachedRequests.has(ctrl.request_id)) {
+        this.shutdown();
+        return;
+      }
       if (ctrl.eof) {
         this.#submitToGateway({
           requestId: ctrl.request_id,
@@ -417,8 +357,9 @@ export class DaemonInferChannel {
 
     if (ctrl.type === "ipc_abort") {
       this.#uploads.delete(ctrl.request_id);
+      const cancel = this.#attachedRequests.get(ctrl.request_id)?.cancel;
       this.#attachedRequests.delete(ctrl.request_id);
-      this.#client.cancel(ctrl.request_id, ctrl.reason ?? "ipc_abort");
+      cancel?.(ctrl.reason ?? "ipc_abort");
     }
   }
 
@@ -426,16 +367,17 @@ export class DaemonInferChannel {
     const client = this.#client;
     if (!client || !spec.requestId) return;
     const id = spec.requestId;
-    this.#attachedRequests.add(id);
-    client.submit(spec, {
+    const handle = client.submit(spec, {
       onHead: (status, headers) => {
         if (!this.#attachedRequests.has(id)) return;
         this.#send({ type: "resp_head", request_id: id, seq: 1, status, headers });
       },
       onBody: (chunk, eof) => {
-        if (!this.#attachedRequests.has(id)) return;
-        this.#send({ type: "resp_body", request_id: id, seq: 0, eof }, chunk);
+        const attached = this.#attachedRequests.get(id);
+        if (!attached) return;
+        const seq = attached.nextSeq++;
         if (eof) this.#attachedRequests.delete(id);
+        this.#send({ type: "resp_body", request_id: id, seq, eof }, chunk);
       },
       onError: (err) => {
         if (!this.#attachedRequests.has(id)) return;
@@ -444,6 +386,7 @@ export class DaemonInferChannel {
         this.#send({ type: "stream_error", request_id: id, code, message: err.message });
       },
     });
+    this.#attachedRequests.set(id, { cancel: handle.cancel, nextSeq: 2 });
   }
 }
 

@@ -3,9 +3,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { credentialsPath, readAccount, writeAccount } from "../../../src/account.ts";
 import type { ChildStatus, Host, HostOptions, HostResponse, SocketHandlers, Who } from "../../../src/remote/host/index.ts";
-import type { AccountTimers } from "../../../src/remote/daemon/account.ts";
+import { AccountPoller, SYNC_INTERVAL_MS, type AccountTimers } from "../../../src/remote/daemon/account.ts";
 import type { LiveTunnel } from "../../../src/remote/daemon/live.ts";
 import { makeHost, sandbox, teardown } from "../../../src/remote/host/test/helpers.ts";
 import { RemoteUnit, type Configure, type LiveSessions, type UnitDeps } from "../../../src/remote/daemon/unit.ts";
@@ -212,6 +213,43 @@ async function flush(): Promise<void> {
 
 const res = (tunnel: Tunnel, id: string): Record<string, unknown> | undefined => tunnel.messages().find((m) => m.type === "res" && m.id === id);
 
+test("startup and periodic account polls report a cache write failure and can poll again", async () => {
+  const { dir } = await world();
+  writeAccount(dir, { baseUrl: CFG.baseUrl, accessToken: CFG.accessToken, refreshToken: "cgr_test", expiresAt: Date.now() + 60_000, models: [], pricing: {}, capabilities: {} });
+  let syncTick!: () => void;
+  const poller = new AccountPoller({
+    credentials: () => ({ agentDir: dir, baseUrl: CFG.baseUrl, accessToken: CFG.accessToken }),
+    timers: {
+      setInterval(handler, ms) { if (ms === SYNC_INTERVAL_MS) syncTick = handler; return ms; },
+      clearInterval() {},
+    },
+    fetch: async (req) => new URL(req.url).pathname === "/cgi/client/bootstrap"
+      ? Response.json({ models: { "claude-new": { family: "anthropic" } } })
+      : Response.json({}, { status: 500 }),
+  });
+  const diskError = new Error("no space left for the credential cache");
+  const renameSync = fs.renameSync;
+  const rename = spyOn(fs, "renameSync").mockImplementation((from, to) => {
+    if (to === credentialsPath(dir)) throw diskError;
+    renameSync(from, to);
+  });
+  const log = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    poller.start();
+    await flush();
+    expect(log).toHaveBeenCalledWith("cgsconnect: account refresh failed:", diskError);
+    syncTick();
+    await flush();
+    expect(log).toHaveBeenCalledTimes(2);
+  } finally {
+    rename.mockRestore();
+    log.mockRestore();
+    poller.stop();
+  }
+  await poller.refreshSync();
+  expect(readAccount(dir)?.models).toEqual(["claude-new"]);
+});
+
 /** The last control frame of one stream, as the host sent it inside a `frame` message. */
 const control = (tunnel: Tunnel, cid: string): Record<string, unknown> | undefined =>
   tunnel
@@ -222,6 +260,17 @@ const control = (tunnel: Tunnel, cid: string): Record<string, unknown> | undefin
     .at(-1);
 
 describe("a local channel with the remote switch off", () => {
+  test("an invalid request URL gets a response without blocking the next request", async () => {
+    const w = await world();
+    await w.unit.configure(CFG);
+    const tunnel = local(w.unit, w.tunnels, "u1");
+    tunnel.push({ type: "req", id: "bad", path: "http://[" });
+    tunnel.push({ type: "req", id: "next", path: "/api/info" });
+    await until(tunnel, () => res(tunnel, "next") !== undefined, "the following response");
+    expect(res(tunnel, "bad")).toMatchObject({ status: 400, body: { error: "invalid_path" } });
+    expect(res(tunnel, "next")).toMatchObject({ status: 200 });
+  });
+
   test("req reaches the host with who = desktop and the device name", async () => {
     const w = await world();
     await w.unit.configure(CFG);

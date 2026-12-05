@@ -82,6 +82,21 @@ test("server without a tunnel clears it; 401 logs out and stops account polling"
   p.stop();
 });
 
+test("polling callback failures settle as errors and don't poison the next refresh", async () => {
+  const { router } = fakeRouter({
+    "/cgi/client/bootstrap": ok(BOOTSTRAP_BODY),
+    "/cgi/client/account": ok(ACCOUNT_BODY),
+  });
+  let throwing = true;
+  const callback = () => { if (throwing) throw new Error("consumer failed"); };
+  const poller = new Poller({ router, credentials: creds, client, onBootstrap: callback, onAccount: callback });
+  expect(await poller.refreshSync()).toBe("error");
+  expect(await poller.refreshAccount()).toBe("error");
+  throwing = false;
+  expect(await poller.refreshSync()).toBe("ok");
+  expect(await poller.refreshAccount()).toBe("ok");
+});
+
 test("a failed account refresh keeps the last value and marks it stale", async () => {
   let fail = false;
   const f = fakeRouter({

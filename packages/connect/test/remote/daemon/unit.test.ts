@@ -95,7 +95,7 @@ afterEach(() => {
   for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
 });
 
-async function world(file?: string): Promise<World> {
+async function world(file?: string, apiOverride?: UnitDeps["api"]): Promise<World> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "remote-unit-"));
   dirs.push(dir);
   const stateFile = file ?? path.join(dir, "remote.json");
@@ -111,11 +111,11 @@ async function world(file?: string): Promise<World> {
       links.push(link);
       return link;
     },
-    api: async (_account, enabled) => {
+    api: apiOverride ?? (async (_account, enabled) => {
       api.calls.push(enabled);
       if (enabled === true && api.refuse) throw new Error("remote_not_allowed");
       return { allowed: !api.refuse, enabled: enabled ?? false };
-    },
+    }),
     createVerifier: async () => verifier,
     now: () => clock.now,
     // The account poller starts with configure; tests must not reach relay.example.
@@ -332,6 +332,23 @@ describe("the device switch", () => {
     expect(w.links[0]!.stopped).toBe(true);
   });
 
+  test("a failed switch restore from an old link does not stop its replacement", async () => {
+    const restore = Promise.withResolvers<{ allowed: boolean; enabled: boolean }>();
+    let enabledCalls = 0;
+    const w = await world(undefined, async (_account, enabled) =>
+      enabled && ++enabledCalls === 2 ? restore.promise : { allowed: true, enabled: enabled ?? false },
+    );
+    await w.unit.configure(CFG);
+    await w.unit.setPassword(PASSWORD);
+    await w.unit.enable();
+    w.links[0]!.cb.disconnected(4409);
+    expect(enabledCalls).toBe(2);
+    await w.unit.configure({ ...CFG, deviceId: 2 });
+    restore.reject(new Error("old link refused"));
+    expect(await w.unit.status()).toMatchObject({ refused: null, online: true });
+    expect(w.links[1]!.stopped).toBe(false);
+  });
+
   test("forget removes the password and every browser and switches off", async () => {
     const w = await enabledWorld();
     const b = new Browser(w.links[0]!, "s1", new MemoryStore(), "Laptop", PASSWORD);
@@ -344,6 +361,27 @@ describe("the device switch", () => {
 });
 
 describe("a browser connecting", () => {
+  test("invalid routes and rejected host requests reply on the wire without ending the session", async () => {
+    const w = await enabledWorld();
+    const b = new Browser(w.links[0]!, "s1", new MemoryStore(), "Laptop", PASSWORD);
+    const request = w.host.request.bind(w.host);
+    w.host.request = async (req, who) => {
+      if (req.path === "/api/sessions") throw new Error("session catalog unavailable");
+      return request(req, who);
+    };
+    await b.connect();
+    await b.say({ k: "req", id: "bad", method: "GET", path: "http://[" });
+    await b.say({ k: "req", id: "rejected", method: "GET", path: "/api/sessions" });
+    await b.say({ k: "req", id: "next", method: "GET", path: "/api/info" });
+    const replies = b.messages.filter((m) => m.k === "res");
+    expect(replies).toEqual([
+      { k: "res", id: "bad", status: 400, body: { error: "invalid_path" } },
+      { k: "res", id: "rejected", status: 503, body: { error: "session catalog unavailable" } },
+      { k: "res", id: "next", status: 200, body: { echo: "/api/info" } },
+    ]);
+    expect(w.links[0]!.hungUp).toEqual([]);
+  });
+
   test("the first connection authenticates by password, gets control and reaches the host", async () => {
     const w = await enabledWorld();
     const b = new Browser(w.links[0]!, "s1", new MemoryStore(), "Laptop", PASSWORD);

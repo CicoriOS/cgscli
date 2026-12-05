@@ -492,7 +492,8 @@ export class RemoteUnit {
     const pendingLive = new Map<string, symbol>();
     return {
       request: async (req, who) => {
-        const url = new URL(req.path, "http://host.invalid");
+        const url = URL.parse(req.path, "http://host.invalid");
+        if (!url) return { status: 400, body: { error: "invalid_path" } };
         const adapted = this.#pluginAdaptor.handleUnitRequest(req, who);
         if (adapted !== undefined) return adapted;
         if (req.method === "GET" && url.pathname === "/api/account") return this.#accountResponse();
@@ -836,6 +837,7 @@ export class RemoteUnit {
       try {
         await this.#deps.api(this.#account(), true);
       } catch {
+        if (this.#link !== link) return;
         this.#refused = CLOSE_NOT_ENABLED;
         this.#stopLink();
       }
@@ -1005,8 +1007,13 @@ class LocalChannel {
     if (!id || typeof message.path !== "string") return;
     // The mux's `req` carries no method: a body means the mutation routes (RelayMux's own convention).
     const method = typeof message.method === "string" ? message.method : message.body === undefined ? "GET" : "POST";
+    const url = URL.parse(message.path, "http://host.invalid");
+    if (!url) {
+      this.send({ type: "res", id, status: 400, body: { error: "invalid_path" } });
+      return;
+    }
     // The account query answers 404 even before configure (local-channel.md section 7); everything else needs an account.
-    const accountQuery = method === "GET" && new URL(message.path, "http://host.invalid").pathname === "/api/account";
+    const accountQuery = method === "GET" && url.pathname === "/api/account";
     if (!accountQuery && !this.#port.configured()) {
       this.send({ type: "res", id, status: 503, body: { error: "not_configured" } });
       return;

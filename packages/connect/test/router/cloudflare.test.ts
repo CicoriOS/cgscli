@@ -1,9 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import type { ClientHttp2Stream } from "node:http2";
 import os from "node:os";
 import path from "node:path";
 import { createRouter } from "../../src/router/index.ts";
-import { BUILTIN_RANGES, inRanges, loadRanges, preferIps, sampleIps, validCidr } from "../../src/router/cloudflare.ts";
+import { BUILTIN_RANGES, http2Response, http2ResponseBody, inRanges, loadRanges, preferIps, sampleIps, validCidr } from "../../src/router/cloudflare.ts";
 
 const v4 = BUILTIN_RANGES.filter((c) => !c.includes(":"));
 const v6 = BUILTIN_RANGES.filter((c) => c.includes(":"));
@@ -110,10 +112,12 @@ test("when no candidate answers on the normal route the router pins the fastest 
   const logs: string[] = [];
   const r = createRouter({
     upstream: ["https://blocked.example", "https://apia.example"],
+    env: {},
     directFetch: async () => { throw new Error("connection reset"); },
     cloudflare: { enabled: true, ips: ["9.9.9.9", "2606:4700::1111"] },
     cloudflareHooks: {
       // blocked.example never completes a handshake (RST on its SNI); apia.example does, the IPv6 edge being fastest
+      resolve: async (host) => host === "apia.example" ? ["2606:4700::1111"] : [],
       probe: async (host, ip) => (host === "apia.example" ? (ip === "2606:4700::1111" ? 30 : 80) : null),
       pinned: (host, ip) => async (req) => { pinnedTo.push(`${host}@${ip}`); return new Response(`via ${new URL(req.url).pathname}`, { headers: marked }); },
     },
@@ -136,22 +140,23 @@ test("Cloudflare IPs are not probed when a candidate answers on the normal route
   expect(r.upstream()).toBe(`http://127.0.0.1:${s.port}`);
   r.stop();
 });
-test("http2ResponseBody ignores trailing end/error/data after cancel or abort without throwing Controller is already closed", async () => {
-  const { EventEmitter } = await import("node:events");
-  const { http2ResponseBody } = await import("../../src/router/cloudflare.ts");
-  class FakeH2 extends EventEmitter {
-    closedCount = 0;
-    close() {
-      this.closedCount++;
-      this.emit("end");
-    }
+class FakeH2 extends EventEmitter {
+  closedCount = 0;
+  close() {
+    this.closedCount++;
+    this.emit("end");
+    this.emit("close");
   }
+  end() {}
+  resume() {}
+}
 
+test("http2ResponseBody ignores trailing end/error/data after cancel or abort without throwing Controller is already closed", async () => {
   // Case 1: consumer cancels stream, which triggers close() -> synchronous/late end + error + data
   const h1 = new FakeH2();
   const ac1 = new AbortController();
   let finished1 = 0;
-  const body1 = http2ResponseBody(h1, ac1.signal, () => { finished1++; }, () => {});
+  const body1 = http2ResponseBody(h1, ac1.signal, () => { finished1++; });
   const reader1 = body1.getReader();
   h1.emit("data", Buffer.from("hello"));
   expect(new TextDecoder().decode((await reader1.read()).value)).toBe("hello");
@@ -165,7 +170,7 @@ test("http2ResponseBody ignores trailing end/error/data after cancel or abort wi
   // Case 2: stream errors and then Node endReadableNT emits 'end'
   const h2 = new FakeH2();
   const ac2 = new AbortController();
-  const body2 = http2ResponseBody(h2, ac2.signal, () => {}, () => {});
+  const body2 = http2ResponseBody(h2, ac2.signal);
   const reader2 = body2.getReader();
   h2.emit("error", new Error("boom"));
   h2.emit("end");
@@ -174,9 +179,57 @@ test("http2ResponseBody ignores trailing end/error/data after cancel or abort wi
   // Case 3: AbortSignal fires mid-stream and stream subsequently emits 'end'
   const h3 = new FakeH2();
   const ac3 = new AbortController();
-  const body3 = http2ResponseBody(h3, ac3.signal, () => {}, () => {});
+  const body3 = http2ResponseBody(h3, ac3.signal);
   const reader3 = body3.getReader();
   ac3.abort(new Error("aborted"));
   h3.emit("end");
   await expect(reader3.read()).rejects.toThrow("aborted");
 });
+
+test("HTTP/2 abort or close before headers settles the request and absorbs late response errors", async () => {
+  for (const mode of ["abort", "pre-aborted", "close"] as const) {
+    const h2 = new FakeH2();
+    const ac = new AbortController();
+    let finished = 0;
+    if (mode === "pre-aborted") ac.abort(new Error(mode));
+    const response = http2Response(h2 as unknown as ClientHttp2Stream, "GET", undefined, ac.signal, () => { finished++; });
+    if (mode === "abort") ac.abort(new Error(mode));
+    if (mode === "close") h2.emit("close");
+    h2.emit("response", { ":status": 200 });
+    h2.emit("error", new Error("late error"));
+    await expect(response).rejects.toThrow(mode);
+    expect(finished).toBe(1);
+    expect(h2.closedCount).toBe(1);
+  }
+}, 1000);
+
+test("HTTP/2 preserves HEAD and bodyless statuses and handles late errors", async () => {
+  for (const [method, status] of [["HEAD", 200], ["GET", 204], ["GET", 205], ["GET", 304]] as const) {
+    const h2 = new FakeH2();
+    let finished = 0;
+    const promise = http2Response(h2 as unknown as ClientHttp2Stream, method, undefined, new AbortController().signal, () => { finished++; });
+    h2.emit("response", { ":status": status });
+    h2.emit("end");
+    h2.emit("close");
+    h2.emit("error", new Error("close/error race"));
+    const res = await promise;
+    expect(res.status).toBe(status);
+    expect(res.body).toBeNull();
+    expect(finished).toBe(1);
+  }
+}, 1000);
+
+test("HTTP/2 rejects a body truncated by close without waiting for EOF or an error event", async () => {
+  const h2 = new FakeH2();
+  let finished = 0;
+  const promise = http2Response(h2 as unknown as ClientHttp2Stream, "GET", undefined, new AbortController().signal, () => { finished++; });
+  h2.emit("response", { ":status": 200 });
+  const reader = (await promise).body!.getReader();
+  h2.emit("data", Buffer.from("first"));
+  expect(new TextDecoder().decode((await reader.read()).value)).toBe("first");
+  h2.emit("close");
+  h2.emit("error", new Error("late error"));
+  h2.emit("end");
+  await expect(reader.read()).rejects.toThrow("closed before EOF");
+  expect(finished).toBe(1);
+}, 1000);

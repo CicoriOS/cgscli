@@ -129,17 +129,31 @@ export async function probeIp(host: string, ip: string, timeoutMs: number): Prom
   return new Promise((resolve) => {
     let session: http2.ClientHttp2Session | null = null;
     const sock = tls.connect({ host: ip, port: 443, servername: host, ALPNProtocols: ["h2"] });
-    const finish = (v: number | null) => { clearTimeout(timer); session?.destroy(); sock.destroy(); resolve(v); };
+    let done = false;
+    const finish = (v: number | null) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      session?.destroy();
+      sock.destroy();
+      resolve(v);
+    };
     const timer = setTimeout(() => finish(null), timeoutMs);
-    sock.once("error", () => finish(null));
+    sock.on("error", () => finish(null));
     sock.once("secureConnect", () => {
+      if (done) return;
       if (sock.alpnProtocol !== "h2") return finish(null);
-      session = http2.connect(`https://${host}`, { createConnection: () => sock });
-      session.once("error", () => finish(null));
-      const r = session.request({ ":path": HEALTH_PATH, ":authority": host });
-      r.once("error", () => finish(null));
-      r.once("response", (h) => finish(Number(h[":status"]) < 300 && h[ORIGIN_HEADER.toLowerCase()] ? performance.now() - t0 : null));
-      r.resume(); r.end();
+      try {
+        session = http2.connect(`https://${host}`, { createConnection: () => sock });
+        session.on("error", () => finish(null));
+        const r = session.request({ ":path": HEALTH_PATH, ":authority": host });
+        r.on("error", () => finish(null));
+        r.once("close", () => finish(null));
+        r.once("response", (h) => finish(Number(h[":status"]) < 300 && h[ORIGIN_HEADER.toLowerCase()] ? performance.now() - t0 : null));
+        r.resume(); r.end();
+      } catch {
+        finish(null);
+      }
     });
   });
 }
@@ -191,110 +205,156 @@ export async function preferIps(host: string, preset: CloudflarePreset, o: Prefe
 
 export interface Http2BodyStreamLike {
   on(event: "data", cb: (chunk: Buffer) => void): unknown;
-  on(event: "end", cb: () => void): unknown;
+  on(event: "end" | "close", cb: () => void): unknown;
   on(event: "error", cb: (err: unknown) => void): unknown;
   close(code?: number): unknown;
+}
+
+function cancelHttp2Stream(r: Http2BodyStreamLike): void {
+  try { r.close(http2.constants.NGHTTP2_CANCEL); } catch { /* already closed */ }
 }
 
 /** Wraps an HTTP/2 response stream as a ReadableStream while ignoring post-close/cancel events (prevents ERR_INVALID_STATE). */
 export function http2ResponseBody(
   r: Http2BodyStreamLike,
   signal: AbortSignal,
-  onFinished: () => void,
-  onAbortCleanup: () => void,
+  onFinished?: () => void,
 ): ReadableStream<Uint8Array> {
   let closed = false;
-  let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
-  const finish = () => {
+  let controller: ReadableStreamDefaultController<Uint8Array>;
+  const claimFinish = () => {
     if (closed) return false;
     closed = true;
-    onAbortCleanup();
-    onFinished();
+    signal.removeEventListener("abort", onSignalAbort);
     return true;
   };
   const onSignalAbort = () => {
-    if (!finish()) return;
-    try { r.close(http2.constants.NGHTTP2_CANCEL); } catch { /* already closed */ }
-    if (controller) {
-      try { controller.error(signal.reason); } catch { /* already closed */ }
-    }
+    if (!claimFinish()) return;
+    try { controller.error(signal.reason); } catch { /* consumer already closed */ }
+    cancelHttp2Stream(r);
+    onFinished?.();
   };
-  signal.addEventListener("abort", onSignalAbort, { once: true });
-  const dropSignal = () => signal.removeEventListener("abort", onSignalAbort);
+  const onError = (error: unknown) => {
+    if (!claimFinish()) return;
+    try { controller.error(error); } catch { /* consumer already closed */ }
+    onFinished?.();
+  };
   return new ReadableStream<Uint8Array>({
     start(c) {
       controller = c;
-      r.on("data", (d: Buffer) => {
-        if (closed) return;
-        try {
-          c.enqueue(new Uint8Array(d));
-        } catch {
-          closed = true;
-          dropSignal();
-          onAbortCleanup();
-          onFinished();
-        }
+      r.on("error", onError);
+      r.on("close", () => {
+        if (!closed) onError(new Error("HTTP/2 response closed before EOF"));
       });
       r.on("end", () => {
-        dropSignal();
-        if (!finish()) return;
-        try { c.close(); } catch { /* already closed */ }
+        if (!claimFinish()) return;
+        try { c.close(); } catch { /* consumer already closed */ }
+        onFinished?.();
       });
-      r.on("error", (e) => {
-        dropSignal();
-        if (!finish()) return;
-        try { c.error(e); } catch { /* already closed */ }
+      r.on("data", (d) => {
+        if (closed) return;
+        try {
+          c.enqueue(d);
+        } catch {
+          if (!claimFinish()) return;
+          cancelHttp2Stream(r);
+          onFinished?.();
+        }
       });
+      if (signal.aborted) onSignalAbort();
+      else signal.addEventListener("abort", onSignalAbort, { once: true });
     },
     cancel() {
-      dropSignal();
-      if (!finish()) return;
-      try { r.close(http2.constants.NGHTTP2_CANCEL); } catch { /* already closed */ }
+      if (!claimFinish()) return;
+      cancelHttp2Stream(r);
+      onFinished?.();
     },
   });
 }
 
+/** Owns an HTTP/2 request from upload through headers; the body takes over abort and stream termination at the head. */
+export function http2Response(
+  r: http2.ClientHttp2Stream,
+  method: string,
+  body: Uint8Array | undefined,
+  signal: AbortSignal,
+  onFinished?: () => void,
+  skipHeaders?: readonly string[],
+): Promise<Response> {
+  const { promise, resolve, reject } = Promise.withResolvers<Response>();
+  let waiting = true;
+  const claimHead = () => {
+    if (!waiting) return false;
+    waiting = false;
+    signal.removeEventListener("abort", onAbort);
+    return true;
+  };
+  const finishWithError = (error: unknown) => {
+    reject(error);
+    cancelHttp2Stream(r);
+    onFinished?.();
+  };
+  const onError = (error: unknown) => {
+    if (claimHead()) finishWithError(error);
+  };
+  const onAbort = () => onError(signal.reason);
+  // Keep an error listener even for bodyless responses and after terminal events.
+  r.on("error", onError);
+  r.once("close", () => {
+    if (waiting) onError(new Error("HTTP/2 stream closed before response headers"));
+  });
+  r.once("response", (h) => {
+    if (!claimHead()) return;
+    try {
+      const status = Number(h[":status"]);
+      if (!Number.isInteger(status) || status < 200 || status > 599) throw new Error(`Invalid HTTP/2 response status: ${status}`);
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(h)) {
+        if (k.startsWith(":") || skipHeaders?.includes(k) || v === undefined) continue;
+        for (const x of Array.isArray(v) ? v : [v]) headers.append(k, String(x));
+      }
+      if (method === "HEAD" || status === 204 || status === 205 || status === 304) {
+        r.resume();
+        resolve(new Response(null, { status, headers }));
+        onFinished?.();
+      } else {
+        resolve(new Response(http2ResponseBody(r, signal, onFinished), { status, headers }));
+      }
+    } catch (error) {
+      finishWithError(error);
+    }
+  });
+  if (signal.aborted) onAbort();
+  else {
+    signal.addEventListener("abort", onAbort, { once: true });
+    try { r.end(body); } catch (error) { onError(error); }
+  }
+  return promise;
+}
+
 /** A `fetch` for `host` that connects to `ip`, with SNI and Host set to `host` (one request per connection, streamed). */
 export function pinnedFetch(host: string, ip: string): (req: Request) => Promise<Response> {
-  return (req) => {
-    const { promise, resolve, reject } = Promise.withResolvers<Response>();
+  return async (req) => {
+    req.signal.throwIfAborted();
+    const body = req.body ? new Uint8Array(await req.arrayBuffer()) : undefined;
+    req.signal.throwIfAborted();
     const u = new URL(req.url);
-    const sock = tls.connect({ host: ip, port: 443, servername: host, ALPNProtocols: ["h2"] });
-    const session = http2.connect(`https://${host}`, { createConnection: () => sock });
-    let settled = false;
-    const fail = (e: unknown) => {
-      req.signal.removeEventListener("abort", onAbort);
-      session.destroy();
-      sock.destroy();
-      if (!settled) {
-        settled = true;
-        reject(e);
-      }
-    };
-    sock.once("error", fail); session.once("error", fail);
     const headers: http2.OutgoingHttpHeaders = { ":method": req.method, ":path": u.pathname + u.search, ":authority": host };
     for (const [k, v] of req.headers) if (k !== "host" && k !== "connection" && k !== "transfer-encoding") headers[k] = v;
-    const r = session.request(headers);
-    const onAbort = () => {
-      try { r.close(http2.constants.NGHTTP2_CANCEL); } catch { /* already closed */ }
-      fail(req.signal.reason);
-    };
-    req.signal.addEventListener("abort", onAbort, { once: true });
-    r.once("error", fail);
-    r.once("response", (h) => {
-      req.signal.removeEventListener("abort", onAbort);
-      r.removeListener("error", fail);
-      const rh = new Headers();
-      for (const [k, v] of Object.entries(h)) if (!k.startsWith(":") && v !== undefined) for (const x of Array.isArray(v) ? v : [v]) rh.append(k, String(x));
-      const status = Number(h[":status"]);
-      const body = status === 204 || status === 304
-        ? null
-        : http2ResponseBody(r, req.signal, () => session.close(), () => {});
-      if (!body) session.close();
-      settled = true;
-      resolve(new Response(body, { status, headers: rh }));
-    });
-    req.arrayBuffer().then((b) => r.end(b.byteLength ? Buffer.from(b) : undefined), fail);
-    return promise;
+    const sock = tls.connect({ host: ip, port: 443, servername: host, ALPNProtocols: ["h2"] });
+    let session: http2.ClientHttp2Session | undefined;
+    let stream: http2.ClientHttp2Stream | undefined;
+    const fail = (error: Error) => { stream?.destroy(error); };
+    sock.on("error", fail);
+    try {
+      const client = session = http2.connect(`https://${host}`, { createConnection: () => sock });
+      client.on("error", fail);
+      stream = client.request(headers);
+      return await http2Response(stream, req.method, body, req.signal, () => client.close());
+    } catch (error) {
+      session?.destroy();
+      sock.destroy();
+      throw error;
+    }
   };
 }

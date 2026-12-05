@@ -41,7 +41,7 @@ function callbacks() {
   return { cb, ev };
 }
 
-function device(baseUrl: string, accessToken = "s3cret", tokenManager?: Parameters<typeof DeviceRelay>[0]["tokenManager"]) {
+function device(baseUrl: string, accessToken = "s3cret", tokenManager?: ConstructorParameters<typeof DeviceRelay>[0]["tokenManager"]) {
   const { cb, ev } = callbacks();
   const dev = track(new DeviceRelay({ baseUrl, accessToken, ...(tokenManager ? { tokenManager } : {}) }, cb, direct(baseUrl)));
   return { dev, ev };
@@ -276,6 +276,31 @@ test("4401 triggers tokenManager refresh and reconnects with the rotated accessT
   // Treated as transient disconnect while refresh succeeded rather than fatal 4401 teardown.
   expect(ev.disconnected).toEqual([1006]);
   dev.stop();
+});
+
+test("a restart supersedes a pending 4401 token refresh", async () => {
+  const relay = track(startFakeRelay());
+  const refreshing = Promise.withResolvers<void>();
+  const oldRefresh = Promise.withResolvers<null>();
+  const { dev, ev } = device(relay.baseUrl, "cgc_test", {
+    getAccount: async () => ({ baseUrl: relay.baseUrl, accessToken: "cgc_test", refreshToken: "cgr_test", expiresAt: Date.now() + 60_000, models: [], pricing: {}, capabilities: {} }),
+    refreshAfter401: () => {
+      refreshing.resolve();
+      return oldRefresh.promise;
+    },
+  });
+  dev.start();
+  await until(() => dev.online, "initial connect");
+  relay.closeLive(4401);
+  await refreshing.promise;
+  dev.stop();
+  dev.start();
+  await until(() => relay.upgrades.length === 2 && dev.online, "restarted link");
+
+  oldRefresh.resolve(null);
+  await Promise.resolve();
+  expect(ev.disconnected).toEqual([]);
+  expect(dev.online).toBe(true);
 });
 
 // ---- remoteApi ---------------------------------------------------------------------------------------------------------

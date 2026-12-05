@@ -231,10 +231,12 @@ export class Sessions {
     if (s.phase !== "control") return;
     switch (message.k) {
       case "req":
-        void this.#o.host.request({ method: message.method, path: message.path, body: message.body }, this.#who(s)).then((res) =>
-          // The bridge answered in JSON, where a key holding undefined does not exist; the wire accepts only that.
-          this.#send(s, { k: "res", id: message.id, status: res.status, body: JSON.parse(JSON.stringify(res.body ?? null)) }),
-        );
+        void this.#o.host.request({ method: message.method, path: message.path, body: message.body }, this.#who(s))
+          .then((res) =>
+            // The bridge answered in JSON, where a key holding undefined does not exist; the wire accepts only that.
+            this.#send(s, { k: "res", id: message.id, status: res.status, body: JSON.parse(JSON.stringify(res.body ?? null)) }),
+          )
+          .catch((e) => this.#send(s, { k: "res", id: message.id, status: 503, body: { error: e instanceof Error ? e.message : "host_error" } }));
         return;
       case "open": {
         const key = this.#key(s, message.cid);

@@ -176,10 +176,10 @@ export class DeviceRelay {
   // Called once per socket: the first of error/close wins, the other is stale and ignored.
   async #lost(gen: number, code: number): Promise<void> {
     if (gen !== this.#gen) return;
-    this.#gen++;
+    const lostGen = ++this.#gen;
     const ws = this.#ws;
     this.#ws = null;
-    ws?.close();
+    try { ws?.close(); } catch { /* stale WebSocket */ }
     this.#endSessions();
 
     // If the relay rejected an expiring/rotated cgc_ token with 4401, attempt one locked refresh before declaring fatal.
@@ -187,24 +187,23 @@ export class DeviceRelay {
       this.#authRefreshedOn4401 = true;
       try {
         const refreshed = await this.#account.tokenManager.refreshAfter401(this.#lastToken);
+        if (lostGen !== this.#gen) return;
         if (refreshed?.accessToken && refreshed.accessToken !== this.#lastToken) {
           this.#lastToken = refreshed.accessToken;
-          this.#cb.disconnected(CLOSE_ABNORMAL);
-          if (this.#running && this.#ws === null && this.#timer === null) this.#scheduleReconnect();
-          return;
+          code = CLOSE_ABNORMAL;
         }
       } catch (e) {
         if (!(e instanceof TokenRevokedError)) {
           // Transient error refreshing: treat as network disconnect, keep trying.
-          this.#cb.disconnected(CLOSE_ABNORMAL);
-          if (this.#running && this.#ws === null && this.#timer === null) this.#scheduleReconnect();
-          return;
+          code = CLOSE_ABNORMAL;
         }
       }
     }
 
+    // Stopping or restarting while the refresh was in flight invalidates its disconnect too.
+    if (lostGen !== this.#gen) return;
     this.#cb.disconnected(code);
-    if (this.#running && this.#ws === null && this.#timer === null) this.#scheduleReconnect();
+    if (lostGen === this.#gen && this.#running) this.#scheduleReconnect();
   }
 
   #scheduleReconnect(): void {

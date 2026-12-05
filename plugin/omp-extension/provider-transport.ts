@@ -172,7 +172,8 @@ export function providerTransport(via: FetchFn, fallback: FetchFn): FetchFn {
         let changed = false;
         for (const block of message.content) if (normalize.block(block)) changed = true;
         if (changed) {
-          void response.body.cancel();
+          // The replacement is complete; failure to discard the unused branch cannot change it.
+          void response.body.cancel().catch(() => {});
           return withBody(response, JSON.stringify(message));
         }
       }

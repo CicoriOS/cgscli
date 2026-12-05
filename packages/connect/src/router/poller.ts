@@ -107,7 +107,7 @@ export class Poller {
 
   start(): Promise<Outcome> {
     this.schedule();
-    void this.refreshAccount();
+    void this.refreshAccount().catch(() => {});
     return this.refreshSync();
   }
 
@@ -126,14 +126,14 @@ export class Poller {
     this.usage = null;
     this.stale = false;
     this.schedule();
-    void this.refreshAccount();
+    void this.refreshAccount().catch(() => {});
     return this.refreshSync();
   }
 
   private schedule() {
     if (this.revoked) return;
-    this.syncTimer ??= setInterval(() => void this.refreshSync(), this.o.syncIntervalMs ?? SYNC_INTERVAL_MS);
-    this.accountTimer ??= setInterval(() => void this.refreshAccount(), this.o.accountIntervalMs ?? ACCOUNT_INTERVAL_MS);
+    this.syncTimer ??= setInterval(() => void this.refreshSync().catch(() => {}), this.o.syncIntervalMs ?? SYNC_INTERVAL_MS);
+    this.accountTimer ??= setInterval(() => void this.refreshAccount().catch(() => {}), this.o.accountIntervalMs ?? ACCOUNT_INTERVAL_MS);
     this.syncTimer.unref?.();
     this.accountTimer.unref?.();
   }
@@ -201,7 +201,7 @@ export class Poller {
   }
 
   refreshSync(): Promise<Outcome> {
-    this.syncInflight ??= this.runSync().finally(() => {
+    this.syncInflight ??= this.runSync().catch((): Outcome => "error").finally(() => {
       this.syncInflight = null;
     });
     return this.syncInflight;
@@ -255,7 +255,7 @@ export class Poller {
   }
 
   refreshAccount(): Promise<Outcome> {
-    this.accountInflight ??= this.runAccount().finally(() => {
+    this.accountInflight ??= this.runAccount().catch((): Outcome => "error").finally(() => {
       this.accountInflight = null;
     });
     return this.accountInflight;

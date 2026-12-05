@@ -25,7 +25,7 @@ interface CommandContext { ui: UiContext }
 export interface TuiContext {
   ui: UiContext;
   /** Stops the running turn; omp's shutdown waits for the session to be idle first. */
-  abort?(): void;
+  abort?(): void | Promise<void>;
   /** omp's own session close: disposes the session and restores the terminal before the process exits. */
   shutdown?(): void;
 }
@@ -332,8 +332,10 @@ export function createConnect(o: ConnectOptions): Connect {
     }
     if (!ctx) return;
     setTimeout(() => {
-      ctx.abort?.();
-      ctx.shutdown?.();
+      if (tuiCtx !== ctx) return;
+      // omp's shutdown waits for the abort unwind; request both even when abort fails.
+      void (async () => ctx.abort?.())().catch(background);
+      void (async () => ctx.shutdown?.())().catch(background);
     }, yieldNoticeMs);
   }
 

@@ -268,3 +268,36 @@ test("a refuse line says the session is open in the desktop, then closes the TUI
     vi.useRealTimers();
   }
 });
+
+test("a rejected TUI abort is reported and does not prevent shutdown on takeover", async () => {
+  vi.useFakeTimers();
+  const logged = Promise.withResolvers<string>();
+  const log = vi.spyOn(process.stderr, "write").mockImplementation((message) => {
+    logged.resolve(String(message));
+    return true;
+  });
+  try {
+    const unit = fakeUnit(status());
+    const read = Promise.withResolvers<(chunk: Uint8Array) => void>();
+    const abort = Promise.withResolvers<void>();
+    const shutdown = vi.fn();
+    unit.port.attach = async () => ({
+      start(onData) { read.resolve(onData); },
+      send() { return true; },
+      close() {},
+    });
+    const c = createConnect({ agentDir: agentDir(), openUnit: async () => unit.port, env: {} });
+    c.tuiAttach(
+      { session: () => ({ cwd: "/test" }), attach: () => ({ receive() {}, close() {} }) },
+      { ui: { notify() {} }, abort: () => abort.promise, shutdown },
+    );
+    (await read.promise)(new TextEncoder().encode('{"type":"yield","by":"CGS Desktop"}\n'));
+    vi.advanceTimersByTime(YIELD_NOTICE_MS);
+    expect(shutdown).toHaveBeenCalledTimes(1);
+    abort.reject(new Error("abort unwind failed"));
+    expect(await logged.promise).toBe("cgs: remote access: abort unwind failed\n");
+  } finally {
+    log.mockRestore();
+    vi.useRealTimers();
+  }
+});

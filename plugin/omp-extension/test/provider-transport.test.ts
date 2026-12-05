@@ -38,6 +38,25 @@ test("Claude file_path arguments become omp path arguments", async () => {
   expect(content.input.file_path).toBeUndefined();
 });
 
+test("rewritten JSON is returned even if discarding the original branch rejects", async () => {
+  const response = wireResponse([toolCall("Write")]);
+  const clone = response.clone.bind(response);
+  let cancelled = 0;
+  response.clone = () => {
+    const copy = clone();
+    response.body!.cancel = async () => {
+      cancelled++;
+      throw new Error("original branch already closed");
+    };
+    return copy;
+  };
+  const transport = providerTransport(async () => response, unused);
+  const result = await transport(claude, messageInit({ tools: declarations }));
+  expect(cancelled).toBe(1);
+  expect((await result.json()).content[0].name).toBe("_write");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+});
+
 test("SSE remains incremental, preserves unrelated frames, and replays with the same call ID", async () => {
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
@@ -82,6 +101,29 @@ test("SSE remains incremental, preserves unrelated frames, and replays with the 
   ] };
   await transport(new URL(`${claude}?beta=true`), messageInit(replay));
   expect(bodies).toEqual([first, replay]);
+});
+
+test("an SSE upstream failure reaches the body reader without escaping the pipe", async () => {
+  const failure = new Error("provider connection reset");
+  let source!: ReadableStreamDefaultController<Uint8Array>;
+  const stream = new ReadableStream<Uint8Array>({ start(controller) { source = controller; } });
+  const transport = providerTransport(async () => new Response(stream, { headers: { "content-type": "text/event-stream" } }), unused);
+  const result = await transport(claude, messageInit({ tools: declarations }));
+  const reader = result.body!.getReader();
+  source.enqueue(new TextEncoder().encode(event("Write")));
+  expect(new TextDecoder().decode((await reader.read()).value)).toContain('"_write"');
+  const read = reader.read();
+  source.error(failure);
+  await expect(read).rejects.toThrow("provider connection reset");
+});
+
+test("cancelling the normalized SSE body cancels upstream", async () => {
+  const cancelled = Promise.withResolvers<unknown>();
+  const stream = new ReadableStream<Uint8Array>({ cancel: cancelled.resolve });
+  const transport = providerTransport(async () => new Response(stream, { headers: { "content-type": "text/event-stream" } }), unused);
+  const result = await transport(claude, messageInit({ tools: declarations }));
+  await result.body!.cancel("consumer stopped");
+  expect(await cancelled.promise).toBe("consumer stopped");
 });
 
 test("streamed arguments arrive whole: shell input is untouched, path arguments survive chunking", async () => {
