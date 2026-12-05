@@ -92,14 +92,16 @@ export class LiveRegistry {
   readonly #by: () => string;
   readonly #yieldTimeoutMs: number;
   readonly #desktopHolds: (sessionPath: string) => boolean;
+  readonly #onRegistered?: (sessionPath: string) => void;
   readonly #entries = new Map<string, LiveEntry>();
   /** The entry each open browser stream routes to, by host key. */
   readonly #keys = new Map<string, LiveEntry>();
 
   /** `by` names this device's terminal to the browser when a TUI takes the session over, and to a desktop that yields it. */
-  constructor(by: () => string, options: { yieldTimeoutMs?: number; desktopHolds?: (sessionPath: string) => boolean } = {}) {
+  constructor(by: () => string, options: { yieldTimeoutMs?: number; desktopHolds?: (sessionPath: string) => boolean; onRegistered?: (sessionPath: string) => void } = {}) {
     this.#by = by;
     this.#desktopHolds = options.desktopHolds ?? (() => false);
+    this.#onRegistered = options.onRegistered;
     this.#yieldTimeoutMs = options.yieldTimeoutMs ?? YIELD_TIMEOUT_MS;
   }
 
@@ -251,6 +253,7 @@ export class LiveRegistry {
         return;
       }
       entry.hello = hello;
+      if (hello.sessionPath !== undefined) this.#onRegistered?.(hello.sessionPath);
       return;
     }
     if (!socket?.ready) return;

@@ -45,6 +45,8 @@ export interface Account {
   /** Last model ids, families, display names, prices, capabilities and layout from `/cgi/client/bootstrap`. */
   models: string[];
   modelFamilies?: Record<string, VendorFamily>;
+  /** Server-declared canonical model family (`model_family` / `vendor_id` from bootstrap; ADR 0077). Distinct from routing `modelFamilies`. */
+  trustedModelFamilies?: Record<string, string>;
   displayNames?: Record<string, string>;
   pricing: Record<string, SitePrice>;
   capabilities: ModelCapabilities;
@@ -66,6 +68,27 @@ function normalizeFamilies(value: unknown): Record<string, VendorFamily> | undef
   for (const [id, fam] of Object.entries(value)) {
     if (!id.trim() || typeof fam !== "string" || !Object.hasOwn(VENDOR_FAMILIES, fam)) continue;
     out[id] = fam as VendorFamily;
+    any = true;
+  }
+  return any ? out : undefined;
+}
+
+const TRUSTED_FAMILY_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
+
+function parseTrustedFamily(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim().toLowerCase();
+  return TRUSTED_FAMILY_RE.test(trimmed) ? trimmed : undefined;
+}
+
+function normalizeTrustedFamilies(value: unknown): Record<string, string> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const out: Record<string, string> = Object.create(null);
+  let any = false;
+  for (const [id, fam] of Object.entries(value)) {
+    const parsed = id.trim() ? parseTrustedFamily(fam) : undefined;
+    if (!parsed) continue;
+    out[id] = parsed;
     any = true;
   }
   return any ? out : undefined;
@@ -119,6 +142,7 @@ export function readAccount(agentDir: string): Account | null {
   }
   const currency = parseCurrency(o.currency);
   const modelFamilies = normalizeFamilies(o.modelFamilies);
+  const trustedModelFamilies = normalizeTrustedFamilies(o.trustedModelFamilies);
   const displayNames = normalizeDisplayNames(o.displayNames);
   return {
     baseUrl: o.baseUrl.trim().replace(/\/+$/, ""),
@@ -133,6 +157,7 @@ export function readAccount(agentDir: string): Account | null {
     ...(typeof o.email === "string" && o.email ? { email: o.email } : {}),
     models: Array.isArray(o.models) ? o.models.filter((m): m is string => typeof m === "string" && m.trim() !== "") : [],
     ...(modelFamilies ? { modelFamilies } : {}),
+    ...(trustedModelFamilies ? { trustedModelFamilies } : {}),
     ...(displayNames ? { displayNames } : {}),
     pricing: normalizePricing(o.pricing),
     capabilities: parseModelCapabilities(o.capabilities) ?? {},
@@ -290,6 +315,7 @@ export interface BootstrapData {
   currency: Currency | null;
   models: string[];
   modelFamilies: Record<string, VendorFamily>;
+  trustedModelFamilies: Record<string, string>;
   displayNames: Record<string, string>;
   pricing: Record<string, SitePrice>;
   capabilities: ModelCapabilities;
@@ -411,6 +437,7 @@ export function parseBootstrapPayload(raw: unknown, etag?: string): BootstrapDat
   }
   const modelIds: string[] = [];
   const modelFamilies: Record<string, VendorFamily> = Object.create(null);
+  const trustedModelFamilies: Record<string, string> = Object.create(null);
   const displayNames: Record<string, string> = Object.create(null);
   const pricing: Record<string, SitePrice> = Object.create(null);
   const capabilities: ModelCapabilities = Object.create(null);
@@ -423,6 +450,10 @@ export function parseBootstrapPayload(raw: unknown, etag?: string): BootstrapDat
     modelIds.push(cleanId);
     if (typeof entry.family === "string" && Object.hasOwn(VENDOR_FAMILIES, entry.family)) {
       modelFamilies[cleanId] = entry.family as VendorFamily;
+    }
+    const trustedFamily = parseTrustedFamily(entry.model_family) ?? parseTrustedFamily(entry.vendor_id);
+    if (trustedFamily) {
+      trustedModelFamilies[cleanId] = trustedFamily;
     }
     if (typeof entry.display_name === "string" && entry.display_name.trim()) {
       displayNames[cleanId] = entry.display_name.trim();
@@ -458,6 +489,7 @@ export function parseBootstrapPayload(raw: unknown, etag?: string): BootstrapDat
     currency: parseCurrency(obj.currency),
     models: modelIds,
     modelFamilies,
+    trustedModelFamilies,
     displayNames,
     pricing,
     capabilities,
@@ -498,6 +530,7 @@ export async function fetchBootstrap(
       currency: null,
       models: [],
       modelFamilies: {},
+      trustedModelFamilies: {},
       displayNames: {},
       pricing: {},
       capabilities: {},

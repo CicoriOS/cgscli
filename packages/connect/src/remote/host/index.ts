@@ -103,6 +103,39 @@ export interface HostOptions {
   warmCwd?: string;
   /** ADR 0065 §1: one sample per child that becomes ready, so a desktop can join it with its client-side marks by id. */
   onTiming?: (timing: ChildTiming) => void;
+  /** Generic host extensions mounted at startup (e.g. `desktop-plugin-adaptor`, ADR 0079). */
+  extensions?: HostExtension[];
+}
+
+/** Authoritative handle over one omp child exposed to mounted host extensions. */
+export interface HostChildHandle {
+  readonly id: string;
+  readonly ready: boolean;
+  readonly stopping: boolean;
+  readonly warm: boolean;
+  readonly incognito: boolean;
+  readonly sessionPath: string | undefined;
+  readonly controller: { readonly cid: string; readonly kind: Controller["kind"]; readonly name: string; readonly key?: string } | undefined;
+  rpc(type: string, args?: Record<string, unknown>): Promise<unknown>;
+  write(frame: unknown): void;
+}
+
+export interface HostContext {
+  child(id: string): HostChildHandle | undefined;
+  children(): Iterable<HostChildHandle>;
+}
+
+export interface HostExtension {
+  attach?(ctx: HostContext): void;
+  onRequest?(req: { method: string; path: string; body?: unknown }, who?: Who): Promise<HostResponse | undefined> | HostResponse | undefined;
+  /** Intercepts a parsed omp stdout frame; return true to consume without broadcasting to streams. */
+  onChildFrame?(child: HostChildHandle, frame: Record<string, unknown>): boolean;
+  /** Intercepts a parsed client stream frame; return an error string to reject before forwarding to omp. */
+  onClientFrame?(child: HostChildHandle, frame: Record<string, unknown>, who?: Who): string | undefined;
+  onControllerChange?(child: HostChildHandle, reason: string): void;
+  onChildStop?(child: HostChildHandle, reason: string): void;
+  onDesktopDisconnect?(key: string): void;
+  onShutdown?(): void;
 }
 
 export interface HostResponse {
@@ -128,7 +161,10 @@ export interface Host {
   /** Whether a child the desktop opened runs this session file: a terminal must not resume it meanwhile (ADR 0047 section 4). */
   desktopHolds(sessionPath: string): boolean;
   isArchived(sessionPath: string): Promise<boolean>;
-  /** ADR 0065 §2: retarget the single warm standby child to `cwd`; "" tears the slot down and starts none. */
+  /** The desktop channel `local:<uuid>` went away: notify mounted extensions to release its resources. */
+  releaseDesktop?(key: string): void;
+  /** A live terminal registered for `sessionPath`: drop any lingering desktop control on that file. */
+  terminalTakeover?(sessionPath: string): void;
   setActiveWorkspace(cwd: string): void;
   /** Replaces the standby so a new process reloads provider/model settings (e.g. after models.yml changed). */
   refreshWarm(): void;
@@ -151,10 +187,11 @@ type Frame = {
   resolved?: string;
   toolName?: string;
   toolCallId?: string;
+  arguments?: Record<string, unknown>;
   html?: unknown;
   message?: { role?: string; content?: unknown } | string | null;
   assistantMessageEvent?: { type?: string; partial?: { role?: string; content?: unknown } };
-  data?: { model?: unknown; sessionFile?: string; thinkingLevel?: string; isStreaming?: boolean; isSettled?: boolean; cancelled?: boolean };
+  data?: { model?: unknown; sessionFile?: string; sessionId?: string; thinkingLevel?: string; isStreaming?: boolean; isSettled?: boolean; cancelled?: boolean };
 };
 
 interface Socket {
@@ -258,6 +295,17 @@ export const READ_ONLY_FRAMES: Record<string, true> = {
 /** The error a dropped frame gets back, so a pending call in the page does not wait for its timeout. */
 const CONTROL_DENIED = "This conversation is controlled by another client";
 
+function isRouteError(error: unknown): error is { status: number; code: string; message?: string } {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "status" in error &&
+    typeof error.status === "number" &&
+    "code" in error &&
+    typeof error.code === "string"
+  );
+}
+
 function textOf(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
@@ -306,6 +354,36 @@ export function createHost(opts: HostOptions): Host {
   const opening = new Map<string, Promise<ChildStatus>>();
   const editingArchive = new Set<string>();
   const sockets = new Map<string, Socket>();
+  const extensions: readonly HostExtension[] = opts.extensions ?? [];
+  const handles = new WeakMap<Child, HostChildHandle>();
+  function handleOf(child: Child): HostChildHandle {
+    let handle = handles.get(child);
+    if (!handle) {
+      handle = {
+        get id() { return child.status.id; },
+        get ready() { return child.ready; },
+        get stopping() { return child.stopping; },
+        get warm() { return child.warm; },
+        get incognito() { return child.incognito; },
+        get sessionPath() { return child.status.sessionPath ?? child.requestedPath; },
+        get controller() { return child.controller; },
+        rpc: (type, args) => rpc(child, type, args),
+        write: (frame) => write(child, frame),
+      };
+      handles.set(child, handle);
+    }
+    return handle;
+  }
+  const hostContext: HostContext = {
+    child: (id) => {
+      const found = children.get(id);
+      return found ? handleOf(found) : undefined;
+    },
+    *children() {
+      for (const child of children.values()) yield handleOf(child);
+    },
+  };
+  for (const ext of extensions) ext.attach?.(hostContext);
   let exiting = false;
   /** ADR 0065 §2: the one warm standby's target, its child, and the generation that last retargeted it. */
   let warmCwd = opts.warmCwd ? path.resolve(opts.warmCwd) : "";
@@ -353,6 +431,8 @@ export function createHost(opts: HostOptions): Host {
     if (child.controller?.cid === socket.cid) return;
     child.controller = { cid: socket.cid, kind: socket.who?.kind ?? "remote", name: socket.who?.name || "another client", key: socket.who?.key };
     publishControl(child);
+    const handle = handleOf(child);
+    for (const ext of extensions) ext.onControllerChange?.(handle, "Conversation control changed");
   }
 
   /** The child as one client sees it: `mine` marks the controller that client itself holds (ADR 0047). */
@@ -494,6 +574,10 @@ export function createHost(opts: HostOptions): Host {
     } catch {
       return;
     }
+    const handle = handleOf(child);
+    for (const ext of extensions) {
+      if (ext.onChildFrame?.(handle, f)) return;
+    }
     const s = child.status;
     if (f.type === "agent_start") {
       s.ring = "work";
@@ -550,7 +634,11 @@ export function createHost(opts: HostOptions): Host {
     if (f.type === "response") {
       if (f.command === "get_state" && f.success) {
         // ADR 0065 §3.1: keep the summary so a first attach needs no get_state round trip of its own.
-        child.state = { model: f.data?.model ?? null, thinkingLevel: f.data?.thinkingLevel ?? null, sessionFile: f.data?.sessionFile ? fileKey(f.data.sessionFile) : null };
+        child.state = {
+          model: f.data?.model ?? null,
+          thinkingLevel: f.data?.thinkingLevel ?? null,
+          sessionFile: f.data?.sessionFile ? fileKey(f.data.sessionFile) : null,
+        };
         if (f.data?.sessionFile) child.binding = setFile(child, f.data.sessionFile);
         s.level = f.data?.thinkingLevel ?? s.level;
         if (!(f.data?.isSettled ?? !f.data?.isStreaming) && s.ring === "idle") s.ring = "work";
@@ -590,6 +678,8 @@ export function createHost(opts: HostOptions): Host {
   function stop(child: Child): void {
     if (child.stopping) return;
     child.stopping = true;
+    const handle = handleOf(child);
+    for (const ext of extensions) ext.onChildStop?.(handle, "The conversation was closed");
     if (warmChild === child) warmChild = undefined;
     clearTimeout(child.attachTimer);
     child.attachTimer = undefined;
@@ -672,6 +762,8 @@ export function createHost(opts: HostOptions): Host {
         stop(child);
       } finally {
         const exitCode = await proc.exited;
+        const handle = handleOf(child);
+        for (const ext of extensions) ext.onChildStop?.(handle, "The omp process exited");
         children.delete(child.status.id);
         if (warmChild === child) warmChild = undefined;
         // A freed business slot lets the standby return; a standby's own exit retries on the next new conversation.
@@ -883,6 +975,10 @@ export function createHost(opts: HostOptions): Host {
   async function route(req: { method: string; path: string; body?: unknown }, who?: Who): Promise<HostResponse> {
     const url = new URL(req.path, "http://host.invalid");
     const pathname = url.pathname;
+    for (const ext of extensions) {
+      const handled = await ext.onRequest?.(req, who);
+      if (handled !== undefined) return handled;
+    }
     if (req.method === "GET") {
       const timing = /^\/api\/children\/([^/]+)\/timing$/.exec(pathname);
       if (timing) {
@@ -1003,6 +1099,8 @@ export function createHost(opts: HostOptions): Host {
     if (child.controller?.cid === cid) {
       child.controller = undefined;
       publishControl(child);
+      const handle = handleOf(child);
+      for (const ext of extensions) ext.onControllerChange?.(handle, "The desktop controller left the conversation");
     }
     // ADR 0066 §4.3: an incognito conversation has no file to resume, so closing its last stream destroys it at once.
     if (child.incognito && child.sockets.size === 0) stop(child);
@@ -1044,6 +1142,7 @@ export function createHost(opts: HostOptions): Host {
         return await route(req, who);
       } catch (e) {
         if (e instanceof SessionPathError) return { status: e.code === "session_not_found" ? 404 : 400, body: { error: e.code } };
+        if (isRouteError(e)) return { status: e.status, body: { error: e.code, message: e.message ?? e.code } };
         return { status: e instanceof ApiError ? e.status : 500, body: { error: e instanceof Error ? e.message : String(e) } };
       }
     },
@@ -1085,6 +1184,16 @@ export function createHost(opts: HostOptions): Host {
         return;
       }
       if (typeof f?.type !== "string") return;
+      const handle = handleOf(child);
+      for (const ext of extensions) {
+        const refused = ext.onClientFrame?.(handle, f, socket.who);
+        if (refused !== undefined) {
+          if (typeof f.id === "string") {
+            socket.handlers.onFrame(cid, JSON.stringify({ type: "response", command: f.type, id: f.id, success: false, error: refused }));
+          }
+          return;
+        }
+      }
       // ADR 0065 §3: once a page writes, the child is no longer a pristine blank conversation for a later first attach.
       if (!Object.hasOwn(READ_ONLY_FRAMES, f.type)) child.wrote = true;
       // ADR 0047: a viewer may read and nothing else. The frame never reaches omp; the page gets a refusal for its
@@ -1129,10 +1238,29 @@ export function createHost(opts: HostOptions): Host {
 
     close: closeStream,
 
+    releaseDesktop(key) {
+      for (const ext of extensions) ext.onDesktopDisconnect?.(key);
+    },
+
+    terminalTakeover(sessionPath) {
+      const file = fileKey(sessionPath);
+      for (const child of children.values()) {
+        if (child.warm || child.stopping) continue;
+        if ((child.status.sessionPath ?? child.requestedPath) !== file) continue;
+        if (child.controller?.kind === "desktop") {
+          child.controller = undefined;
+          publishControl(child);
+        }
+        const handle = handleOf(child);
+        for (const ext of extensions) ext.onControllerChange?.(handle, "A terminal took over the conversation");
+      }
+    },
+
     async shutdown() {
       if (exiting) return;
       exiting = true;
       clearInterval(reaper);
+      for (const ext of extensions) ext.onShutdown?.();
       const processes = [...children.values()];
       for (const child of processes) stop(child);
       const timer = setTimeout(() => {

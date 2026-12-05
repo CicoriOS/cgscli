@@ -148,6 +148,7 @@ export function createHandlers(ctx: SidecarContext, deps: LoginDeps = {}): CallH
       ...(acctInfo?.user.email ? { email: acctInfo.user.email } : {}),
       models: boot.models,
       modelFamilies: boot.modelFamilies,
+      ...(Object.keys(boot.trustedModelFamilies).length > 0 ? { trustedModelFamilies: boot.trustedModelFamilies } : {}),
       displayNames: boot.displayNames,
       pricing: boot.pricing,
       capabilities,

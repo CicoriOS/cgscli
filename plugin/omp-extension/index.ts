@@ -304,6 +304,7 @@ export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<s
 
   let ids: string[];
   let families: Record<string, VendorFamily>;
+  let trustedFamilies: Record<string, string>;
   let displayNames: Record<string, string>;
   let prices: Record<string, { input: number; output: number; cache_read?: number; cache_write?: number }>;
   let capabilities: ReturnType<typeof parseAccountCaps>;
@@ -322,6 +323,7 @@ export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<s
   if (boot.notModified && prior && sameSite) {
     ids = prior.models;
     families = prior.modelFamilies ?? {};
+    trustedFamilies = prior.trustedModelFamilies ?? {};
     displayNames = prior.displayNames ?? {};
     prices = prior.pricing;
     capabilities = prior.capabilities;
@@ -333,6 +335,7 @@ export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<s
   } else {
     ids = boot.models;
     families = boot.modelFamilies;
+    trustedFamilies = boot.trustedModelFamilies;
     displayNames = boot.displayNames;
     prices = Object.keys(boot.pricing).length > 0 ? boot.pricing : sameSite ? prior?.pricing ?? {} : {};
     capabilities = Object.keys(boot.capabilities).length > 0 ? boot.capabilities : sameSite ? prior?.capabilities ?? {} : boot.capabilities;
@@ -361,6 +364,7 @@ export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<s
     ...(email ? { email } : {}),
     models: ids,
     modelFamilies: families,
+    ...(Object.keys(trustedFamilies).length > 0 ? { trustedModelFamilies: trustedFamilies } : {}),
     displayNames,
     pricing: prices,
     capabilities,

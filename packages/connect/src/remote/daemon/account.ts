@@ -246,6 +246,7 @@ export class AccountPoller {
             ...stored,
             models: boot.models.length ? boot.models : stored.models,
             modelFamilies: Object.keys(boot.modelFamilies).length ? boot.modelFamilies : stored.modelFamilies,
+            trustedModelFamilies: Object.keys(boot.trustedModelFamilies).length ? boot.trustedModelFamilies : stored.trustedModelFamilies,
             displayNames: Object.keys(boot.displayNames).length ? boot.displayNames : stored.displayNames,
             pricing: Object.keys(boot.pricing).length ? boot.pricing : stored.pricing,
             capabilities: boot.capabilities,
