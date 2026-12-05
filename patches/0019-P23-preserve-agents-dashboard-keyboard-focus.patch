@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cgscli <cgscli@localhost>
+Date: Sat, 5 Dec 2026 12:00:00 +0800
+Subject: [PATCH] P23: preserve agents dashboard keyboard focus
+
+Reason: /agents replaces its focused picker with a card during creation and model selection, making the alternate screen swallow Escape, Ctrl+C and other input.
+Upstream: not submitted.
+Remove-when: upstream routes keyboard input through the stable agents dashboard layer when its child changes.
+---
+ .../src/modes/controllers/selector-controller.ts   | 28 +++++++++++++++-------
+ .../coding-agent/src/modes/interactive-mode.ts     |  4 +++-
+ .../src/ui/overlays/pickers/agents-hub.tsx         |  9 +++++--
+ .../test/command-report-text-mode.test.ts          | 25 +++++++++++++++++++
+ 4 files changed, 55 insertions(+), 11 deletions(-)
+
+diff --git a/packages/coding-agent/src/modes/controllers/selector-controller.ts b/packages/coding-agent/src/modes/controllers/selector-controller.ts
+index 4a112439cc96f0bbff28b4cd64d593e5b81ead2e..a2bc4ccae905ff997b04d83ccb976b01c36bf65e 100644
+--- a/packages/coding-agent/src/modes/controllers/selector-controller.ts
++++ b/packages/coding-agent/src/modes/controllers/selector-controller.ts
+@@ -679,15 +679,27 @@ export class SelectorController {
+ 		);
+ 		const size = this.ctx.shell.size;
+ 		let reload: (() => Promise<void>) | undefined;
+-		const handle = this.#showFullscreenMenu("agents-dashboard", menu, () =>
+-			AgentsHub({
+-				deps,
+-				rows: () => size().rows,
+-				onCancel: () => this.#closeMenu(menu),
+-				ref: hub => {
+-					reload = hub.reload;
++		const handle = this.#showFullscreenMenu(
++			"agents-dashboard",
++			menu,
++			() =>
++				AgentsHub({
++					deps,
++					rows: () => size().rows,
++					onCancel: () => this.#closeMenu(menu),
++					ref: hub => {
++						reload = hub.reload;
++					},
++				}),
++			{
++				// The hub swaps its picker for a card in the create and model
++				// flows. Focus the stable layer and dispatch to the current view.
++				onKey: key => {
++					const root = menu.handle?.node;
++					const screen = root && layerContent(root);
++					return screen && screen !== root ? (screen.handlers.onKey?.(key) ?? false) : false;
+ 				},
+-			}),
++			},
+ 		);
+ 		try {
+ 			await reload?.();
+diff --git a/packages/coding-agent/src/modes/interactive-mode.ts b/packages/coding-agent/src/modes/interactive-mode.ts
+index 23feea7aa3e1cdee627da798dcdd0bfd83da2ca4..859901b49f387e50fb1433279e7866a38c53e210 100644
+--- a/packages/coding-agent/src/modes/interactive-mode.ts
++++ b/packages/coding-agent/src/modes/interactive-mode.ts
+@@ -8237,7 +8237,9 @@ export class InteractiveMode implements InteractiveModeContext {
+ 	}
+ 
+ 	showAgentsDashboard(): void {
+-		void this.#selectorController.showAgentsDashboard();
++		void this.#selectorController.showAgentsDashboard().catch(error => {
++			this.showError(error instanceof Error ? error.message : String(error));
++		});
+ 	}
+ 	showGitUi(revision?: string): void {
+ 		void this.#selectorController.showGitTui(revision);
+diff --git a/packages/coding-agent/src/ui/overlays/pickers/agents-hub.tsx b/packages/coding-agent/src/ui/overlays/pickers/agents-hub.tsx
+index eaf4889b32bbb4a19d03b972504fd702b8425194..814538bf01ab43921d2548e46b3248de0934e7d3 100644
+--- a/packages/coding-agent/src/ui/overlays/pickers/agents-hub.tsx
++++ b/packages/coding-agent/src/ui/overlays/pickers/agents-hub.tsx
+@@ -103,7 +103,7 @@ export interface AgentsHubProps {
+ 	/** Terminal rows (the hub fills them). */
+ 	readonly rows: () => number;
+ 	readonly onCancel: () => void;
+-	/** Receives the hub's reload (the host awaits the first load before showing the hub). */
++	/** Receives the hub's reload so the host can start discovery after mounting. */
+ 	readonly ref?: (hub: { reload(): Promise<void> }) => void;
+ }
+ 
+@@ -642,7 +642,8 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
+ 			return;
+ 		}
+ 		if (isCancel(key)) {
+-			if (!generating) clearCreate();
++			if (generating) props.onCancel();
++			else clearCreate();
+ 			return;
+ 		}
+ 		if (generating || !create) return;
+@@ -734,6 +735,10 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
+ 
+ 	const onKey = (key: KeyEvent): boolean => {
+ 		if (key.kind === "release") return false;
++		if (key.id === "ctrl+c" && isCancel(key)) {
++			props.onCancel();
++			return true;
++		}
+ 		if (strip) onStripKey(strip, key);
+ 		else if (createActive()) onCreateKey(key);
+ 		else onListKey(key);
+diff --git a/packages/coding-agent/test/command-report-text-mode.test.ts b/packages/coding-agent/test/command-report-text-mode.test.ts
+index 32eedfb60a09106a4400a658c60de40b91ddb97f..f81758ec00e0935dee3c2713fafb597d9b955600 100644
+--- a/packages/coding-agent/test/command-report-text-mode.test.ts
++++ b/packages/coding-agent/test/command-report-text-mode.test.ts
+@@ -77,6 +77,31 @@ describe("text-mode command reports on a real terminal core", () => {
+ 		await term.waitFor(screen => screen.some(row => row.includes(shown)));
+ 	}
+ 
++	it.each(["escape", "ctrl+c"])("keeps /agents keyboard focus after the picker becomes a card and handles %s", async key => {
++		await mountTranscript(5);
++		await runCommand("/agents", "All agents");
++		expect(term.engine.isMainScreen).toBe(false);
++		const visible = (text: string) => term.waitFor(rows => rows.some(row => row.includes(text)), 750);
++		term.type("zz-no-agent-match");
++		await visible("zz-no-agent-match");
++		term.press("enter");
++		await visible("Create new agent");
++		term.type("draft behavior");
++		await visible("draft behavior");
++
++		term.press(key);
++		if (key === "escape") {
++			await visible("zz-no-agent-match"); // back to the picker
++			term.press("escape"); // clear the filter
++			await visible("type to filter");
++			term.press("escape"); // close the dashboard
++		}
++		await term.waitFor(() => term.engine.isMainScreen, 750);
++		expect(mode.shell.overlays.open()).toBe(false);
++		term.type("back in composer");
++		await visible("back in composer");
++	}, 4000);
++
+ 	it.each([5, 40])(
+ 		"opens `/changelog full` as a scrollable full-screen page and Esc returns to the untouched screen (%i transcript rows)",
+ 		async rows => {

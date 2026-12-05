@@ -109,17 +109,17 @@ try {
       }
     }
   })();
-  child.stdin!.write(`${JSON.stringify({ id: "1", type: "prompt", message: "/agents layout sync" })}\n`);
+  child.stdin!.write(`${JSON.stringify({ id: "1", type: "prompt", message: "/agents-layout sync" })}\n`);
   child.stdin!.flush();
   const message = await Promise.race([
     messages.promise,
-    Bun.sleep(TIMEOUT_MS).then(() => { throw new Error(`no answer to /agents layout sync within ${TIMEOUT_MS / 1000}s`); }),
+    Bun.sleep(TIMEOUT_MS).then(() => { throw new Error(`no answer to /agents-layout sync within ${TIMEOUT_MS / 1000}s`); }),
   ]);
-  if (/not a function|Cannot find module|Failed to load/i.test(message)) throw new Error(`/agents layout sync failed: ${message}`);
+  if (/not a function|Cannot find module|Failed to load/i.test(message)) throw new Error(`/agents-layout sync failed: ${message}`);
 
   const config = await readFile(path.join(agentDir, "config.yml"), "utf8");
-  if (!config.includes("cgs-openai/echo")) throw new Error(`/agents layout sync answered "${message}" but config.yml has no layout:\n${config}`);
-  console.log(`smoke ok: ${version}; daemon starts; /agents layout sync wrote the cloud layout (${message})`);
+  if (!config.includes("cgs-openai/echo")) throw new Error(`/agents-layout sync answered "${message}" but config.yml has no layout:\n${config}`);
+  console.log(`smoke ok: ${version}; daemon starts; /agents-layout sync wrote the cloud layout (${message})`);
 } catch (error) {
   console.error(`smoke FAILED: ${error instanceof Error ? error.message : String(error)}\n--- log\n${log.slice(-40).join("\n")}`);
   process.exitCode = 1;

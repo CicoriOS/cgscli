@@ -15,6 +15,10 @@ cgs
 
 进入后输入 `/login`,选择 CGS,用设备流程登录。登录后即可使用 Cicori AI 网关提供的各家模型。
 
+`/agents` 打开 Agent 管理界面。若要用云端默认模型布局覆盖本地布局并重新跟随云端更新，请使用 `/agents-layout sync`。
+
+`/agents` opens the agent dashboard. Use `/agents-layout sync` to replace your local model layout with the cloud default and follow future cloud updates.
+
 桌面版会自动安装并管理这份核心,通常不需要手动安装。
 
 ## 这个仓库里有什么

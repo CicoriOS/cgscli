@@ -385,27 +385,30 @@ export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<s
   return ids;
 }
 
-const LAYOUT_SYNC_REPORT: Record<LayoutResult, [string, "info" | "warning" | "error"]> = {
-  applied: ["Layout synced from the cloud.", "info"],
-  updated: ["Layout synced from the cloud; future updates will follow again.", "info"],
-  "up-to-date": ["Layout already matches the cloud.", "info"],
-  "user-managed": ["Layout is user-managed.", "warning"],
-  unavailable: ["Could not fetch the layout from the cloud; nothing was changed.", "error"],
+const LAYOUT_SYNC_COMMAND = "agents-layout";
+const LAYOUT_SYNC_REPORT: Record<LayoutResult, [string, string, "info" | "warning" | "error"]> = {
+  applied: ["Layout synced from the cloud.", "已从云端同步布局。", "info"],
+  updated: ["Layout synced from the cloud; future updates will follow again.", "已从云端同步布局，今后将继续跟随云端更新。", "info"],
+  "up-to-date": ["Layout already matches the cloud.", "本地布局已与云端一致。", "info"],
+  "user-managed": ["Layout is user-managed.", "布局由用户管理。", "warning"],
+  unavailable: ["Could not fetch the layout from the cloud; nothing was changed.", "无法获取云端布局，未进行任何修改。", "error"],
 };
 
 /**
- * `/agents layout sync`: apply the cloud layout over the user's own edits and follow the cloud again (ADR 0028).
+ * `/agents-layout sync`: apply the cloud layout over the user's own edits and follow the cloud again (ADR 0028).
  */
-export function registerAgentCommand(
+export function registerAgentLayoutCommand(
   pi: ExtensionApi,
   o: { agentDir: string; fetch: (req: Request) => Promise<Response>; tokenManager?: TokenManager; applyLayout?: typeof applyDefaultLayout },
 ): void {
-  pi.registerCommand("agents", {
-    description: "layout sync: force the cloud's default model layout onto this machine",
+  const locale = process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG || Intl.DateTimeFormat().resolvedOptions().locale;
+  const zh = /^zh(?:[-_.]|$)/i.test(locale);
+  pi.registerCommand(LAYOUT_SYNC_COMMAND, {
+    description: zh ? "sync：将云端默认模型布局覆盖到本机" : "sync: replace the local model layout with the cloud default",
     handler: async (args, ctx) => {
-      if (args.trim().replace(/\s+/g, " ") !== "layout sync") return ctx.ui.notify("usage: /agents layout sync", "warning");
+      if (args.trim() !== "sync") return ctx.ui.notify(`${zh ? "用法：" : "Usage: "}/${LAYOUT_SYNC_COMMAND} sync`, "warning");
       const account = (o.tokenManager ? await o.tokenManager.getAccount().catch(() => null) : null) ?? readAccount(o.agentDir);
-      if (!account) return ctx.ui.notify("Not logged in to CGS: use /login first.", "error");
+      if (!account) return ctx.ui.notify(zh ? "尚未登录 CGS，请先使用 /login。" : "Not logged in to CGS: use /login first.", "error");
       const result = await (o.applyLayout ?? applyDefaultLayout)({
         agentDir: o.agentDir,
         baseUrl: account.baseUrl,
@@ -413,7 +416,8 @@ export function registerAgentCommand(
         fetch: o.fetch,
         force: true,
       });
-      ctx.ui.notify(...LAYOUT_SYNC_REPORT[result]);
+      const [en, cn, level] = LAYOUT_SYNC_REPORT[result];
+      ctx.ui.notify(zh ? cn : en, level);
     },
   });
 }
@@ -517,7 +521,7 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
   const usage = createUsageProvider("cgs", (r) => connect.router.fetch(r), () => readAccount(agentDir), tokenManager);
   pi.registerProvider("cgs", { oauth: cgsLoginProvider(connect.router, process.env, sync, { agentDir }), usage });
   const remote = registerConnectCommand(pi, { agentDir, origin: async () => { await connect.router.ready(); return connect.router.upstream(); } });
-  registerAgentCommand(pi, { agentDir, fetch: (r) => connect.router.fetch(r), tokenManager });
+  registerAgentLayoutCommand(pi, { agentDir, fetch: (r) => connect.router.fetch(r), tokenManager });
   divert((i, init) => connect.fetch(new Request(i, init)));
 
   // Register cached models and metadata immediately, then refresh them in the background.

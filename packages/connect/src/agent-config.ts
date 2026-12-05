@@ -217,7 +217,7 @@ export interface ApplyLayoutOptions {
   /** Pre-fetched `layout` object from `/cgi/client/bootstrap`; avoids a redundant request when provided. */
   layout?: unknown;
   signal?: AbortSignal;
-  /** `/agents layout sync`: apply the cloud layout over whatever config.yml says and clear any takeover, then follow again. */
+  /** `/agents-layout sync`: apply the cloud layout over whatever config.yml says and clear any takeover, then follow again. */
   force?: boolean;
 }
 
