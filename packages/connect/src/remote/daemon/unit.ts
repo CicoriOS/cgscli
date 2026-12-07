@@ -13,6 +13,7 @@ import { createRouter, type RouterImpl, type SocketInit } from "../../router/ind
 import { DaemonInferChannel, GatewayMuxClient, INFER_CHANNEL_PREFIX, type GatewayStatus, type IpcGatewayCtrl } from "../../gateway/index.ts";
 import { AccountPoller, type AccountFetch, type AccountSnapshot, type AccountTimers } from "./account.ts";
 import type { DiagnosticSink } from "../../diagnostics.ts";
+import { BenchHostController, type BenchExtensionModule } from "../../bench/host.ts";
 import {
   addBrowser,
   changePassword,
@@ -60,6 +61,8 @@ export interface Configure {
   env: Record<string, string>;
   /** ADR 0065 §2: pre-warm this absolute workspace as soon as the unit is configured; absent keeps the host lazy. */
   warmCwd?: string;
+  /** Optional device kind (e.g. `"bench"` for CGSBot-Lite restricted host, ADR 0086). */
+  deviceKind?: string;
 }
 /** The parts of the live-terminal registry the unit uses. Tests inject a stub; `LiveRegistry` implements it. */
 export interface LiveSessions {
@@ -111,6 +114,9 @@ export interface UnitDeps {
   providerCommands?: ProviderCommandPort;
   /** How often logged-in third-party quotas are probed; default 5 minutes (ADR 0073). */
   providerQuotaIntervalMs?: number;
+  /** Optional compiled bench extension loader (ADR 0086); omitted/null keeps bench routes inert. */
+  benchExtension?: () => Promise<BenchExtensionModule | null>;
+  deviceKind?: string;
 }
 export function defaultDeps(file: string): UnitDeps {
   return {
@@ -167,6 +173,7 @@ export class RemoteUnit {
   readonly #sessions: Sessions;
   readonly #live: LiveSessions;
   readonly #pluginAdaptor: DesktopPluginAdaptor;
+  readonly #bench = new BenchHostController();
   /** The desktop channels of this unit: their streams live and die with them. */
   readonly #locals = new Set<LocalChannel>();
   readonly #infers = new Set<DaemonInferChannel>();
@@ -207,6 +214,11 @@ export class RemoteUnit {
   /** Loads the persisted state; call once before use. Starts the link when the device switch is already on. */
   async init(): Promise<void> {
     this.#state = await this.#file.read();
+    await this.#bench.mount(this.#deps.benchExtension, {
+      agentDir: this.#cfg?.agentDir,
+      deviceKind: this.#cfg?.deviceKind ?? this.#deps.deviceKind,
+      warn: this.#deps.warn,
+    });
   }
 
   async configure(cfg: Configure): Promise<UnitStatus> {
@@ -218,6 +230,7 @@ export class RemoteUnit {
         ? cfg.deviceId === this.#cfg.deviceId
         : this.#cfg.accessToken === cfg.accessToken);
     this.#cfg = cfg;
+    this.#bench.setDeviceKind(cfg.deviceKind ?? this.#deps.deviceKind);
     this.#providerCfg = { agentDir: cfg.agentDir, command: cfg.command, env: cfg.env };
     // ADR 0065 §2: a configured warm workspace starts the standby now, not on the first desktop request.
     if (cfg.warmCwd) {
@@ -432,6 +445,7 @@ export class RemoteUnit {
     this.#stopGateways();
     // The registration is local (ADR 0047 section 6), so only the unit stopping ends it.
     this.#live.closeAll();
+    await this.#bench.dispose();
     await this.#host?.shutdown();
     if (!this.#host) this.#pluginAdaptor.hostExtension.onShutdown?.();
     this.#host = null;
@@ -497,6 +511,8 @@ export class RemoteUnit {
       request: async (req, who) => {
         const url = URL.parse(req.path, "http://host.invalid");
         if (!url) return { status: 400, body: { error: "invalid_path" } };
+        const benchRes = await this.#bench.handleRequest(req);
+        if (benchRes !== undefined) return benchRes;
         const adapted = this.#pluginAdaptor.handleUnitRequest(req, who);
         if (adapted !== undefined) return adapted;
         if (req.method === "GET" && url.pathname === "/api/account") return this.#accountResponse();
@@ -508,7 +524,7 @@ export class RemoteUnit {
           const live = sessionPath !== undefined ? this.#live.findBySession(sessionPath) : undefined;
           if (live && sessionPath !== undefined && who?.kind === "desktop") {
             // The desktop does not join a terminal's standby (ADR 0047 section 4): the terminal yields and exits first.
-            const busy = live.ring === "work" || live.ring === "think";
+            const busy = live.ring === "work" || live.ring === "think" || live.ring === "tool";
             const forced = typeof body === "object" && body !== null && "yield" in body && body.yield === true;
             if (busy && !forced) return { status: 409, body: { error: "terminal_busy", ring: live.ring, title: live.title } };
             if (!(await this.#yieldToDesktop(sessionPath))) return { status: 504, body: { error: "terminal_did_not_exit" } };
@@ -531,6 +547,10 @@ export class RemoteUnit {
         return { ...res, body: { ...body, children: [...children, ...live] } };
       },
       open: (cid, path, handlers, who) => {
+        if (this.#bench.restricted) {
+          handlers.onClose(cid, "bench_restricted_host");
+          return;
+        }
         const id = liveChild(path);
         if (id === undefined) {
           this.#ensureHost().open(cid, path, handlers, who);

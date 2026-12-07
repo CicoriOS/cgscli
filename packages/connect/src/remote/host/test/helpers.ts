@@ -12,7 +12,7 @@ export interface ChildStatus {
   sessionPath?: string;
   title?: string;
   updatedAt: number;
-  ring: "idle" | "work" | "think";
+  ring: "idle" | "work" | "think" | "tool";
   level: string;
   unseen: boolean;
   controller?: { kind: "desktop" | "remote" | "terminal"; name: string; mine?: boolean };

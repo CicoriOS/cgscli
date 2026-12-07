@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// Usage: bun scripts/pack-release.ts [n] [--omp-dir DIR] [--out-dir DIR]
+// Usage: bun scripts/pack-release.ts [n] [--omp-dir DIR] [--out-dir DIR] [--bench DIR]
 // Run after omp's gen:bundle. Writes cicori-cgs-<omp version>-cgs.<n>.tgz, the tarball published to npm as @cicori/cgs.
 // <n> is `N` (a release) or `N.M` (a fix to release N; ADR 0044). Never choose a new N yourself: only the owner raises it.
 import { chmod, copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
@@ -88,7 +88,7 @@ export function setBundleVersion(bundle: string, ompVersion: string, cgsVersion:
  * (`sidecar.js` → `../remote/daemon/module.ts` and `../../../../package.json`, the extension → the daemon module,
  * `release-launcher.js` → the package root) resolves at the same depth as in the checkout.
  */
-export async function stageExtension(stage: string): Promise<void> {
+export async function stageExtension(stage: string, options?: { benchDir?: string }): Promise<void> {
   const result = await Bun.build({
     entrypoints: PREBUILT_ENTRIES.map((entry) => path.join(root, entry)),
     target: "bun",
@@ -108,6 +108,27 @@ export async function stageExtension(stage: string): Promise<void> {
   // The published bin is the `.ts` shell; `bun install -g` links it and runs it through its shebang.
   await chmod(path.join(stage, "scripts/cgs.ts"), 0o755);
   await copyVendorLicenses(stage);
+  if (options?.benchDir) {
+    const benchRoot = path.resolve(options.benchDir);
+    const candidates = [path.join(benchRoot, "src/extension/index.ts"), path.join(benchRoot, "index.ts")];
+    let entry: string | undefined;
+    for (const candidate of candidates) {
+      if (await Bun.file(candidate).exists()) {
+        entry = candidate;
+        break;
+      }
+    }
+    if (!entry) throw new Error(`Bench extension entry not found in ${benchRoot}`);
+    const benchResult = await Bun.build({
+      entrypoints: [entry],
+      target: "bun",
+      format: "esm",
+      outdir: path.join(stage, "packages/connect/src/bench"),
+      naming: { entry: "extension.js" },
+      external: ["@oh-my-pi/*"],
+    });
+    if (!benchResult.success) throw new Error(`Failed to compile the bench extension: ${benchResult.logs.join("\n")}`);
+  }
 }
 
 /** yaml and @noble/* are bundled into the chunks; their licenses still ship under `vendor/`. */
@@ -133,7 +154,7 @@ async function copyVendorLicenses(stage: string): Promise<void> {
 async function main() {
   const { positionals, values } = parseArgs({
     allowPositionals: true,
-    options: { "omp-dir": { type: "string" }, "out-dir": { type: "string" } },
+    options: { "omp-dir": { type: "string" }, "out-dir": { type: "string" }, "bench": { type: "string" } },
   });
   const n = positionals[0] ?? process.env.CGS_RELEASE_N ?? "1";
   if (positionals.length > 1 || !/^[1-9]\d*(\.[1-9]\d*)?$/.test(n)) throw new Error("Expected one release number, N or N.M, e.g. 6 or 5.2 (or CGS_RELEASE_N)");
@@ -168,7 +189,7 @@ async function main() {
     await copyFile(path.join(root, "LICENSE"), path.join(stage, "LICENSE"));
     await copyFile(path.join(agent, "LICENSE"), path.join(stage, "dist/OMP-LICENSE"));
     await copyFile(path.join(agent, "THIRD-PARTY-NOTICES.txt"), path.join(stage, "dist/THIRD-PARTY-NOTICES.txt"));
-    await stageExtension(stage);
+    await stageExtension(stage, values.bench ? { benchDir: values.bench } : undefined);
     await writeFile(path.join(stage, "package.json"), JSON.stringify({ ...template, version, engines: manifest.engines, dependencies }, null, 2) + "\n");
 
     const pack = Bun.spawn([process.execPath, "pm", "pack", "--ignore-scripts", "--quiet", "--destination", outputStage], {

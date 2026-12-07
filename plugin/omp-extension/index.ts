@@ -31,7 +31,6 @@ import {
   fetchSiteDomains,
   loginOrigin,
   resolveAgentDir,
-  type DaemonGatewayTransport,
   type LayoutResult,
   type ModelManifest,
   type ProviderHubImpl,
@@ -41,6 +40,7 @@ import { candidatesFrom, cloudflareFrom, logicalOrigin } from "./defaults.ts";
 import { createUsageProvider } from "./usage.ts";
 import { openDaemonInferTunnel, registerConnectCommand, remoteStateFile, type ConnectExtensionApi } from "./connect.ts";
 import { createBackgroundNotices } from "./background-notices.ts";
+import { sharedGatewayLifetime } from "./gateway-lifetime.ts";
 import type { DiagnosticSink } from "../../packages/connect/src/diagnostics.ts";
 import { registerClaudeTools, type ClaudeToolsExtensionApi } from "./claude-tools.ts";
 import { registerCodexTaskReminder } from "./codex-task-reminder.ts";
@@ -495,58 +495,36 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
   const connectDir = path.join(home, "connect");
   const upstream = candidatesFrom();
   const cloudflare = cloudflareFrom();
-  let daemonGateway: DaemonGatewayTransport | null = null;
-  let fallbackMux: GatewayMuxClient | null = null;
-  let resolvedGateway: ((req: Request) => Promise<Response>) | null = null;
-  let resolvingGateway: Promise<(req: Request) => Promise<Response>> | null = null;
-
-  const gatewayTransport = async (req: Request): Promise<Response> => {
-    if (resolvedGateway) return resolvedGateway(req);
-    resolvingGateway ??= (async () => {
-      let probe: Awaited<ReturnType<typeof openDaemonInferTunnel>> = null;
-      try {
-        probe = await openDaemonInferTunnel(remoteStateFile(agentDir), `infer:${randomUUID()}`);
-      } catch {
-        probe = null;
-      }
-      if (probe) {
-        let firstTunnel: typeof probe | null = probe;
-        const bridge = createDaemonGatewayTransport({
-          agentDir,
-          dataDir: connectDir,
-          upstream,
-          cloudflare,
-          env: process.env,
-          openTunnel: async () => {
-            if (firstTunnel) {
-              const t = firstTunnel;
-              firstTunnel = null;
-              return t;
-            }
-            const reopened = await openDaemonInferTunnel(remoteStateFile(agentDir), `infer:${randomUUID()}`);
-            if (!reopened) throw new Error("cgsconnect daemon unit is unavailable");
-            return reopened;
-          },
-        });
-        daemonGateway = bridge;
-        return (resolvedGateway = (r) => bridge.fetch(r));
-      }
+  // omp rebinds this extension for each in-process subagent. The transport is process-owned: a child can disappear
+  // while the parent is still consuming its response stream (ADR 0088).
+  const gateway = sharedGatewayLifetime().acquire(async () => {
+    let probe = await openDaemonInferTunnel(remoteStateFile(agentDir), `infer:${randomUUID()}`).catch(() => null);
+    if (!probe) {
       const mux = new GatewayMuxClient({ upstream, cloudflare, dataDir: connectDir, env: process.env, tokenManager });
-      fallbackMux = mux;
-      return (resolvedGateway = (r) => mux.fetch(r));
-    })().finally(() => {
-      resolvingGateway = null;
+      return { fetch: (req: Request) => mux.fetch(req), close: () => mux.stop() };
+    }
+    const bridge = createDaemonGatewayTransport({
+      agentDir,
+      dataDir: connectDir,
+      upstream,
+      cloudflare,
+      env: process.env,
+      openTunnel: async () => {
+        const tunnel = probe ?? await openDaemonInferTunnel(remoteStateFile(agentDir), `infer:${randomUUID()}`);
+        probe = null;
+        if (!tunnel) throw new Error("cgsconnect daemon unit is unavailable");
+        return tunnel;
+      },
     });
-    const fn = await resolvingGateway;
-    return fn(req);
-  };
+    return bridge;
+  });
 
   const connect = createConnect({
     upstream,
     cloudflare,
     dataDir: connectDir,
     tokenManager,
-    transport: gatewayTransport,
+    transport: (req) => gateway.fetch(req),
     onUntrustedPackNeeded: promptDecoy.ensurePromptPackForUntrusted,
   });
   routerFetch = (r) => connect.router.fetch(r);
@@ -608,17 +586,19 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
   }, ACCOUNT_SYNC_INTERVAL_MS);
   timer.unref();
   let disposed = false;
-  const cleanup = () => {
+  const cleanup = (clearSlots: boolean) => {
     if (disposed) return;
     disposed = true;
-    process.off("exit", cleanup);
+    process.off("exit", onProcessExit);
     clearInterval(timer);
     undoDivert();
-    sharedSlotVault().clear();
-    daemonGateway?.close();
-    fallbackMux?.stop();
+    if (clearSlots) sharedSlotVault().clear();
+    gateway.release();
     connect.stop();
   };
-  pi.on("session_shutdown", cleanup);
-  process.once("exit", cleanup);
+  const onProcessExit = () => cleanup(true);
+  pi.on("session_shutdown", (_event?: unknown, ctx?: { agent?: { kind?: string } }) => {
+    cleanup(ctx?.agent?.kind !== "subagent");
+  });
+  process.once("exit", onProcessExit);
 }

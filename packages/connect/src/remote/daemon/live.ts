@@ -48,7 +48,7 @@ export interface LiveHello {
   cwd: string;
   sessionPath?: string;
   title?: string;
-  ring: "idle" | "work" | "think";
+  ring: "idle" | "work" | "think" | "tool";
   level: string;
   unseen: boolean;
   updatedAt: number;
@@ -82,7 +82,7 @@ function parseHello(parsed: unknown): LiveHello | undefined {
   if (!("cwd" in parsed) || typeof parsed.cwd !== "string" || !("updatedAt" in parsed) || typeof parsed.updatedAt !== "number") return undefined;
   const sessionPath = "sessionPath" in parsed && typeof parsed.sessionPath === "string" ? parsed.sessionPath : undefined;
   const title = "title" in parsed && typeof parsed.title === "string" ? parsed.title : undefined;
-  const ring = "ring" in parsed && (parsed.ring === "work" || parsed.ring === "think") ? parsed.ring : "idle";
+  const ring = "ring" in parsed && (parsed.ring === "work" || parsed.ring === "think" || parsed.ring === "tool") ? parsed.ring : "idle";
   const level = "level" in parsed && typeof parsed.level === "string" ? parsed.level : "";
   const unseen = "unseen" in parsed && parsed.unseen === true;
   return { cwd: parsed.cwd, sessionPath, title, ring, level, unseen, updatedAt: parsed.updatedAt };

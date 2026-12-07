@@ -14,7 +14,7 @@ import { createStore, SessionPathError, type Store } from "./store.ts";
 export type { Completion, SessionRow, Sessions, Store, Workspace } from "./store.ts";
 export { createStore } from "./store.ts";
 
-export type Ring = "idle" | "work" | "think";
+export type Ring = "idle" | "work" | "think" | "tool";
 
 /** Who may write a conversation now (ADR 0047). A terminal holds one too, without a stream of ours. */
 export interface Controller {
@@ -316,12 +316,13 @@ function textOf(content: unknown): string {
 
 /** The ring state a frame asks for while a prompt runs, if any. */
 function ringFor(f: Frame): Ring | undefined {
-  if (f.type === "tool_execution_start") return "work";
+  if (f.type === "tool_execution_start") return "tool";
+  if (f.type === "tool_execution_end") return "work";
   if (f.type !== "message_update") return undefined;
   const ev = f.assistantMessageEvent?.type ?? "";
   if (ev.startsWith("thinking_") && ev !== "thinking_end") return "think";
-  if (ev.startsWith("text_") || ev.startsWith("toolcall_") || ev === "thinking_end") return "work";
-  return undefined;
+  if (ev.startsWith("toolcall_")) return "tool";
+  if (ev.startsWith("text_") || ev === "thinking_end") return "work";
 }
 
 /** Whether a dialog request is one the page answers (a form needs its HTML). */

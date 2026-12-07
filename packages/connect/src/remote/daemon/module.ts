@@ -5,6 +5,9 @@ import path from "node:path";
 import { defaultDeps, RemoteUnit, type Configure, type ProviderConfigure } from "./unit.ts";
 import type { LiveTunnel } from "./live.ts";
 import type { DiagnosticSink } from "../../diagnostics.ts";
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
+import type { BenchExtensionModule } from "../../bench/host.ts";
 
 type Exit = { exitCode?: number; reason?: string };
 
@@ -44,6 +47,7 @@ function configureFrom(params: unknown): Configure {
   for (const [k, v] of Object.entries(record(p.env))) if (typeof v === "string") env[k] = v;
   const deviceId = typeof p.deviceId === "number" && Number.isSafeInteger(p.deviceId) && p.deviceId > 0 ? p.deviceId : undefined;
   const warmCwd = typeof p.warmCwd === "string" && path.isAbsolute(p.warmCwd) ? p.warmCwd : undefined;
+  const deviceKind = typeof p.deviceKind === "string" && p.deviceKind !== "" ? p.deviceKind : undefined;
   return {
     baseUrl: text(p, "baseUrl"),
     accessToken: text(p, "accessToken"),
@@ -53,12 +57,20 @@ function configureFrom(params: unknown): Configure {
     command,
     env,
     ...(warmCwd ? { warmCwd } : {}),
+    ...(deviceKind ? { deviceKind } : {}),
   };
 }
+async function loadCompiledBenchExtension(): Promise<BenchExtensionModule | null> {
+  const url = new URL("../../bench/extension.js", import.meta.url);
+  if (!fs.existsSync(fileURLToPath(url))) return null;
+  // Optional --bench extension compiled only into local bench builds (ADR 0086); absent in open-source releases.
+  return (await import(url.href)) as BenchExtensionModule;
+}
+
 export async function open(stateDir: string, key: string, params: unknown, warn?: DiagnosticSink): Promise<RemoteDaemonUnit> {
   const given = record(params).stateFile;
   const file = typeof given === "string" && path.isAbsolute(given) ? given : path.join(stateDir, `${key}.json`);
-  const unit = new RemoteUnit({ ...defaultDeps(file), warn });
+  const unit = new RemoteUnit({ ...defaultDeps(file), warn, benchExtension: loadCompiledBenchExtension });
   await unit.init();
   const exited = Promise.withResolvers<Exit>();
   return {

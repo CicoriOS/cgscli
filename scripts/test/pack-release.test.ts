@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { bundleDependencies, ENTRY_SHELLS, PREBUILT_ENTRIES, setBundleVersion, stageExtension } from "../pack-release.ts";
@@ -79,7 +79,27 @@ test("release stages compiled entries behind stable TS shells", async () => {
     // The bundled yaml and @noble/* still ship their licenses.
     expect(await Bun.file(path.join(stage, "vendor/yaml.LICENSE")).exists()).toBe(true);
     expect(await Bun.file(path.join(stage, "vendor/-noble-hashes.LICENSE")).exists()).toBe(true);
+    expect(await Bun.file(path.join(stage, "packages/connect/src/bench/extension.js")).exists()).toBe(false);
   } finally {
     await rm(stage, { recursive: true, force: true });
   }
 });
+
+test("release stages optional --bench extension only when benchDir is provided", async () => {
+  const stage = await mkdtemp(path.join(os.tmpdir(), "cgs-pack-bench-stage-"));
+  const benchDir = await mkdtemp(path.join(os.tmpdir(), "cgs-pack-bench-src-"));
+  try {
+    await mkdir(path.join(benchDir, "src/extension"), { recursive: true });
+    await writeFile(
+      path.join(benchDir, "src/extension/index.ts"),
+      'export const apiVersion = 1;\nexport function mountBenchExtension(host) { host.register("bench.status", () => ({ state: "idle" })); return { dispose() {} }; }\n',
+    );
+    await stageExtension(stage, { benchDir });
+    const compiled = path.join(stage, "packages/connect/src/bench/extension.js");
+    expect(await Bun.file(compiled).exists()).toBe(true);
+    expect(await readFile(compiled, "utf8")).toContain("mountBenchExtension");
+   } finally {
+     await rm(stage, { recursive: true, force: true });
+    await rm(benchDir, { recursive: true, force: true });
+   }
+ });
