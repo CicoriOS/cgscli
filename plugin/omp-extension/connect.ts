@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LIVE_BUSY_LINE, LIVE_READY_LINE, REMOTE_ATTACHED_LINE, REMOTE_DETACHED_LINE, RPC_INPUT_PREFIX, REFUSE_PREFIX, TAKEN_OVER_LINE, YIELD_PREFIX } from "../../packages/connect/src/remote/daemon/live.ts";
 import { readAccount, type Account } from "./account.ts";
+import type { createBackgroundNotices } from "./background-notices.ts";
 
 // `/connect`: this device's remote access (ADR 0036). The relay link, the password check and the sessions live in the
 // `cgsconnect` unit of omp's own daemon (patch P12), so remote works exactly while an omp process holds its lease.
@@ -49,7 +50,9 @@ export interface UnitStatus {
 }
 
 export interface TunnelPort {
+  readonly closed?: boolean;
   send(data: string | Uint8Array): boolean;
+  drained?(): Promise<void>;
   start(onData: (chunk: Uint8Array) => void, onClose: (reason: string | null) => void): void;
   close(): void;
 }
@@ -78,6 +81,7 @@ export interface TuiAttachEvent {
 export interface UnitPort {
   call<T>(method: string, params?: unknown): Promise<T>;
   attach(channel: string): Promise<TunnelPort>;
+  close?(): void;
 }
 
 /** One live registration: the daemon tunnel stays up while this TUI runs. `handle` is held only while a browser is attached. */
@@ -91,6 +95,7 @@ interface Registration {
 
 export interface ConnectOptions {
   agentDir: string;
+  notices?: ReturnType<typeof createBackgroundNotices>;
   /** Opens (and keeps leased) the daemon unit. Default: the omp daemon. */
   openUnit?: (file: string) => Promise<UnitPort>;
   env?: NodeJS.ProcessEnv;
@@ -129,9 +134,10 @@ const here = () => fileURLToPath(new URL("../../packages/connect/src/remote/daem
 
 /** The part of omp's daemon client this file uses. */
 interface DaemonClientLike {
-  open(request: { kind: string; scope: { kind: "global" }; key: string; label: string; lease: boolean; params: unknown }): Promise<{ unit: { id: string } }>;
+  open(request: { kind: string; scope: { kind: "global" }; key: string; label: string; lease: boolean; params: unknown }): Promise<{ unit: { id: string }; lease?: string }>;
   call<T>(module: string, method: string, params: unknown, options: { unit: string }): Promise<T>;
   attach(unit: string, channel: string): Promise<TunnelPort>;
+  release?(lease: string): Promise<void>;
 }
 
 /**
@@ -143,9 +149,15 @@ async function openDaemonUnit(file: string): Promise<UnitPort> {
   if (!host.daemonClient) throw new Error("This omp build has no cgsconnect daemon module.");
   const client = await host.daemonClient();
   const opened = await client.open({ kind: "cgsconnect", scope: { kind: "global" }, key: UNIT_KEY, label: "CGS remote access", lease: true, params: { impl: here(), stateFile: file } });
+  let released = false;
   return {
     call: <T>(method: string, params?: unknown) => client.call<T>("cgsconnect", method, params, { unit: opened.unit.id }),
     attach: (channel: string) => client.attach(opened.unit.id, channel),
+    close() {
+      if (released || !opened.lease) return;
+      released = true;
+      void client.release?.(opened.lease).catch(() => {});
+    },
   };
 }
 
@@ -163,7 +175,36 @@ export async function openDaemonInferTunnel(file: string, channel: string): Prom
     lease: true,
     params: { impl: here(), stateFile: file },
   });
-  return client.attach(opened.unit.id, channel);
+  let released = false;
+  const releaseLease = () => {
+    if (released || !opened.lease) return;
+    released = true;
+    void client.release?.(opened.lease).catch(() => {});
+  };
+  let tunnel: TunnelPort;
+  try {
+    tunnel = await client.attach(opened.unit.id, channel);
+  } catch (error) {
+    releaseLease();
+    throw error;
+  }
+  return {
+    get closed() {
+      return tunnel.closed;
+    },
+    send: (data) => tunnel.send(data),
+    ...(tunnel.drained ? { drained: () => tunnel.drained!() } : {}),
+    start(onData, onClose) {
+      tunnel.start(onData, (reason) => {
+        releaseLease();
+        onClose(reason);
+      });
+    },
+    close() {
+      releaseLease();
+      tunnel.close();
+    },
+  };
 }
 
 const MESSAGES: Record<string, string> = {
@@ -174,7 +215,7 @@ const MESSAGES: Record<string, string> = {
 
 function describe(e: unknown): string {
   const raw = e instanceof Error ? e.message : String(e);
-  return MESSAGES[raw] ?? raw;
+  return Object.hasOwn(MESSAGES, raw) ? MESSAGES[raw]! : "CGS Connect could not complete this command. Check the CGS logs.";
 }
 
 function stateOf(s: UnitStatus, now: number): string {
@@ -200,7 +241,7 @@ function yieldBy(line: string): string {
 }
 
 export interface Connect {
-  /** Brings the unit up when the account is known; call at startup and after a login. Remote access being off does not stop the local registration. */
+  /** Starts the unit in the background when signed in, reporting failures outside stdio. */
   resume(): Promise<void>;
   /** The /connect handler. */
   run(args: string, ctx: CommandContext): Promise<void>;
@@ -218,6 +259,7 @@ export function createConnect(o: ConnectOptions): Connect {
   const now = o.now ?? Date.now;
   const open = o.openUnit ?? openDaemonUnit;
   const yieldNoticeMs = o.yieldNoticeMs ?? YIELD_NOTICE_MS;
+  const notices = o.notices;
   const account = () => (o.readAccount ?? readAccount)(o.agentDir);
   let unit: Promise<UnitPort> | undefined;
   /** The TUI this process runs (ADR 0027). Set while it exists, whether or not remote access is on. */
@@ -227,7 +269,6 @@ export function createConnect(o: ConnectOptions): Connect {
   /** The live registration with the unit. Exists while this TUI runs; detaching a browser does not end it. */
   let registration: Registration | undefined;
   let registering = false;
-  const background = (e: unknown): void => { process.stderr.write(`cgs: remote access: ${describe(e)}\n`); };
 
   /** Ends a registration. The tunnel closes too unless the unit already closed it; a held TUI handle always closes. */
   function unregister(r: Registration, closeTunnel: boolean): void {
@@ -247,12 +288,13 @@ export function createConnect(o: ConnectOptions): Connect {
   /** Registers the TUI as a live session: one daemon tunnel, no child process. Independent of remote access (ADR 0047). */
   async function registerTui(port?: UnitPort): Promise<void> {
     const a = account();
-    if (!tui || registration || registering || !a) return;
+    const event = tui;
+    if (!event || registration || registering || !a) return;
     registering = true;
     try {
       port ??= await ready(a);
       const tunnel = await port.attach(`live:${crypto.randomUUID()}`);
-      if (!tui || registration) {
+      if (tui !== event || registration) {
         tunnel.close();
         return;
       }
@@ -304,9 +346,16 @@ export function createConnect(o: ConnectOptions): Connect {
             }
           }
         },
-        () => unregister(r, false),
+        (reason) => {
+          const unexpected = registration === r && !r.yielding && reason !== null;
+          unregister(r, false);
+          if (unexpected) notices?.report("live-registration", new Error("live tunnel closed"));
+        },
       );
-      if (registration === r) sendHello(r);
+      if (registration === r) {
+        sendHello(r);
+        notices?.recover("live-registration");
+      }
     } finally {
       registering = false;
     }
@@ -323,27 +372,27 @@ export function createConnect(o: ConnectOptions): Connect {
     r.handle?.close();
     r.handle = undefined;
     const ctx = tuiCtx;
+    if (!ctx) return;
     const message = why === "refused" ? `This session is open in ${by}. Close it there, then resume.` : `Taken over by ${by}.`;
     try {
-      if (ctx) ctx.ui.notify(message, "info");
-      else process.stderr.write(`cgs: ${message}\n`);
-    } catch {
-      process.stderr.write(`cgs: ${message}\n`);
+      ctx.ui.notify(message, "info");
+    } catch (error) {
+      notices?.log("desktop takeover notice failed", error);
     }
-    if (!ctx) return;
     setTimeout(() => {
       if (tuiCtx !== ctx) return;
       // omp's shutdown waits for the abort unwind; request both even when abort fails.
-      void (async () => ctx.abort?.())().catch(background);
-      void (async () => ctx.shutdown?.())().catch(background);
+      void (async () => ctx.abort?.())().catch((error) => notices?.log("desktop takeover abort failed", error));
+      void (async () => ctx.shutdown?.())().catch((error) => notices?.log("desktop takeover shutdown failed", error));
     }, yieldNoticeMs);
   }
 
   function tuiAttach(event: TuiAttachEvent, ctx: TuiContext): void {
     tui = event;
     tuiCtx = ctx;
+    notices?.attach(ctx.ui);
     if (registration) sendHello(registration);
-    else void registerTui().catch(background);
+    else void registerTui().catch((error) => notices?.report("live-registration", error));
   }
 
   /** The session changed or a run started or ended: re-send the live hello. Registration and ownership are unchanged. */
@@ -352,15 +401,19 @@ export function createConnect(o: ConnectOptions): Connect {
   }
 
   function stopTui(): void {
+    notices?.detach();
     tui = undefined;
     tuiCtx = undefined;
     if (registration) unregister(registration, true);
+    const opened = unit;
+    unit = undefined;
+    if (opened) void opened.then((port) => port.close?.(), () => {});
   }
 
   /** Turns remote access on at the unit, then registers this terminal as live if it runs one. */
   async function enable(port: UnitPort): Promise<UnitStatus> {
     const status = await port.call<UnitStatus>("enable");
-    await registerTui(port).catch(background);
+    await registerTui(port).catch((error) => notices?.report("live-registration", error));
     return status;
   }
 
@@ -469,14 +522,19 @@ export function createConnect(o: ConnectOptions): Connect {
 
   return {
     async resume() {
-      const a = account();
-      if (!a) return;
-      if (tui) {
-        await registerTui(await ready(a));
-        return;
+      try {
+        const a = account();
+        if (!a) return;
+        if (tui) {
+          await registerTui(await ready(a));
+          return;
+        }
+        // An RPC or print run only serves remote access if it was already enabled.
+        if (remoteEnabled()) await ready(a);
+      } catch (error) {
+        if (tui) notices?.report("live-registration", error);
+        else notices?.log("remote service resume failed", error);
       }
-      // No terminal here (an rpc child, a print run): the switch alone keeps remote access served by this process.
-      if (remoteEnabled()) await ready(a);
     },
     async run(args, ctx) {
       const a = account();
@@ -484,6 +542,7 @@ export function createConnect(o: ConnectOptions): Connect {
       try {
         await dispatch(ctx, await ready(a), args.trim().toLowerCase());
       } catch (e) {
+        notices?.log("/connect failed", e);
         ctx.ui.notify(describe(e), "error");
       }
     },

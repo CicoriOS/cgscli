@@ -39,6 +39,8 @@ import {
 import { candidatesFrom, cloudflareFrom, logicalOrigin } from "./defaults.ts";
 import { createUsageProvider } from "./usage.ts";
 import { openDaemonInferTunnel, registerConnectCommand, remoteStateFile, type ConnectExtensionApi } from "./connect.ts";
+import { createBackgroundNotices } from "./background-notices.ts";
+import type { DiagnosticSink } from "../../packages/connect/src/diagnostics.ts";
 import { registerClaudeTools, type ClaudeToolsExtensionApi } from "./claude-tools.ts";
 import { registerCodexTaskReminder } from "./codex-task-reminder.ts";
 import { providerTransport } from "./provider-transport.ts";
@@ -233,10 +235,41 @@ export async function registerChannels(pi: ExtensionApi, via: FetchFn): Promise<
  * CGSCONNECT_ORIGIN are handed to cgsconnect by direct call (no port); everything else goes to the original fetch.
  * Returns a function that undoes the diversion.
  */
+interface DivertStackState {
+  baseFetch: typeof fetch;
+  wrapper: typeof fetch;
+  entries: FetchFn[];
+}
+
+const DIVERT_STACK_KEY = Symbol.for("cgscli.divertStack");
+
 export function divert(via: FetchFn): () => void {
-  const orig = globalThis.fetch;
-  globalThis.fetch = Object.assign(providerTransport(via, orig) as typeof fetch, orig);
-  return () => { globalThis.fetch = orig; };
+  const globalObj = globalThis as typeof globalThis & { [DIVERT_STACK_KEY]?: DivertStackState };
+  let stack = globalObj[DIVERT_STACK_KEY];
+  if (!stack || globalThis.fetch !== stack.wrapper) {
+    const baseFetch = globalThis.fetch;
+    const entries: FetchFn[] = [];
+    const dispatch: FetchFn = (input, init) => {
+      const active = entries.at(-1);
+      return active ? active(input, init) : baseFetch(input, init);
+    };
+    const wrapper = Object.assign(providerTransport(dispatch, baseFetch) as typeof fetch, baseFetch);
+    stack = { baseFetch, wrapper, entries };
+    globalObj[DIVERT_STACK_KEY] = stack;
+    globalThis.fetch = wrapper;
+  }
+  stack.entries.push(via);
+  let undone = false;
+  return () => {
+    if (undone) return;
+    undone = true;
+    const idx = stack.entries.lastIndexOf(via);
+    if (idx >= 0) stack.entries.splice(idx, 1);
+    if (stack.entries.length === 0 && globalObj[DIVERT_STACK_KEY] === stack) {
+      delete globalObj[DIVERT_STACK_KEY];
+      if (globalThis.fetch === stack.wrapper) globalThis.fetch = stack.baseFetch;
+    }
+  };
 }
 
 /** What a completed login or background sync hands to `syncAccount`. */
@@ -432,9 +465,10 @@ export function registerAgentLayoutCommand(
 
 const SESSION_IDENTITY_HOOK = Symbol.for("cgscli.sessionIdentity");
 
-export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionApi & SafeguardExtensionApi & ClaudeToolsExtensionApi): Promise<void> {
+export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionApi & SafeguardExtensionApi & ClaudeToolsExtensionApi & { logger: { warn: DiagnosticSink } }): Promise<void> {
   const home = process.env.CGSCLI_HOME?.trim() || path.join(os.homedir(), ".cgs");
   const agentDir = resolveAgentDir();
+  const notices = createBackgroundNotices(pi.logger.warn);
   let routerFetch: (r: Request) => Promise<Response> = () => {
     throw new Error("cgsconnect router not initialized");
   };
@@ -514,23 +548,27 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
     pendingSync = current;
     try {
       const ids = await current;
-      void remote.resume().catch((e) => process.stderr.write(`cgs: remote access: ${e instanceof Error ? e.message : e}\n`));
+      notices.recover("account-sync");
+      void remote.resume();
       return ids;
     } finally {
       if (pendingSync === current) pendingSync = undefined;
     }
   }
-  function refresh(account: LoggedIn | null) {
-    if (account && !pendingSync) {
-      void sync(account).catch((e) => process.stderr.write(`cgs: ${e instanceof Error ? e.message : e}\n`));
+  async function refresh(fallback?: LoggedIn) {
+    try {
+      const account = await getFreshAccount({ agentDir, via: routerFetch, env: process.env }) ?? fallback;
+      if (account && !pendingSync) await sync(account);
+    } catch (error) {
+      notices.report("account-sync", error);
     }
   }
 
   const usage = createUsageProvider("cgs", (r) => connect.router.fetch(r), () => readAccount(agentDir), tokenManager);
   pi.registerProvider("cgs", { oauth: cgsLoginProvider(connect.router, process.env, sync, { agentDir }), usage });
-  const remote = registerConnectCommand(pi, { agentDir, origin: async () => { await connect.router.ready(); return connect.router.upstream(); } });
+  const remote = registerConnectCommand(pi, { agentDir, notices, origin: async () => { await connect.router.ready(); return connect.router.upstream(); } });
   registerAgentLayoutCommand(pi, { agentDir, fetch: (r) => connect.router.fetch(r), tokenManager });
-  divert((i, init) => connect.fetch(new Request(i, init)));
+  const undoDivert = divert((i, init) => connect.fetch(new Request(i, init)));
 
   // Register cached models and metadata immediately, then refresh them in the background.
   const account = readAccount(agentDir);
@@ -539,25 +577,28 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
     applyCurrencyEnv(account.currency);
     connect.hub.setModels(account.models, account.pricing, account.capabilities, account.modelFamilies, account.displayNames);
     await registerChannels(pi, (i, init) => connect.fetch(new Request(i, init)));
-    void getFreshAccount({ agentDir, via: routerFetch, env: process.env })
-      .then((fresh) => refresh(fresh ?? account))
-      .catch((e) => process.stderr.write(`cgs: ${e instanceof Error ? e.message : e}\n`));
-    void remote.resume().catch((e) => process.stderr.write(`cgs: remote access: ${e instanceof Error ? e.message : e}\n`));
+    void refresh(account);
+    void remote.resume();
   }
 
   const timer = setInterval(() => {
     const cur = readAccount(agentDir);
     if (!cur) return;
-    void getFreshAccount({ agentDir, via: routerFetch, env: process.env })
-      .then((fresh) => refresh(fresh))
-      .catch((e) => process.stderr.write(`cgs: ${e instanceof Error ? e.message : e}\n`));
+    void refresh();
   }, ACCOUNT_SYNC_INTERVAL_MS);
   timer.unref();
-  process.once("exit", () => {
+  let disposed = false;
+  const cleanup = () => {
+    if (disposed) return;
+    disposed = true;
+    process.off("exit", cleanup);
     clearInterval(timer);
+    undoDivert();
     sharedSlotVault().clear();
     daemonGateway?.close();
     fallbackMux?.stop();
     connect.stop();
-  });
+  };
+  pi.on("session_shutdown", cleanup);
+  process.once("exit", cleanup);
 }

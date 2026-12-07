@@ -616,7 +616,8 @@ describe("restart and recovery", () => {
   test("a crashed child reports bridge_exit, closes its sockets and leaves the list; its session survives", async () => {
     const ws = sb.workspace("crash");
     const plan = sb.session("crash-dir", "plan.jsonl", [header("s-plan", ws), titleLine("Plan")], 1000);
-    const host = makeHost(sb);
+    const diagnostics: { message: string; fields?: Record<string, unknown> }[] = [];
+    const host = makeHost(sb, { warn: (message, fields) => diagnostics.push({ message, fields }) });
     const created = childOf((await openChild(host, ws, plan)).body);
     const link = attach(host, created.id);
     await until(() => link.state === "open", "socket open");
@@ -625,6 +626,12 @@ describe("restart and recovery", () => {
     await until(() => link.state === "closed", "socket closed after crash");
     expect(link.reason).toBe("omp exited");
     expect(frames(link).find((f) => f.type === "bridge_exit")).toEqual({ type: "bridge_exit", exitCode: 3 });
+    await until(() => diagnostics.some(({ message }) => message === "CGS Connect: RPC child wrote to stderr"), "stderr drained");
+    expect(diagnostics).toEqual(expect.arrayContaining([
+      { message: "CGS Connect: RPC child wrote to stderr", fields: { childId: created.id, pid: expect.any(Number) } },
+      { message: "CGS Connect: RPC child exited", fields: { childId: created.id, pid: expect.any(Number), exitCode: 3 } },
+    ]));
+    expect(JSON.stringify(diagnostics)).not.toContain("private fixture diagnostic");
     expect(await childIds(host)).not.toContain(created.id);
     expect(fs.existsSync(plan)).toBe(true);
 

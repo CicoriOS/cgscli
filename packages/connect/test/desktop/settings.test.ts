@@ -490,3 +490,30 @@ test("settings.providers calls the unit with the page's exact params (ADR 0073)"
   });
   expect(await handlers["settings.providers.refreshQuotas"]!(undefined, ctx)).toEqual({ echoed: "providers.refreshQuotas", params: undefined });
 });
+
+test("collectServerUsage refreshes an expired token when options.now is supplied", async () => {
+  const agentDir = tempDir();
+  const fixedNow = Date.UTC(2026, 11, 7, 12, 0, 0);
+  credentials(agentDir, {
+    baseUrl: "https://example.invalid",
+    accessToken: "cgc_expired",
+    refreshToken: "cgr_valid",
+    expiresAt: fixedNow - 10_000,
+    models: ["gpt-5"],
+  });
+  const seenAuth: string[] = [];
+  const via = async (req: Request): Promise<Response> => {
+    if (req.url.endsWith("/cgi/client/auth/token")) {
+      return Response.json({
+        access_token: "cgc_refreshed",
+        refresh_token: "cgr_next",
+        expires_in: 3600,
+      });
+    }
+    seenAuth.push(req.headers.get("authorization") ?? "");
+    return Response.json({ items: [], next_cursor: null });
+  };
+  const report = await collectServerUsage(agentDir, { via, now: () => fixedNow });
+  expect(report.status).toBe("ok");
+  expect(seenAuth).toEqual(["Bearer cgc_refreshed"]);
+});

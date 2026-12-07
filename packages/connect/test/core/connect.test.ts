@@ -32,3 +32,31 @@ test("router control endpoints are reachable through the same direct call", asyn
     expect(res.status).toBe(200);
   } finally { connect.stop(); }
 });
+
+test("divert stacks nested handlers so tearing down a subagent keeps the parent session alive", async () => {
+  const seen: string[] = [];
+  const orig = globalThis.fetch;
+  const outer = createConnect({
+    upstream: "https://outer.example",
+    directFetch: async (r) => { seen.push(`outer:${r.url}`); return new Response("outer"); },
+  });
+  const inner = createConnect({
+    upstream: "https://inner.example",
+    directFetch: async (r) => { seen.push(`inner:${r.url}`); return new Response("inner"); },
+  });
+  const undoOuter = divert((i, init) => outer.fetch(new Request(i, init)));
+  const undoInner = divert((i, init) => inner.fetch(new Request(i, init)));
+  try {
+    expect(await (await fetch(`${CGSCONNECT_ORIGIN}/_cgsconnect/c/cgs-claude/v1/messages`, { method: "POST", body: "{}" })).text()).toBe("inner");
+    undoInner();
+    inner.stop();
+    expect(await (await fetch(`${CGSCONNECT_ORIGIN}/_cgsconnect/c/cgs-claude/v1/messages`, { method: "POST", body: "{}" })).text()).toBe("outer");
+    expect(seen).toEqual(["inner:https://inner.example/v1/messages", "outer:https://outer.example/v1/messages"]);
+  } finally {
+    undoInner();
+    undoOuter();
+    inner.stop();
+    outer.stop();
+  }
+  expect(globalThis.fetch).toBe(orig);
+});

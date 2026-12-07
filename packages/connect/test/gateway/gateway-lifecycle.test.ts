@@ -482,3 +482,68 @@ test("a daemon-side response write failure detaches IPC without interrupting the
   expect(mux.activeRequestCount()).toBe(0);
   expect(upstream).not.toContain("cancel");
 });
+
+test("IPC waits for drained() under backpressure instead of failing concurrent requests", async () => {
+  const drainGate = Promise.withResolvers<void>();
+  let closed = false;
+  let backpressured = false;
+  const requests: Extract<GatewayOutboundCtrl, { type: "req_head" }>[] = [];
+  const tunnel = new TestTunnel((ctrl) => {
+    if (ctrl.type === "ipc_hello") tunnel.frame({ type: "ipc_hello_ok", connection_id: "unit" });
+    if (ctrl.type === "req_head") {
+      requests.push(ctrl);
+      if (!backpressured) {
+        backpressured = true;
+        return false;
+      }
+    }
+    return true;
+  });
+  Object.assign(tunnel, {
+    get closed() {
+      return closed;
+    },
+    drained: () => drainGate.promise,
+  });
+  const origClose = tunnel.close.bind(tunnel);
+  tunnel.close = () => {
+    closed = true;
+    origClose();
+  };
+  const bridge = makeTransport(async () => tunnel);
+  const first = bridge.fetch(request("/first", { method: "POST", body: new Uint8Array(DEFAULT_CHUNK_BYTES + 1) }));
+  const second = bridge.fetch(request("/second", { method: "POST", body: encode("ok") }));
+  await untilWait(() => requests.length === 1);
+  await Bun.sleep(10);
+  // Second request waits on TunnelWriter queue until drain resolves, and nothing dropped.
+  expect(requests.map((r) => r.path)).toEqual(["/first"]);
+  drainGate.resolve();
+  await untilWait(() => requests.length === 2);
+  for (const req of requests) reply((frame, bytes) => tunnel.frame(frame, bytes), req);
+  expect(await Promise.all([first, second].map(async (res) => (await res).text()))).toEqual(["complete", "complete"]);
+  expect(tunnel.closeCalls).toBe(0);
+});
+
+test("IPC reopens once cleanly when a cached tunnel reports closed before req_head is sent", async () => {
+  let firstClosed = false;
+  const first = new TestTunnel((ctrl) => {
+    if (ctrl.type === "ipc_hello") first.frame({ type: "ipc_hello_ok", connection_id: "first" });
+    if (ctrl.type === "req_head") reply((frame, bytes) => first.frame(frame, bytes), ctrl);
+  });
+  Object.defineProperty(first, "closed", { get: () => firstClosed });
+  const second = new TestTunnel((ctrl) => {
+    if (ctrl.type === "ipc_hello") second.frame({ type: "ipc_hello_ok", connection_id: "second" });
+    if (ctrl.type === "req_head") reply((frame, bytes) => second.frame(frame, bytes), ctrl);
+  });
+  let opens = 0;
+  const bridge = makeTransport(async () => ++opens === 1 ? first : second);
+  expect(await (await bridge.fetch(request("/warm"))).text()).toBe("complete");
+  firstClosed = true;
+  expect(await (await bridge.fetch(request("/after-close"))).text()).toBe("complete");
+  expect(opens).toBe(2);
+});
+
+async function untilWait(ready: () => boolean): Promise<void> {
+  for (let i = 0; i < 50 && !ready(); i++) await Bun.sleep(5);
+  if (!ready()) throw new Error("Timed out waiting for condition");
+}

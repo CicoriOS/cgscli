@@ -7,22 +7,25 @@ MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
-Reason: The desktop's sidecar needs omp's `daemonClient` to reach the shared cgsconnect unit, and that client exists only in omp's runtime (Electron's main process is plain Node). The sidecar ships with cgscli (`packages/connect/src/desktop/sidecar.ts`), so the CLI must host a module it does not bundle: `cgs __cgs_worker_module <absolute path> [args...]` imports the file by URL and awaits its exported `main(host)`, with `host = { daemonClient, argv }`. It dispatches as a worker selector (P18 gives the `__cgs_worker_` prefix), so the module runs before the command graph, creates no agent session, and works signed out; `CGS_DAEMON_DIR` keeps its daemon in cgs's own directory.
+Reason: The desktop's sidecar needs omp's daemon client to reach the shared cgsconnect unit, and that client exists only in omp's runtime (Electron's main process is plain Node). The sidecar ships with cgscli (`packages/connect/src/desktop/sidecar.ts`), so the CLI must host a module it does not bundle: `cgs __cgs_worker_module <absolute path> [args...]` imports the file by URL and awaits its exported `main(host)`. It dispatches as a worker selector (P18 gives the `__cgs_worker_` prefix), so the module runs before the command graph, creates no agent session, and works signed out; `CGS_DAEMON_DIR` keeps its daemon in cgs's own directory.
 Upstream: none (distribution-specific selector)
 Remove-when: CGS Desktop stops hosting a sidecar in the CLI runtime
 
 - cli/worker-selectors.ts: CGS_WORKER_MODULE_ARG.
 - cli.ts: dispatch the selector before the command graph, validate the absolute path and the exported `main`, load the daemon client only for this selector, await `main`, then close the shared daemon connection so the process can exit 0; a rejection or a bad invocation prints `Error: …` to stderr and exits 1.
-- test: the module receives `{ daemonClient, argv }` untouched, bad modules fail, and the real entry exits 0 with no daemon or configuration written once `main` resolves.
+- daemon/client.ts: Desktop's shared client guards each authenticated link before use, asking before replacing a different build or a daemon launched with Linux AppImage's temporary Bun. Approval only authorizes shutdown on the prompted link; a successor must pass its own guard. The Desktop probe does not create a token, spawn, upgrade, or redirect requests after the original connection closes. Ordinary CLI policy is unchanged.
+- test: the module receives `{ daemonClient, desktopDaemonClient, probeDaemon, argv }`, bad modules fail, and the real entry exits 0 without starting a daemon or writing configuration. The Desktop daemon tests exercise consent, stale links, reconnect, AppImage Bun and pinned probes.
 ---
- packages/coding-agent/src/cli.ts              |  53 ++++++-
+ packages/coding-agent/src/cli.ts              |  56 ++++++-
  .../coding-agent/src/cli/worker-selectors.ts  |   2 +
- .../test/cli-cgs-worker-module.test.ts        | 132 ++++++++++++++++++
- 3 files changed, 185 insertions(+), 2 deletions(-)
+ packages/coding-agent/src/daemon/client.ts    | 161 ++++++++++++++++++--
+ .../test/cli-cgs-worker-module.test.ts        | 137 ++++++++++++++++++
+ .../test/daemon/desktop-client.test.ts        | 153 ++++++++++++++++++
+ 5 files changed, 493 insertions(+), 16 deletions(-)
  create mode 100644 packages/coding-agent/test/cli-cgs-worker-module.test.ts
+ create mode 100644 packages/coding-agent/test/daemon/desktop-client.test.ts
 
 diff --git a/packages/coding-agent/src/cli.ts b/packages/coding-agent/src/cli.ts
-index 3cdbb0a..22756b8 100755
 --- a/packages/coding-agent/src/cli.ts
 +++ b/packages/coding-agent/src/cli.ts
 @@ -14,6 +14,8 @@ try {
@@ -45,18 +48,20 @@ index 3cdbb0a..22756b8 100755
  	SUBAGENT_WORKER_ARG,
  	TRANSCRIPT_INDEX_WORKER_ARG,
  } from "./cli/worker-selectors";
-+import type { daemonClient } from "./daemon/client";
++import type { daemonClient, desktopDaemonClient, probeDesktopDaemon } from "./daemon/client";
  import { DAEMON_WORKER_ARG } from "./daemon/protocol";
  import { MNEMOPI_EMBED_WORKER_ARG } from "./mnemopi/embed-protocol";
  import type * as JsProcessEntry from "./eval/js/process-entry";
-@@ -231,7 +235,39 @@ const JS_EVAL_PROCESS_ARG = "__omp_worker_js_eval_process";
+@@ -231,7 +235,42 @@ const JS_EVAL_PROCESS_ARG = "__omp_worker_js_eval_process";
  const STT_WORKER_ARG = "__omp_worker_stt";
  const TTS_WORKER_ARG = "__omp_worker_tts";
  
 -async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
-+/** What a hosted module's `main` receives: the process-shared daemon client and the module's own argv. */
++/** Hosted module daemon access and the module's own argv. */
 +interface CgsWorkerHost {
 +	daemonClient: typeof daemonClient;
++	desktopDaemonClient: typeof desktopDaemonClient;
++	probeDaemon: typeof probeDesktopDaemon;
 +	argv: string[];
 +}
 +
@@ -76,9 +81,10 @@ index 3cdbb0a..22756b8 100755
 +	// The module is external code: its entry is validated above, then held as the host contract.
 +	const main = hosted.main as (host: CgsWorkerHost) => unknown;
 +	// Selector boundary: only a hosted module needs the daemon client's graph.
-+	const { closeDaemonClient, daemonClient } = await import("./daemon/client");
++	const { closeDaemonClient, daemonClient, desktopDaemonClient, probeDesktopDaemon } =
++		await import("./daemon/client");
 +	try {
-+		await main({ daemonClient, argv: args.slice(1) });
++		await main({ daemonClient, desktopDaemonClient, probeDaemon: probeDesktopDaemon, argv: args.slice(1) });
 +	} finally {
 +		// Its work is done. A daemon connection would otherwise hold the event loop open (and the units it leases),
 +		// so the process could never reach the exit 0 that says the sidecar finished.
@@ -90,7 +96,7 @@ index 3cdbb0a..22756b8 100755
  	if (arg === TINY_WORKER_ARG) {
  		await runTinyWorker();
  		return true;
-@@ -344,6 +380,16 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
+@@ -344,6 +383,16 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
  		await startDaemonFromEnvironment();
  		return true;
  	}
@@ -107,7 +113,7 @@ index 3cdbb0a..22756b8 100755
  	if (arg === AUTO_UPDATE_WORKER_ARG) {
  		// Selector boundary keeps the updater graph out of ordinary startup. The worker
  		// downloads releases, so it needs the PI_PROXY handling ordinary commands get.
-@@ -542,7 +588,10 @@ export async function runCli(argv: string[]): Promise<void> {
+@@ -542,7 +591,10 @@ export async function runCli(argv: string[]): Promise<void> {
  	if (isWorker) {
  		// Invoke dispatch first so its inbox is installed before asynchronous
  		// process-name setup yields; neither dependency belongs in prepaint.
@@ -132,12 +138,321 @@ index e65a68c..aa1aa1c 100644
  /** Computer-worker selector shared by the CLI dispatcher and worker launcher. */
  export const COMPUTER_WORKER_ARG = "__omp_worker_computer";
  /** Parent-death watchdog thread selector shared by the CLI dispatcher and `startParentWatchdog`. */
+diff --git a/packages/coding-agent/src/daemon/client.ts b/packages/coding-agent/src/daemon/client.ts
+--- a/packages/coding-agent/src/daemon/client.ts
++++ b/packages/coding-agent/src/daemon/client.ts
+@@ -103,7 +103,14 @@
+  */
+ type DialMode = "probe" | "await" | "start";
+ 
++type ConfirmDesktopTakeover = (daemon: DaemonWelcome["daemon"]) => Promise<boolean>;
++const DESKTOP_TAKEOVER_CANCELLED = "daemon_takeover_cancelled";
++// An AppImage's FUSE mount and extract-and-run directory are not persistent runtime locations.
++const APPIMAGE_BUN = /\/(?:\.mount_[^/]+|appimage_extracted_[^/]+)\/(?:[^/]+\/)*bun$/;
++
+ interface ConnectOptions {
++	/** Desktop-only policy: a pinned probe, or a guard for every new control connection. */
++	desktop?: "probe" | ConfirmDesktopTakeover;
+ 	/** Start the daemon when nothing answers. */
+ 	spawn: boolean;
+ 	/** Ask an older daemon to re-exec into this build. */
+@@ -388,6 +395,8 @@
+ 	readonly #options: ConnectOptions;
+ 	#welcome: DaemonWelcome | undefined;
+ 	#link: Link | undefined;
++	#desktopCandidate: Link | undefined;
++	#takeoverCancelled = false;
+ 	#connecting: Promise<void> | undefined;
+ 	#connectedOnce = false;
+ 	#closed = false;
+@@ -429,6 +438,10 @@
+ 		return !this.#closed && this.#link !== undefined && !this.#link.conn.closed;
+ 	}
+ 
++	get takeoverCancelled(): boolean {
++		return this.#takeoverCancelled;
++	}
++
+ 	/** Establish the first connection; rejects when the daemon cannot be reached. */
+ 	connect(): Promise<void> {
+ 		return this.#ensureConnected();
+@@ -438,6 +451,8 @@
+ 		try {
+ 			return await this.#request(operation, signal);
+ 		} catch (error) {
++			// A Desktop probe must never redirect any operation to a successor.
++			if (this.#options.desktop === "probe") throw error;
+ 			// Another client's `upgrade` (or a shutdown) began: retry once against the successor.
+ 			if (!(error instanceof DaemonRejectedError) || error.message !== DAEMON_RESTARTING) throw error;
+ 			const link = this.#link;
+@@ -447,7 +462,7 @@
+ 	}
+ 
+ 	async #request<O extends DaemonOp>(operation: O, signal?: AbortSignal): Promise<DaemonResult<O["op"]>> {
+-		if (this.#closed) throw new Error("Daemon client is closed");
++		this.#assertOpen();
+ 		// The connection attempt is shared: an abort stops this request waiting for it, not the attempt.
+ 		await untilAborted(this.#ensureConnected(), signal, operation.op);
+ 		const conn = this.#link?.conn;
+@@ -506,10 +521,16 @@
+ 	}
+ 
+ 	async attach(unit: UnitRef, channel?: string, signal?: AbortSignal): Promise<DaemonTunnel> {
+-		if (this.#closed) throw new Error("Daemon client is closed");
++		this.#assertOpen();
+ 		// The control connection proves (or brings up) a daemon of the right build.
+ 		await untilAborted(this.#ensureConnected(), signal, "attach");
+-		const token = await untilAborted(readOrCreateToken(), signal, "attach");
++		const control = this.#link;
++		const token = await untilAborted(
++			this.#options.desktop === "probe" ? readToken() : readOrCreateToken(),
++			signal,
++			"attach",
++		);
++		if (!token) throw new Error("No omp daemon is running");
+ 		const dialing = dial();
+ 		let conn: IpcConnection;
+ 		try {
+@@ -573,8 +594,27 @@
+ 				else settle(new Error(`Daemon attach connection closed${reason ? `: ${reason}` : ""}`));
+ 			},
+ 		}).then(
+-			() => {
+-				if (!settled) conn.send(JSON.stringify({ id, op: "attach", unit, channel }));
++			link => {
++				if (settled) return;
++				if (this.#options.desktop) {
++					// The dedicated socket may have reached a successor since the control dial. No attach
++					// until the same generation has passed the control connection's Desktop policy.
++					const daemon = link.welcome.daemon;
++					const expected = control?.welcome.daemon;
++					if (
++						!control ||
++						control !== this.#link ||
++						control.conn.closed ||
++						!expected ||
++						daemon.pid !== expected.pid ||
++						daemon.build !== expected.build ||
++						daemon.startedAt !== expected.startedAt
++					) {
++						settle(new Error("Daemon changed while attaching"));
++						return;
++					}
++				}
++				conn.send(JSON.stringify({ id, op: "attach", unit, channel }));
+ 			},
+ 			(error: unknown) => settle(toError(error)),
+ 		);
+@@ -639,6 +679,7 @@
+ 		this.#reconnectTimer = undefined;
+ 		clearTimeout(this.#replayTimer);
+ 		this.#replayTimer = undefined;
++		this.#desktopCandidate?.conn.destroy();
+ 		this.#link?.conn.destroy();
+ 		this.#link = undefined;
+ 		this.#completionSinks.clear();
+@@ -648,9 +689,15 @@
+ 		this.#rejectPending(new Error("Daemon client closed"));
+ 	}
+ 
++	#assertOpen(): void {
++		if (this.#takeoverCancelled) throw new Error(DESKTOP_TAKEOVER_CANCELLED);
++		if (this.#closed) throw new Error("Daemon client is closed");
++	}
++
+ 	async #ensureConnected(): Promise<void> {
++		this.#assertOpen();
+ 		if (this.#link && !this.#link.conn.closed) return;
+-		if (this.#closed) throw new Error("Daemon client is closed");
++		if (this.#options.desktop === "probe" && this.#connectedOnce) throw new Error("Daemon connection is unavailable");
+ 		if (!this.#connecting) {
+ 			this.#connecting = this.#connectOnce().finally(() => {
+ 				this.#connecting = undefined;
+@@ -688,24 +735,30 @@
+ 	 * waited out, then replaced when `mode` is `start`.
+ 	 */
+ 	async #establish(token: string, mode: DialMode): Promise<Link> {
+-		const deadline = Date.now() + START_TIMEOUT_MS;
++		let deadline = Date.now() + START_TIMEOUT_MS;
+ 		let spawnedAt: number | undefined;
+ 		let lastError: Error | undefined;
+ 		for (;;) {
++			if (this.#closed) throw new Error("Daemon client closed");
+ 			let conn: IpcConnection | undefined;
+ 			try {
+ 				conn = await dial();
+ 			} catch (error) {
+ 				lastError = toError(error);
+ 				if (mode === "probe") throw lastError;
+-				if (mode === "start" && (spawnedAt === undefined || Date.now() - spawnedAt >= RESPAWN_MS)) {
++				if (!this.#closed && mode === "start" && (spawnedAt === undefined || Date.now() - spawnedAt >= RESPAWN_MS)) {
+ 					spawnDaemon();
+ 					spawnedAt = Date.now();
+ 				}
+ 			}
+ 			if (conn) {
+ 				try {
+-					return await this.#bind(conn, token);
++					const link = await this.#bind(conn, token);
++					if (link) return link;
++					// After approval (which may take longer than startup), give the next daemon
++					// a new startup window. Every winner still goes through its own guard.
++					deadline = Date.now() + START_TIMEOUT_MS;
++					spawnedAt = undefined;
+ 				} catch (error) {
+ 					if (!(error instanceof DaemonTransientError) || mode === "probe") throw error;
+ 					// The answering daemon was exiting; the next one may need spawning.
+@@ -718,19 +771,68 @@
+ 		}
+ 	}
+ 
+-	async #bind(conn: IpcConnection, token: string): Promise<Link> {
++	async #bind(conn: IpcConnection, token: string): Promise<Link | undefined> {
++		const desktop = this.#options.desktop;
+ 		const link = await handshake(conn, token, {
+-			onLine: line => this.#onLine(line),
++			onLine: line => {
++				if (!desktop || this.#link?.conn === conn) this.#onLine(line);
++			},
+ 			onClose: () => this.#onClose(conn),
+ 		});
+ 		if (this.#closed) {
+ 			conn.destroy();
+ 			throw new Error("Daemon client closed");
+ 		}
++		if (typeof desktop === "function") {
++			this.#desktopCandidate = link;
++			try {
++				if (!(await this.#acceptDesktopLink(link, desktop))) {
++					conn.destroy();
++					return undefined;
++				}
++			} catch (error) {
++				conn.destroy();
++				throw error;
++			} finally {
++				this.#desktopCandidate = undefined;
++			}
++		}
++		if (desktop && conn.closed) throw new DaemonTransientError("Daemon closed before its link was accepted");
+ 		this.#link = link;
+ 		this.#welcome = link.welcome;
+ 		this.#updateRef();
+ 		return link;
++	}
++
++	async #acceptDesktopLink(link: Link, confirm: ConfirmDesktopTakeover): Promise<boolean> {
++		const { conn, welcome } = link;
++		const { daemon } = welcome;
++		if (!Number.isSafeInteger(daemon.pid) || daemon.pid <= 0 || !Number.isFinite(daemon.startedAt)) {
++			throw new Error("Malformed daemon welcome");
++		}
++		let conflict = daemon.build !== daemonBuildId();
++		if (!conflict && process.platform === "linux") {
++			try {
++				const [argv0] = (await fs.readFile(`/proc/${daemon.pid}/cmdline`, "utf8")).split("\0", 1);
++				conflict = argv0 !== undefined && APPIMAGE_BUN.test(argv0);
++			} catch (error) {
++				if (isEnoent(error)) throw new DaemonTransientError("Daemon exited before its executable could be checked");
++				throw error;
++			}
++		}
++		if (conn.closed) throw new DaemonTransientError("Daemon closed before its link was accepted");
++		if (!conflict) return true;
++		if ((await confirm({ ...daemon })) !== true) {
++			this.#takeoverCancelled = true;
++			throw new Error(DESKTOP_TAKEOVER_CANCELLED);
++		}
++		if (!this.#closed && !conn.closed) {
++			// Approval is for this socket only. request() may reconnect or retry an operation;
++			// instead, send exactly once on the authenticated link that supplied the prompt.
++			conn.send(JSON.stringify({ id: crypto.randomUUID(), op: "shutdown" }));
++			await untilAborted(link.closed, AbortSignal.timeout(START_TIMEOUT_MS), "shutdown");
++		}
++		return false;
+ 	}
+ 
+ 	/** Ask an older daemon to re-exec into this build, then dial its successor. */
+@@ -861,6 +963,7 @@
+ 	#scheduleReconnect(): void {
+ 		if (
+ 			this.#closed ||
++			this.#takeoverCancelled ||
+ 			!this.#options.reconnect ||
+ 			this.#reconnectTimer !== undefined ||
+ 			(this.#link !== undefined && !this.#link.conn.closed) ||
+@@ -1005,6 +1108,7 @@
+ }
+ 
+ let shared: Promise<DaemonConnection> | undefined;
++let desktopShared: { client: DaemonConnection; pending: Promise<DaemonClient> } | undefined;
+ let cancelExitCleanup: (() => void) | undefined;
+ 
+ /** Process-shared daemon client; spawns the daemon if absent and upgrades an older one. */
+@@ -1021,6 +1125,25 @@
+ 		cancelExitCleanup ??= postmortem.register("daemon-client", () => closeDaemonClient());
+ 	}
+ 	return shared;
++}
++
++/** Desktop's process-shared client is never allowed to adopt or upgrade a conflicting daemon. */
++export function desktopDaemonClient(confirm: ConfirmDesktopTakeover): Promise<DaemonClient> {
++	if (desktopShared?.client.takeoverCancelled) {
++		desktopShared.client.close();
++		desktopShared = undefined;
++	}
++	if (!desktopShared) {
++		const client = new DaemonConnection({ spawn: true, upgrade: false, reconnect: true, desktop: confirm });
++		const pending = client.connect().then(() => client);
++		desktopShared = { client, pending };
++		pending.catch(() => {
++			client.close();
++			if (desktopShared?.client === client) desktopShared = undefined;
++		});
++		cancelExitCleanup ??= postmortem.register("daemon-client", () => closeDaemonClient());
++	}
++	return desktopShared.pending;
+ }
+ 
+ /**
+@@ -1146,10 +1269,12 @@
+ 	return registration;
+ }
+ 
+-/** Close the process-shared daemon connection; its leases end with it. */
++/** Close the process-shared daemon connections; their leases end with them. */
+ export async function closeDaemonClient(): Promise<void> {
+ 	const pending = shared;
+ 	shared = undefined;
++	desktopShared?.client.close();
++	desktopShared = undefined;
+ 	cancelExitCleanup?.();
+ 	cancelExitCleanup = undefined;
+ 	if (!pending) return;
+@@ -1165,8 +1290,16 @@
+  * reconnect, no token creation. Resolves undefined when none answers; the
+  * caller closes the client.
+  */
+-export async function probeDaemon(): Promise<DaemonClient | undefined> {
+-	const client = new DaemonConnection({ spawn: false, upgrade: false, reconnect: false });
++export function probeDaemon(): Promise<DaemonClient | undefined> {
++	return probe(new DaemonConnection({ spawn: false, upgrade: false, reconnect: false }));
++}
++
++/** A Desktop probe stays pinned to the original authenticated daemon, even on request failure. */
++export function probeDesktopDaemon(): Promise<DaemonClient | undefined> {
++	return probe(new DaemonConnection({ spawn: false, upgrade: false, reconnect: false, desktop: "probe" }));
++}
++
++async function probe(client: DaemonConnection): Promise<DaemonClient | undefined> {
+ 	try {
+ 		await client.connect();
+ 		return client;
 diff --git a/packages/coding-agent/test/cli-cgs-worker-module.test.ts b/packages/coding-agent/test/cli-cgs-worker-module.test.ts
 new file mode 100644
-index 0000000..a1dcf02
 --- /dev/null
 +++ b/packages/coding-agent/test/cli-cgs-worker-module.test.ts
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,137 @@
 +import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 +import * as fs from "node:fs";
 +import * as os from "node:os";
@@ -176,6 +491,8 @@ index 0000000..a1dcf02
 +	fs.writeFileSync(${JSON.stringify(out)}, JSON.stringify({
 +		keys: Object.keys(host).sort(),
 +		daemonClient: typeof host.daemonClient,
++		desktopDaemonClient: typeof host.desktopDaemonClient,
++		probeDaemon: typeof host.probeDaemon,
 +		argv: host.argv,
 +	}));
 +}`;
@@ -199,8 +516,10 @@ index 0000000..a1dcf02
 +		await runCli([CGS_WORKER_MODULE_ARG, file, "--sidecar-flag", "value", "positional"]);
 +
 +		expect(JSON.parse(fs.readFileSync(out, "utf8"))).toEqual({
-+			keys: ["argv", "daemonClient"],
++			keys: ["argv", "daemonClient", "desktopDaemonClient", "probeDaemon"],
 +			daemonClient: "function",
++			desktopDaemonClient: "function",
++			probeDaemon: "function",
 +			argv: ["--sidecar-flag", "value", "positional"],
 +		});
 +		expect(process.exitCode).toBe(0);
@@ -246,6 +565,7 @@ index 0000000..a1dcf02
 +		const file = writeModule(
 +			"done.mjs",
 +			`export async function main(host) {
++	if (await host.probeDaemon()) throw new Error("Unexpected daemon");
 +	const value = await Bun.file(${JSON.stringify(marker)}).text();
 +	process.stdout.write("hosted " + host.argv.length + " " + value.trim() + "\\n");
 +}`,
@@ -269,6 +589,164 @@ index 0000000..a1dcf02
 +		expect(fs.existsSync(daemon)).toBe(false);
 +		expect(fs.existsSync(path.join(home, ".cgs", "agent"))).toBe(false);
 +	}, 30_000);
++});
+diff --git a/packages/coding-agent/test/daemon/desktop-client.test.ts b/packages/coding-agent/test/daemon/desktop-client.test.ts
+new file mode 100644
+--- /dev/null
++++ b/packages/coding-agent/test/daemon/desktop-client.test.ts
+@@ -0,0 +1,153 @@
++import { afterEach, beforeEach, expect, it } from "bun:test";
++import * as fs from "node:fs/promises";
++import * as path from "node:path";
++import { type IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
++import { daemonBuildId } from "../../src/daemon/build";
++import { desktopDaemonClient, probeDesktopDaemon } from "../../src/daemon/client";
++import { daemonEndpoint, daemonTokenPath } from "../../src/daemon/paths";
++import { DAEMON_PROTOCOL_VERSION, type DaemonWelcome } from "../../src/daemon/protocol";
++import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
++
++type Generation = DaemonWelcome["daemon"];
++const current = { pid: process.pid, build: daemonBuildId(), startedAt: 1 };
++const older = { ...current, build: "0.0.0+1", startedAt: 2 };
++const newer = { ...current, build: "999.0.0+1", startedAt: 3 };
++const token = "desktop-test-token";
++let harness: IsolatedDaemon;
++let endpoint: Awaited<ReturnType<typeof listen>> | undefined;
++
++beforeEach(async () => {
++	harness = await IsolatedDaemon.create();
++});
++afterEach(async () => {
++	await endpoint?.close();
++	endpoint = undefined;
++	await harness.dispose();
++});
++
++// Use actual lines IPC and authenticate hello; the test controls which generation each link reaches
++// and when its transport closes, without relying on millisecond timings between real processes.
++async function listen(first: Generation, restarting = false) {
++	await fs.writeFile(daemonTokenPath(), token, { mode: 0o600 });
++	let daemon = first;
++	const peers = new Set<IpcConnection>();
++	const operations: { daemon: Generation; op: string }[] = [];
++	const listener = await IpcServer.listen(daemonEndpoint(), { framing: "lines" }, conn => {
++		peers.add(conn);
++		let welcomed: Generation | undefined;
++		conn.start(
++			line => {
++				const request = JSON.parse(line);
++				if (!welcomed) {
++					if (request.v !== DAEMON_PROTOCOL_VERSION || request.token !== token) {
++						conn.send(JSON.stringify({ error: "Daemon authentication failed" }));
++						conn.end();
++						return;
++					}
++					welcomed = daemon;
++					conn.send(JSON.stringify({ v: DAEMON_PROTOCOL_VERSION, daemon: welcomed, caps: {} }));
++					return;
++				}
++				const { id, op } = request;
++				operations.push({ daemon: welcomed, op });
++				if (restarting && op === "shutdown") {
++					conn.send(JSON.stringify({ id, ok: false, error: "Daemon is restarting" }));
++					conn.end();
++					return;
++				}
++				conn.send(JSON.stringify({ id, ok: true, result: welcomed }));
++			},
++			() => peers.delete(conn),
++		);
++	});
++	return {
++		operations,
++		replace(next: Generation) {
++			daemon = next;
++			for (const peer of peers) peer.destroy();
++		},
++		async close() {
++			await listener.close();
++			for (const peer of peers) peer.destroy();
++		},
++	};
++}
++
++it("shares one guarded attempt and only shuts down the approved generation", async () => {
++	const daemon = (endpoint = await listen(older));
++	const prompted: Generation[] = [];
++	const pending = desktopDaemonClient(async generation => {
++		prompted.push(generation);
++		return generation.build === older.build;
++	});
++	expect(desktopDaemonClient(async () => true)).toBe(pending);
++	await waitFor(() => daemon.operations[0], "shutdown on the approved link", 1_000);
++	// Release the original link before Bun's rejection matcher waits on the guarded attempt.
++	daemon.replace(newer);
++	await expect(pending).rejects.toThrow("daemon_takeover_cancelled");
++	expect(prompted).toEqual([older, newer]);
++	expect(daemon.operations).toEqual([{ daemon: older, op: "shutdown" }]);
++});
++
++it("does not send shutdown after approval on a stale link", async () => {
++	const daemon = (endpoint = await listen(older));
++	const prompted: Generation[] = [];
++	await expect(desktopDaemonClient(async generation => {
++		prompted.push(generation);
++		if (generation.build !== older.build) return false;
++		daemon.replace(newer);
++		return true;
++	})).rejects.toThrow("daemon_takeover_cancelled");
++	expect(prompted).toEqual([older, newer]);
++	expect(daemon.operations).toEqual([]);
++});
++
++it("does not expose a successor on reconnect after Desktop declines", async () => {
++	const daemon = (endpoint = await listen(current));
++	const prompted: Generation[] = [];
++	const client = await desktopDaemonClient(async generation => {
++		prompted.push(generation);
++		return false;
++	});
++	const reconnected: Generation[] = [];
++	client.onReconnect(() => reconnected.push(client.welcome.daemon));
++	expect(client.welcome.daemon).toEqual(current);
++	expect(prompted).toEqual([]);
++	daemon.replace(newer);
++	await waitFor(() => prompted[0], "takeover prompt on reconnect", 1_000);
++	await expect(client.request({ op: "ping" })).rejects.toThrow("daemon_takeover_cancelled");
++	expect(prompted).toEqual([newer]);
++	expect(reconnected).toEqual([]);
++	expect(daemon.operations).toEqual([]);
++});
++
++it.skipIf(process.platform !== "linux")("guards Bun under a still-present AppImage mount even on the same build", async () => {
++	const executable = path.join(harness.dir, ".mount_CGS123", "resources", "tools", "bun");
++	await fs.mkdir(path.dirname(executable), { recursive: true });
++	await fs.symlink(process.execPath, executable);
++	const child = Bun.spawn([executable, "-e", "setInterval(() => {}, 1000)"], { stdout: "ignore", stderr: "ignore" });
++	try {
++		const daemon = (endpoint = await listen({ ...current, pid: child.pid }));
++		await expect(desktopDaemonClient(async () => false)).rejects.toThrow("daemon_takeover_cancelled");
++		expect(daemon.operations).toEqual([]);
++	} finally {
++		child.kill();
++		await child.exited;
++	}
++});
++
++it("does not spawn or create a token for a Desktop probe, or redirect a pinned probe", async () => {
++	expect(await probeDesktopDaemon()).toBeUndefined();
++	expect(await Bun.file(daemonTokenPath()).exists()).toBe(false);
++	const daemon = (endpoint = await listen(current, true));
++	const probe = await probeDesktopDaemon();
++	expect(probe).toBeDefined();
++	try {
++		await expect(probe!.request({ op: "shutdown" })).rejects.toThrow("Daemon is restarting");
++		daemon.replace(newer);
++		await expect(probe!.request({ op: "shutdown" })).rejects.toThrow(/Daemon connection (is unavailable|closed)/);
++		expect(daemon.operations).toEqual([{ daemon: current, op: "shutdown" }]);
++	} finally {
++		probe?.close();
++	}
 +});
 -- 
 2.47.3

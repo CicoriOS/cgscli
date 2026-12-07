@@ -15,6 +15,7 @@ import {
   type TokenManager,
 } from "../../account.ts";
 import type { ThirdPartyQuotaSnapshot } from "../../providers/third-party.ts";
+import { diagnosticFields, type DiagnosticSink } from "../../diagnostics.ts";
 
 export const SYNC_INTERVAL_MS = 30 * 60_000;
 export const ACCOUNT_INTERVAL_MS = 5 * 60_000;
@@ -64,10 +65,6 @@ const SYSTEM_TIMERS: AccountTimers = {
   clearInterval: (id) => clearInterval(id as ReturnType<typeof setInterval>),
 };
 
-function reportPollError(error: unknown): void {
-  console.error("cgsconnect: account refresh failed:", error);
-}
-
 export interface AccountCredentials {
   baseUrl: string;
   accessToken: string;
@@ -81,6 +78,7 @@ export interface AccountPollerOptions {
   /** The signed-in account; null when there is none (polling then stops and the snapshot is null). */
   credentials(): AccountCredentials | null;
   tokenManager?: TokenManager;
+  warn?: DiagnosticSink;
   fetch?: AccountFetch;
   now?: () => number;
   timers?: AccountTimers;
@@ -140,8 +138,8 @@ export class AccountPoller {
   /** One check of each kind now, then on their intervals. */
   start(): void {
     this.#schedule();
-    void this.refreshSync().catch(reportPollError);
-    void this.refreshAccount().catch(reportPollError);
+    this.#pollSync();
+    this.#pollAccount();
   }
 
   stop(): void {
@@ -169,10 +167,18 @@ export class AccountPoller {
     return this.#o.timers ?? SYSTEM_TIMERS;
   }
 
+  #pollSync(): void {
+    void this.refreshSync().catch((error) => this.#o.warn?.("CGS Connect: settings poll failed", diagnosticFields(error)));
+  }
+
+  #pollAccount(): void {
+    void this.refreshAccount().catch((error) => this.#o.warn?.("CGS Connect: account poll failed", diagnosticFields(error)));
+  }
+
   #schedule(): void {
     if (this.#syncTimer !== null || this.#revoked) return;
-    this.#syncTimer = this.#timers.setInterval(() => void this.refreshSync().catch(reportPollError), this.#o.syncIntervalMs ?? SYNC_INTERVAL_MS);
-    this.#accountTimer = this.#timers.setInterval(() => void this.refreshAccount().catch(reportPollError), this.#o.accountIntervalMs ?? ACCOUNT_INTERVAL_MS);
+    this.#syncTimer = this.#timers.setInterval(() => this.#pollSync(), this.#o.syncIntervalMs ?? SYNC_INTERVAL_MS);
+    this.#accountTimer = this.#timers.setInterval(() => this.#pollAccount(), this.#o.accountIntervalMs ?? ACCOUNT_INTERVAL_MS);
   }
 
   async #resolveCreds(): Promise<AccountCredentials | null> {
@@ -196,11 +202,12 @@ export class AccountPoller {
     return staticCreds;
   }
 
-  async #withAuth<T>(run: (creds: AccountCredentials) => Promise<T>): Promise<{ ok: true; value: T } | { ok: false; kind: "revoked" | "signed_out" | "error" }> {
+  async #withAuth<T>(operation: "bootstrap" | "tunnel" | "wallet", run: (creds: AccountCredentials) => Promise<T>): Promise<{ ok: true; value: T } | { ok: false; kind: "revoked" | "signed_out" | "error" }> {
     let creds: AccountCredentials | null;
     try {
       creds = await this.#resolveCreds();
     } catch (e) {
+      this.#o.warn?.(`CGS Connect: ${operation} credentials unavailable`, diagnosticFields(e));
       return { ok: false, kind: e instanceof TokenRevokedError ? "revoked" : "error" };
     }
     if (!creds) return { ok: false, kind: "signed_out" };
@@ -215,14 +222,17 @@ export class AccountPoller {
               return { ok: true, value: await run({ ...creds, accessToken: refreshed.accessToken }) };
             }
           } catch (re) {
+            this.#o.warn?.(`CGS Connect: ${operation} refresh failed`, diagnosticFields(re));
             if (re instanceof TokenRevokedError || (re instanceof HttpStatusError && re.status === 401)) {
               return { ok: false, kind: "revoked" };
             }
             return { ok: false, kind: "error" };
           }
         }
+        this.#o.warn?.(`CGS Connect: ${operation} sign-in rejected`, diagnosticFields(e));
         return { ok: false, kind: "revoked" };
       }
+      this.#o.warn?.(`CGS Connect: ${operation} request failed`, diagnosticFields(e));
       return { ok: false, kind: "error" };
     }
   }
@@ -230,7 +240,7 @@ export class AccountPoller {
   async #runSync(): Promise<void> {
     if (this.#revoked) return;
     const f = this.#o.fetch ?? fetch;
-    const bootRes = await this.#withAuth((creds) =>
+    const bootRes = await this.#withAuth("bootstrap", (creds) =>
       fetchBootstrap(f, creds.baseUrl, creds.accessToken, { etag: this.#bootstrapEtag, allowEmpty: true }),
     );
     if (!bootRes.ok) {
@@ -269,7 +279,7 @@ export class AccountPoller {
     if (!this.#o.onTunnel || this.#revoked) return;
     const f = this.#o.fetch ?? fetch;
     const client = this.#o.client ?? { os: osVersion() };
-    const reply = await this.#withAuth(async (creds) => {
+    const reply = await this.#withAuth("tunnel", async (creds) => {
       const headers: Record<string, string> = { Authorization: `Bearer ${creds.accessToken}`, Accept: "application/json" };
       if (client.os) headers["X-Client-OS"] = client.os.slice(0, 64);
       if (client.version) headers["X-Client-Version"] = client.version.slice(0, 32);
@@ -298,7 +308,7 @@ export class AccountPoller {
     if (this.#revoked) return;
     const f = this.#o.fetch ?? fetch;
     const client = this.#o.client ?? { os: osVersion() };
-    const reply = await this.#withAuth((creds) =>
+    const reply = await this.#withAuth("wallet", (creds) =>
       fetchClientAccount(f, creds.baseUrl, creds.accessToken, {
         clientOs: client.os,
         clientVersion: client.version,

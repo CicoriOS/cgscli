@@ -123,6 +123,7 @@ function handle(cmd: Cmd): void {
       fs.writeSync(1, "not json\n");
       return ok(cmd);
     case "crash":
+      fs.writeSync(2, "private fixture diagnostic\n");
       process.exit(3);
     case "get_env":
       return ok(cmd, { env: { PI_RPC_TITLE: process.env.PI_RPC_TITLE, PI_RPC_EMIT_TITLE: process.env.PI_RPC_EMIT_TITLE, PI_CONFIG_FILES: process.env.PI_CONFIG_FILES } });

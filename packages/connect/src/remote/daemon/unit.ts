@@ -12,6 +12,7 @@ import { trafficFor } from "../../desktop/traffic.ts";
 import { createRouter, type RouterImpl, type SocketInit } from "../../router/index.ts";
 import { DaemonInferChannel, GatewayMuxClient, INFER_CHANNEL_PREFIX, type GatewayStatus, type IpcGatewayCtrl } from "../../gateway/index.ts";
 import { AccountPoller, type AccountFetch, type AccountSnapshot, type AccountTimers } from "./account.ts";
+import type { DiagnosticSink } from "../../diagnostics.ts";
 import {
   addBrowser,
   changePassword,
@@ -85,6 +86,7 @@ export interface Link {
 
 export interface UnitDeps {
   file: string;
+  warn?: DiagnosticSink;
   createHost(options: HostOptions): Host;
   createLink(account: RelayAccount, callbacks: RelayCallbacks): Link;
   api(account: RelayAccount, enabled?: boolean): Promise<{ allowed: boolean; enabled: boolean }>;
@@ -177,7 +179,7 @@ export class RemoteUnit {
   constructor(deps: UnitDeps) {
     this.#deps = deps;
     this.#live = deps.live?.() ?? new LiveRegistry(() => this.#cfg?.deviceName ?? "this computer", {
-      desktopHolds: (sessionPath) => this.#host?.desktopHolds(sessionPath) ?? false,
+      desktopHolds: (sessionPath) => this.#locals.size > 0 && (this.#host?.desktopHolds(sessionPath) ?? false),
       onRegistered: (sessionPath) => this.#host?.terminalTakeover?.(sessionPath),
     });
     this.#pluginAdaptor = createDesktopPluginAdaptor({
@@ -477,6 +479,7 @@ export class RemoteUnit {
     if (!cfg) throw new Error("not_configured");
     this.#host = this.#deps.createHost({
       agentDir: cfg.agentDir, device: cfg.deviceName, command: cfg.command, env: cfg.env,
+      warn: this.#deps.warn,
       ...(cfg.warmCwd ? { warmCwd: cfg.warmCwd } : {}),
       // ADR 0065 §1: every desktop channel sees each child's marks as soon as the host reports them.
       onTiming: (timing) => {
@@ -637,6 +640,7 @@ export class RemoteUnit {
         if (this.#host?.releaseDesktop) this.#host.releaseDesktop(closed.key);
         else this.#pluginAdaptor.hostExtension.onDesktopDisconnect?.(closed.key);
         this.#locals.delete(closed);
+        if (this.#locals.size === 0) this.#host?.setActiveWorkspace("");
       },
     });
     this.#locals.add(channel);
@@ -700,6 +704,7 @@ export class RemoteUnit {
       credentials: () => (this.#cfg ? { baseUrl: this.#cfg.baseUrl, accessToken: this.#cfg.accessToken, agentDir: this.#cfg.agentDir } : null),
       ...(tm ? { tokenManager: tm } : {}),
       now: this.#deps.now,
+      warn: this.#deps.warn,
       ...(this.#deps.fetch ? { fetch: this.#deps.fetch } : {}),
       ...(this.#deps.onTunnel ? { onTunnel: this.#deps.onTunnel } : {}),
       ...(this.#deps.timers ? { timers: this.#deps.timers } : {}),

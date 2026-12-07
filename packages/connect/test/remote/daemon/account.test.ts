@@ -130,14 +130,16 @@ test("polling: sync every 30 minutes, account every 5, both once at start", asyn
   await eventually(() => http.paths.filter((p) => p === "/cgi/client/bootstrap").length === 2, "the sync tick");
 });
 
-test("a failed refresh keeps the last value and marks it stale", async () => {
+test("a failed refresh retains the stale value and logs only the HTTP status", async () => {
   const http = server();
   const timers = new ManualTimers();
+  const diagnostics: unknown[] = [];
   const poller = new AccountPoller({
     credentials: () => ({ baseUrl: "https://cgs.example", accessToken: "cgc_x" }),
     fetch: http.fetch,
     now: () => 7_000,
     timers,
+    warn: (message, fields) => diagnostics.push({ message, fields }),
   });
   poller.start();
   await eventually(() => poller.snapshot()?.balance === "¥199.99", "the first snapshot");
@@ -147,6 +149,7 @@ test("a failed refresh keeps the last value and marks it stale", async () => {
   timers.fire(ACCOUNT_INTERVAL_MS);
   await eventually(() => poller.snapshot()?.stale === true, "the stale marker");
   expect(poller.snapshot()).toMatchObject({ balance: "¥199.99", stale: true, fetchedAt: 7_000 });
+  expect(diagnostics).toEqual([{ message: "CGS Connect: wallet request failed", fields: { kind: "http", status: 500 } }]);
 });
 
 test("a 401 behaves as signed out and stops the polling", async () => {

@@ -88,12 +88,33 @@ function saveDoc(file: string, doc: YAML.Document, before: string): void {
   if (out !== before) writeAtomic(file, out);
 }
 
+/** Bundled CGS extension entries across different global Bun prefixes represent the same extension. */
+const BUNDLED_CGS_EXTENSION = /[/\\]@cicori[/\\]cgs[/\\]plugin[/\\]omp-extension[/\\]index\.(?:ts|js)$/;
+
 /** Pure: write the distribution defaults into `doc` where absent, and make sure `extensions` lists `extensionPath`. */
 export function seedDocument(doc: YAML.Document, extensionPath?: string): void {
   for (const [keyPath, value] of DISTRIBUTION_DEFAULTS) if (!doc.hasIn(keyPath)) doc.setIn(keyPath, value);
   if (extensionPath) {
     const list = doc.getIn(["extensions"], true);
     if (!YAML.isSeq(list)) { if (!doc.has("extensions")) doc.set("extensions", [extensionPath]); return; }
+    if (BUNDLED_CGS_EXTENSION.test(extensionPath)) {
+      const filtered: unknown[] = [];
+      let seenCurrent = false;
+      for (const item of list.items) {
+        const value = YAML.isScalar(item) ? item.value : item;
+        if (typeof value === "string" && BUNDLED_CGS_EXTENSION.test(value)) {
+          if (!seenCurrent) {
+            filtered.push(extensionPath);
+            seenCurrent = true;
+          }
+          continue;
+        }
+        filtered.push(value);
+      }
+      if (!seenCurrent) filtered.push(extensionPath);
+      doc.set("extensions", filtered);
+      return;
+    }
     if (!list.items.some((i) => (YAML.isScalar(i) ? i.value : i) === extensionPath)) list.add(extensionPath);
   }
 }

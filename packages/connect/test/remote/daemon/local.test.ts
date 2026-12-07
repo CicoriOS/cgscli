@@ -217,8 +217,10 @@ test("startup and periodic account polls report a cache write failure and can po
   const { dir } = await world();
   writeAccount(dir, { baseUrl: CFG.baseUrl, accessToken: CFG.accessToken, refreshToken: "cgr_test", expiresAt: Date.now() + 60_000, models: [], pricing: {}, capabilities: {} });
   let syncTick!: () => void;
+  const errors: unknown[] = [];
   const poller = new AccountPoller({
     credentials: () => ({ agentDir: dir, baseUrl: CFG.baseUrl, accessToken: CFG.accessToken }),
+    warn: (message, fields) => { if (message === "CGS Connect: settings poll failed") errors.push(fields); },
     timers: {
       setInterval(handler, ms) { if (ms === SYNC_INTERVAL_MS) syncTick = handler; return ms; },
       clearInterval() {},
@@ -227,23 +229,21 @@ test("startup and periodic account polls report a cache write failure and can po
       ? Response.json({ models: { "claude-new": { family: "anthropic" } } })
       : Response.json({}, { status: 500 }),
   });
-  const diskError = new Error("no space left for the credential cache");
+  const diskError = Object.assign(new Error("private credential cache path"), { code: "ENOSPC" });
   const renameSync = fs.renameSync;
   const rename = spyOn(fs, "renameSync").mockImplementation((from, to) => {
     if (to === credentialsPath(dir)) throw diskError;
     renameSync(from, to);
   });
-  const log = spyOn(console, "error").mockImplementation(() => {});
   try {
     poller.start();
     await flush();
-    expect(log).toHaveBeenCalledWith("cgsconnect: account refresh failed:", diskError);
+    expect(errors).toEqual([{ kind: "system", code: "ENOSPC" }]);
     syncTick();
     await flush();
-    expect(log).toHaveBeenCalledTimes(2);
+    expect(errors).toEqual([{ kind: "system", code: "ENOSPC" }, { kind: "system", code: "ENOSPC" }]);
   } finally {
     rename.mockRestore();
-    log.mockRestore();
     poller.stop();
   }
   await poller.refreshSync();
@@ -550,4 +550,40 @@ describe("two windows of one desktop channel", () => {
     gate.resolve();
     await until(tunnel, () => res(tunnel, "main:poll") !== undefined, "slow poll finishes after gate opens");
     expect(res(tunnel, "main:poll")).toMatchObject({ status: 200 });
+  });
+
+  test("closing the last desktop local channel clears desktop holds and warm standby", async () => {
+    const sb = sandbox();
+    try {
+      const ws = sb.workspace("ws");
+      const sessionPath = sb.session("-ws", "s1.jsonl", [{ type: "session", id: "s1", cwd: ws }, { type: "message", message: { role: "user", content: "hi" } }], 1_000);
+      const host = makeHost(sb);
+      const activeLog: string[] = [];
+      const origSetActive = host.setActiveWorkspace?.bind(host);
+      host.setActiveWorkspace = (cwd: string) => {
+        activeLog.push(cwd);
+        origSetActive?.(cwd);
+      };
+      const w = await world({ createHost: () => host, live: undefined });
+      await w.unit.configure({ ...CFG, warmCwd: ws });
+      const tunnel = local(w.unit, w.tunnels, "u1");
+      tunnel.push({ type: "req", id: "1", path: "/api/children", body: { cwd: ws, sessionPath } });
+      await until(tunnel, () => res(tunnel, "1") !== undefined, "create");
+      const child = res(tunnel, "1")!.body as { id: string; sessionPath: string };
+      tunnel.push({ type: "open", cid: "c1", path: `/ws?child=${encodeURIComponent(child.id)}` });
+      await until(tunnel, () => control(tunnel, "c1")?.you === true, "desktop control active");
+      expect(host.desktopHolds(sessionPath)).toBe(true);
+
+      // Close the last local channel; desktop holds must clear so a CLI TUI is not refused.
+      tunnel.hangUp();
+      await Bun.sleep(10);
+      expect(activeLog.at(-1)).toBe("");
+      const cli = new Tunnel();
+      w.unit.attach(cli, "live:");
+      cli.push({ type: "live_hello", cwd: ws, sessionPath, ring: "idle", level: "", unseen: false, updatedAt: Date.now() });
+      await Bun.sleep(10);
+      expect(cli.writes.join("")).not.toContain("refuse");
+    } finally {
+      await teardown(sb);
+    }
   });

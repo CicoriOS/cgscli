@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
 import path from "node:path";
+import * as YAML from "yaml";
+import { seedDocument } from "../../src/agent-config.ts";
 import { buildProfile, CONFIG_DIR_NAME, daemonDir } from "../../src/profile.ts";
 
 const home = "/home/u";
@@ -21,4 +23,16 @@ test("a child profile pins the daemon directory and inherits nothing of a stock 
   expect(p.env.CGS_DAEMON_DIR).toBe(path.join(home, ".cgs", "run", "daemon"));
   expect(p.env.OMP_DAEMON_DIR).toBeUndefined();
   expect(p.env.OMP_DAEMON_TCP).toBeUndefined();
+});
+
+test("seedDocument deduplicates bundled CGS extension entries from older Bun prefixes", () => {
+  const doc = YAML.parseDocument([
+    "extensions:",
+    "  - /home/u/.bun/install/global/node_modules/@cicori/cgs/plugin/omp-extension/index.ts",
+    "  - /custom/extension.ts",
+    "  - /opt/dev/bun/install/global/node_modules/@cicori/cgs/plugin/omp-extension/index.ts",
+  ].join("\n"));
+  const current = "/opt/dev/bun/install/global/node_modules/@cicori/cgs/plugin/omp-extension/index.ts";
+  seedDocument(doc, current);
+  expect(doc.get("extensions")).toEqual([current, "/custom/extension.ts"]);
 });

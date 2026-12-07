@@ -21,7 +21,9 @@ import {
 } from "./wire.ts";
 
 export interface DaemonTunnelLike {
+  readonly closed?: boolean;
   send(data: string | Uint8Array): boolean;
+  drained?(): Promise<void>;
   start(onData: (chunk: Uint8Array) => void, onClose: (reason?: string | null) => void): void;
   close(): void;
 }
@@ -43,12 +45,13 @@ export interface DaemonGatewayTransport {
 
 interface IpcConnection {
   tunnel?: DaemonTunnelLike;
+  writer?: TunnelWriter;
   attached: boolean;
+  ended: boolean;
   error?: Error;
   waiters: Set<ReturnType<typeof Promise.withResolvers<DaemonTunnelLike>>>;
   pending: Map<string, ReturnType<typeof createGatewayResponse>>;
 }
-
 function closedTransport(): GatewayError {
   return new GatewayError("gateway_closed", "Daemon gateway transport closed");
 }
@@ -57,9 +60,52 @@ function closeTunnel(tunnel: DaemonTunnelLike): void {
   try { tunnel.close(); } catch { /* disconnected; preserve the original failure */ }
 }
 
-function sendPacket(tunnel: DaemonTunnelLike, ctrl: IpcGatewayCtrl, payload?: Uint8Array): void {
-  if (!tunnel.send(encodeIpcPacket(encodeEnvelope(ctrl, payload)))) {
-    throw new GatewayError("daemon_ipc_closed", "Daemon gateway IPC send failed");
+function closedIpcError(): GatewayError {
+  return new GatewayError("daemon_ipc_closed", "Daemon gateway IPC send failed");
+}
+
+class TunnelWriter {
+  #queue: Promise<void> | null = null;
+
+  constructor(
+    private readonly tunnel: DaemonTunnelLike,
+    private readonly isClosed: () => boolean,
+  ) {}
+
+  send(ctrl: IpcGatewayCtrl, payload?: Uint8Array): Promise<void> | null {
+    const packet = encodeIpcPacket(encodeEnvelope(ctrl, payload));
+    if (!this.#queue) {
+      if (this.tunnel.closed || this.isClosed()) throw closedIpcError();
+      if (this.tunnel.send(packet)) return null;
+      if (this.tunnel.closed || this.isClosed() || typeof this.tunnel.drained !== "function") {
+        throw closedIpcError();
+      }
+      const pending = this.#waitDrained();
+      this.#track(pending);
+      return pending;
+    }
+    const pending = this.#queue.then(async () => {
+      if (this.tunnel.closed || this.isClosed()) throw closedIpcError();
+      if (this.tunnel.send(packet)) return;
+      if (this.tunnel.closed || this.isClosed() || typeof this.tunnel.drained !== "function") {
+        throw closedIpcError();
+      }
+      await this.#waitDrained();
+    });
+    this.#track(pending);
+    return pending;
+  }
+
+  #track(pending: Promise<void>): void {
+    const clear = () => {
+      if (this.#queue === pending) this.#queue = null;
+    };
+    this.#queue = pending.then(clear, clear);
+  }
+
+  async #waitDrained(): Promise<void> {
+    await this.tunnel.drained!();
+    if (this.tunnel.closed || this.isClosed()) throw closedIpcError();
   }
 }
 
@@ -94,6 +140,7 @@ export function createDaemonGatewayTransport(o: DaemonGatewayBridgeOptions): Dae
   const dropTunnel = (target: IpcConnection, error: Error, close = true) => {
     if (connection !== target) return;
     connection = undefined;
+    target.ended = true;
     target.error = error;
     for (const waiter of target.waiters) waiter.reject(error);
     target.waiters.clear();
@@ -108,7 +155,9 @@ export function createDaemonGatewayTransport(o: DaemonGatewayBridgeOptions): Dae
         closeTunnel(t);
         return;
       }
+      const writer = new TunnelWriter(t, () => target.ended || connection !== target);
       target.tunnel = t;
+      target.writer = writer;
       const reader = new IpcPacketReader();
 
       t.start(
@@ -146,7 +195,7 @@ export function createDaemonGatewayTransport(o: DaemonGatewayBridgeOptions): Dae
       );
 
       if (connection === target) {
-        sendPacket(t, {
+        const wait = writer.send({
           type: "ipc_hello",
           agentDir: o.agentDir,
           ...(o.dataDir ? { dataDir: o.dataDir } : {}),
@@ -154,6 +203,7 @@ export function createDaemonGatewayTransport(o: DaemonGatewayBridgeOptions): Dae
           ...(o.cloudflare ? { cloudflare: o.cloudflare } : {}),
           env: collectProxyEnv(o.env ?? process.env),
         });
+        if (wait) await wait;
       }
     } catch (e) {
       dropTunnel(target, e instanceof Error ? e : new Error(String(e)));
@@ -175,48 +225,68 @@ export function createDaemonGatewayTransport(o: DaemonGatewayBridgeOptions): Dae
       if (req.signal.aborted) throw gatewayAbortError(req.signal);
       if (closed) throw closedTransport();
 
-      let target = connection;
-      if (!target) {
-        target = { attached: false, waiters: new Set(), pending: new Map() };
-        connection = target;
-        void connect(target);
-      }
-      const t = target.attached ? target.tunnel! : await waitForReady(target, req.signal);
-      if (req.signal.aborted) throw gatewayAbortError(req.signal);
-      // A close racing the hello acknowledgement must not publish or use the dead tunnel.
-      if (target.error) throw target.error;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let target = connection;
+        const reused = Boolean(target?.attached);
+        if (!target) {
+          target = { attached: false, ended: false, waiters: new Set(), pending: new Map() };
+          connection = target;
+          void connect(target);
+        }
+        const t = target.attached ? target.tunnel! : await waitForReady(target, req.signal);
+        if (req.signal.aborted) throw gatewayAbortError(req.signal);
+        // A close racing the hello acknowledgement must not publish or use the dead tunnel.
+        if (target.error) throw target.error;
+        const writer = target.writer!;
 
-      const requestId = randomUUID();
-      const pending = target.pending;
-      const response = createGatewayResponse(req, () => {
-        // Only an explicit signal abort sends ipc_abort; close and reader.cancel only detach locally.
+        const requestId = randomUUID();
+        const pending = target.pending;
+        const response = createGatewayResponse(req, () => {
+          // Only an explicit signal abort sends ipc_abort; close and reader.cancel only detach locally.
+          try {
+            const wait = writer.send({ type: "ipc_abort", request_id: requestId, reason: "signal_aborted" });
+            if (wait) void wait.catch((e) => dropTunnel(target, e instanceof Error ? e : new Error(String(e))));
+          } catch (e) {
+            dropTunnel(target, e instanceof Error ? e : new Error(String(e)));
+          }
+        }, () => pending.delete(requestId));
+        pending.set(requestId, response);
+
+        const firstEnd = Math.min(DEFAULT_CHUNK_BYTES, body.byteLength);
+        let headSent = false;
         try {
-          sendPacket(t, { type: "ipc_abort", request_id: requestId, reason: "signal_aborted" });
+          const headWait = writer.send({
+            type: "req_head",
+            request_id: requestId,
+            method: req.method.toUpperCase(),
+            path: `${u.pathname}${u.search}`,
+            headers,
+            eof: firstEnd >= body.byteLength,
+          }, body.subarray(0, firstEnd));
+          if (headWait) await headWait;
+          headSent = true;
+          let seq = 1;
+          for (let off = firstEnd; off < body.byteLength && pending.has(requestId); off += DEFAULT_CHUNK_BYTES) {
+            const end = Math.min(off + DEFAULT_CHUNK_BYTES, body.byteLength);
+            const bodyWait = writer.send({ type: "req_body", request_id: requestId, seq: seq++, eof: end >= body.byteLength }, body.subarray(off, end));
+            if (bodyWait) await bodyWait;
+          }
+          return response.promise;
         } catch (e) {
-          dropTunnel(target, e instanceof Error ? e : new Error(String(e)));
+          const err = e instanceof Error ? e : new Error(String(e));
+          if (!headSent && reused && attempt === 0 && !closed && !req.signal.aborted) {
+            // A cached tunnel died before this request started; reopen once cleanly.
+            pending.delete(requestId);
+            dropTunnel(target, err);
+            void response.promise.catch(() => {});
+            continue;
+          }
+          dropTunnel(target, err);
+          pending.delete(requestId);
+          return response.promise;
         }
-      }, () => pending.delete(requestId));
-      pending.set(requestId, response);
-
-      const firstEnd = Math.min(DEFAULT_CHUNK_BYTES, body.byteLength);
-      try {
-        sendPacket(t, {
-          type: "req_head",
-          request_id: requestId,
-          method: req.method.toUpperCase(),
-          path: `${u.pathname}${u.search}`,
-          headers,
-          eof: firstEnd >= body.byteLength,
-        }, body.subarray(0, firstEnd));
-        let seq = 1;
-        for (let off = firstEnd; off < body.byteLength && pending.has(requestId); off += DEFAULT_CHUNK_BYTES) {
-          const end = Math.min(off + DEFAULT_CHUNK_BYTES, body.byteLength);
-          sendPacket(t, { type: "req_body", request_id: requestId, seq: seq++, eof: end >= body.byteLength }, body.subarray(off, end));
-        }
-      } catch (e) {
-        dropTunnel(target, e instanceof Error ? e : new Error(String(e)));
       }
-      return response.promise;
+      throw closedIpcError();
     },
     close() {
       if (closed) return;
@@ -229,6 +299,7 @@ export function createDaemonGatewayTransport(o: DaemonGatewayBridgeOptions): Dae
 /** Daemon-side handler for one `infer:` local IPC tunnel attached to `RemoteUnit`. */
 export class DaemonInferChannel {
   readonly #tunnel: DaemonTunnelLike;
+  readonly #writer: TunnelWriter;
   readonly #resolveClient: (hello: Extract<IpcGatewayCtrl, { type: "ipc_hello" }>) => GatewayMuxClient;
   readonly #onClose: () => void;
   readonly #reader = new IpcPacketReader();
@@ -243,8 +314,9 @@ export class DaemonInferChannel {
     onClose: () => void,
   ) {
     this.#tunnel = tunnel;
-    this.#resolveClient = resolveClient;
     this.#onClose = onClose;
+    this.#writer = new TunnelWriter(tunnel, () => this.#ended);
+    this.#resolveClient = resolveClient;
   }
 
   start(): void {
@@ -284,7 +356,8 @@ export class DaemonInferChannel {
   #send(ctrl: IpcGatewayCtrl, payload?: Uint8Array): void {
     if (this.#ended) return;
     try {
-      sendPacket(this.#tunnel, ctrl, payload);
+      const wait = this.#writer.send(ctrl, payload);
+      if (wait) void wait.catch(() => this.shutdown());
     } catch {
       this.shutdown();
     }

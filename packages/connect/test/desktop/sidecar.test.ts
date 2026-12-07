@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, test } from "bun:test";
-import { main, type DaemonClientLike } from "../../src/desktop/sidecar.ts";
+import { main, type DaemonClientLike, type SidecarHost } from "../../src/desktop/sidecar.ts";
 import type { TunnelPort } from "../../src/desktop/context.ts";
 
 class Lines {
@@ -140,12 +140,108 @@ function cleanEnv(dir: string): NodeJS.ProcessEnv {
   return { HOME: dir, PATH: process.env.PATH ?? "", PI_CODING_AGENT_DIR: dir };
 }
 
-async function started(client: FakeClient, dir: string) {
+async function started(client: FakeClient, dir: string, options: Pick<SidecarHost, "desktopDaemonClient" | "retryDelayMs"> = {}) {
   const input = new Lines();
   const output = new Output();
-  const done = main({ daemonClient: async () => client, argv: ["bun", "cgs.ts"], input, output, env: cleanEnv(dir), retryDelayMs: () => 1, applyLayout: async () => "unavailable" });
+  const done = main({ daemonClient: async () => client, argv: ["bun", "cgs.ts"], input, output, env: cleanEnv(dir), retryDelayMs: () => 1, applyLayout: async () => "unavailable", ...options });
   await output.until(() => output.lines.length > 0, "hello");
   return { input, output, done };
+}
+
+const daemon = { pid: 42, build: "older", startedAt: 123 };
+
+test("a correlated boolean answer unblocks the guarded client ahead of queued Mux frames", async () => {
+  const client = new FakeClient();
+  const { input, output, done } = await started(client, agentDir(), {
+    desktopDaemonClient: async (confirm) => {
+      if (!(await confirm(daemon))) throw new Error("daemon_takeover_cancelled");
+      return client;
+    },
+  });
+  try {
+    const takeover = () => output.find((m) => m.type === "daemon-takeover");
+    await output.until(() => takeover() !== undefined, "takeover prompt");
+    expect(takeover()).toEqual({ type: "daemon-takeover", id: expect.any(String), daemon });
+    const id = takeover()!.id;
+    const open = { type: "open", id: "m1", path: "/session" };
+    const frame = { type: "frame", id: "m1", data: "queued" };
+    input.push(open);
+    input.push({ type: "daemon-takeover-response", id: "wrong-id", accepted: true });
+    input.push(frame);
+    input.push({ type: "daemon-takeover-response", id, accepted: "true" });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(client.request).toBeNull();
+    expect(client.tunnel.sent).toHaveLength(0);
+    input.push({ type: "daemon-takeover-response", id, accepted: true });
+    await output.until(() => client.tunnel.sent.length === 2, "ordered Mux frames");
+    expect(client.tunnel.sent).toEqual([`${JSON.stringify(open)}\n`, `${JSON.stringify(frame)}\n`]);
+  } finally {
+    input.push({ type: "shutdown" });
+    await done;
+  }
+});
+
+test("declining a generation is sticky and surfaces the cancellation without unguarded fallback", async () => {
+  const client = new FakeClient();
+  let attempts = 0;
+  let backgroundRetries = 0;
+  const { input, output, done } = await started(client, agentDir(), {
+    desktopDaemonClient: async (confirm) => {
+      attempts++;
+      expect(await confirm(daemon)).toBe(false);
+      expect(await confirm({ ...daemon })).toBe(false);
+      throw new Error("daemon_takeover_cancelled");
+    },
+    retryDelayMs: () => ++backgroundRetries,
+  });
+  try {
+    const prompts = () => output.parsed().filter((m) => m.type === "daemon-takeover");
+    await output.until(() => prompts().length === 1, "takeover prompt");
+    input.push({ type: "call", id: "before", method: "account.snapshot" });
+    input.push({ type: "daemon-takeover-response", id: prompts()[0]!.id, accepted: false });
+    input.push({ type: "call", id: "after", method: "account.snapshot" });
+    input.push({ type: "call", id: "state", method: "state" });
+    await output.until(() => output.find((m) => m.type === "callres" && m.id === "state") !== undefined, "state after denial");
+    const cancelled = { phase: "error", error: "daemon_takeover_cancelled" };
+    expect(output.find((m) => m.type === "callres" && m.id === "state")).toMatchObject({ ok: true, result: cancelled });
+    expect(output.find((m) => m.type === "event" && m.name === "state" && (m.data as { phase?: string }).phase === "error")).toMatchObject({ data: cancelled });
+    for (const id of ["before", "after"]) {
+      expect(output.find((m) => m.type === "callres" && m.id === id)).toMatchObject({ ok: false, error: "daemon_takeover_cancelled" });
+    }
+    expect(prompts()).toHaveLength(1);
+    expect(attempts).toBe(1);
+    expect(backgroundRetries).toBe(0);
+    expect(client.request).toBeNull();
+  } finally {
+    input.push({ type: "shutdown" });
+    await done;
+  }
+});
+
+for (const exit of ["shutdown", "EOF"]) {
+  test(`${exit} settles pending consent without opening a unit`, async () => {
+    const client = new FakeClient();
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    const { input, output, done } = await started(client, agentDir(), {
+      desktopDaemonClient: async (confirm) => {
+        const accepted = await confirm(daemon);
+        resolve(accepted);
+        if (!accepted) throw new Error("daemon_takeover_cancelled");
+        return client;
+      },
+    });
+    try {
+      await output.until(() => output.find((m) => m.type === "daemon-takeover") !== undefined, "takeover prompt");
+      input.push({ type: "call", id: "blocked", method: "account.snapshot" });
+      if (exit === "shutdown") input.push({ type: "shutdown" });
+      else input.close();
+    } finally {
+      input.close();
+      await done;
+    }
+    expect(await promise).toBe(false);
+    expect(client.request).toBeNull();
+  });
 }
 
 test("hello is the first line; call/callres, events and MuxMessages follow", async () => {

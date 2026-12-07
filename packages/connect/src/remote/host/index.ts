@@ -5,6 +5,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { diagnosticFields, type DiagnosticSink } from "../../diagnostics.ts";
 import { UNKNOWN_CHILD_REASON } from "../wire/index.ts";
 import { CHUNK_LINE_PREFIX, ChunkAssembler } from "./chunks.ts";
 import { type History, type HistoryEntry, indexHistory, pageOf } from "./history.ts";
@@ -74,6 +75,7 @@ export interface Who {
 }
 
 export interface HostOptions {
+  warn?: DiagnosticSink;
   agentDir: string;
   /** The machine's name: what the page shows as the device being controlled. */
   device: string;
@@ -204,7 +206,7 @@ interface Socket {
 
 interface Child {
   status: ChildStatus;
-  proc: Bun.Subprocess<"pipe", "pipe", "inherit">;
+  proc: Bun.Subprocess<"pipe", "pipe", "pipe">;
   sockets: Map<string, Socket>;
   dialogs: Map<string, Frame>;
   partial?: Frame;
@@ -409,7 +411,7 @@ export function createHost(opts: HostOptions): Host {
       try {
         opts.onTiming?.({ ...child.timing });
       } catch (e) {
-        console.error(e);
+        opts.warn?.("CGS Connect: child timing observer failed", { childId: child.status.id, ...diagnosticFields(e) });
       }
     }
   }
@@ -708,7 +710,7 @@ export function createHost(opts: HostOptions): Host {
       },
       stdin: "pipe",
       stdout: "pipe",
-      stderr: "inherit",
+      stderr: "pipe",
       // Windows: the device's host has no console of its own, so without this omp opens a console window of its own for every conversation.
       windowsHide: true,
     });
@@ -735,6 +737,19 @@ export function createHost(opts: HostOptions): Host {
       status: { id, cwd, ring: "idle", level: "high", updatedAt: Date.now(), unseen: false, ...(incognito ? { incognito: true } : {}) },
     };
     children.set(child.status.id, child);
+    // The child has its own OMP log. Do not echo arbitrary stderr to the daemon, UI or RPC stream.
+    void (async () => {
+      let reported = false;
+      try {
+        for await (const chunk of proc.stderr) {
+          if (reported || !chunk.byteLength) continue;
+          reported = true;
+          opts.warn?.("CGS Connect: RPC child wrote to stderr", { childId: id, pid: proc.pid });
+        }
+      } catch (error) {
+        opts.warn?.("CGS Connect: RPC child stderr read failed", { childId: id, pid: proc.pid, ...diagnosticFields(error) });
+      }
+    })();
     void (async () => {
       try {
         const decoder = new TextDecoder();
@@ -758,10 +773,11 @@ export function createHost(opts: HostOptions): Host {
           }
         }
       } catch (e) {
-        console.error(e);
+        opts.warn?.("CGS Connect: RPC child output failed", { childId: id, pid: proc.pid, ...diagnosticFields(e) });
         stop(child);
       } finally {
         const exitCode = await proc.exited;
+        if (exitCode !== 0 && !child.stopping) opts.warn?.("CGS Connect: RPC child exited", { childId: id, pid: proc.pid, exitCode });
         const handle = handleOf(child);
         for (const ext of extensions) ext.onChildStop?.(handle, "The omp process exited");
         children.delete(child.status.id);

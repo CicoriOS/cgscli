@@ -2,32 +2,48 @@
 // replaces the CLI, so the daemon started by the old build does not outlive its install. The daemon client exists only in
 // the omp runtime, which is why this runs as a P19 hosted module instead of in Electron's Node main process.
 //
-// `shutdown` asks the daemon to stop every unit and exit; it never kills a process directly and never touches a daemon of
-// another product (CGS_DAEMON_DIR is set by the launcher/desktop, see P18).
+// `status` reads the running daemon without starting one. `shutdown <daemon JSON>` only asks the generation the user
+// approved to stop every unit and exit. The probe never spawns, upgrades or reconnects to another daemon.
+export interface DaemonIdentity {
+	pid: number;
+	build: string;
+	startedAt: number;
+}
+
 export interface DaemonControlHost {
-	/** P19 passes omp's `daemonClient()` factory; tests may pass an already-connected client. */
-	daemonClient: unknown;
+	/** P19's probe is pinned to the authenticated connection it returns. */
+	probeDaemon?: () => Promise<ControlClient | undefined>;
 	argv?: readonly string[];
 	output?: { write(text: string): unknown };
 }
 
 interface ControlClient {
-	request(op: { op: string }): Promise<unknown>;
-	close?(): void;
+	welcome: { daemon: unknown };
+	request(op: { op: "list" | "shutdown" }): Promise<unknown>;
+	close(): void;
 }
 
 /** Daemon states of a unit that still owns a process. */
 const ACTIVE: Record<string, true> = { starting: true, running: true, ready: true, restarting: true, stopping: true };
 
-function isClient(value: unknown): value is ControlClient {
-	return typeof value === "object" && value !== null && "request" in value && typeof value.request === "function";
+function identityOf(value: unknown): DaemonIdentity | undefined {
+	if (typeof value !== "object" || value === null || !("pid" in value) || !("build" in value) || !("startedAt" in value)) return;
+	const { pid, build, startedAt } = value;
+	if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0 || typeof build !== "string" || !build ||
+		typeof startedAt !== "number" || !Number.isSafeInteger(startedAt) || startedAt <= 0) return;
+	return { pid, build, startedAt };
 }
 
-async function clientOf(host: DaemonControlHost): Promise<ControlClient> {
-	const value: unknown = host.daemonClient;
-	const candidate: unknown = typeof value === "function" ? await value() : value;
-	if (!isClient(candidate)) throw new Error("daemon client is not available");
-	return candidate;
+function approvedIdentity(value: string | undefined): DaemonIdentity {
+	if (value !== undefined) {
+		try {
+			const daemon = identityOf(JSON.parse(value));
+			if (daemon) return daemon;
+		} catch {
+			// Invalid approval is the same as no approval.
+		}
+	}
+	throw new Error("daemon_generation_required");
 }
 
 /** Running processes the daemon owns: `proc` and board-registered `external` units. Module units (the cgsconnect host
@@ -48,16 +64,28 @@ export function runningUnits(board: unknown): number {
 export async function main(host: DaemonControlHost): Promise<void> {
 	const action = host.argv?.[0] ?? "status";
 	const output = host.output ?? process.stdout;
-	const client = await clientOf(host);
+	if (typeof host.probeDaemon !== "function") throw new Error("daemon_probe_unavailable");
+	const approved = action === "shutdown" ? approvedIdentity(host.argv?.[1]) : undefined;
+	const client = await host.probeDaemon();
+	if (!client) {
+		if (approved) throw new Error("daemon_not_running");
+		output.write('{"running":0}\n');
+		return;
+	}
 	try {
-		if (action === "shutdown") {
+		const daemon = identityOf(client.welcome.daemon);
+		if (!daemon) throw new Error("daemon_identity_unavailable");
+		if (approved) {
+			if (daemon.pid !== approved.pid || daemon.build !== approved.build || daemon.startedAt !== approved.startedAt) {
+				throw new Error("daemon_generation_changed");
+			}
 			await client.request({ op: "shutdown" });
 			output.write("stopped\n");
 			return;
 		}
 		const board = await client.request({ op: "list" });
-		output.write(`${JSON.stringify({ running: runningUnits(board) })}\n`);
+		output.write(`${JSON.stringify({ running: runningUnits(board), daemon })}\n`);
 	} finally {
-		client.close?.();
+		client.close();
 	}
 }

@@ -4,6 +4,7 @@
 import path from "node:path";
 import { defaultDeps, RemoteUnit, type Configure, type ProviderConfigure } from "./unit.ts";
 import type { LiveTunnel } from "./live.ts";
+import type { DiagnosticSink } from "../../diagnostics.ts";
 
 type Exit = { exitCode?: number; reason?: string };
 
@@ -54,10 +55,10 @@ function configureFrom(params: unknown): Configure {
     ...(warmCwd ? { warmCwd } : {}),
   };
 }
-export async function open(stateDir: string, key: string, params: unknown): Promise<RemoteDaemonUnit> {
+export async function open(stateDir: string, key: string, params: unknown, warn?: DiagnosticSink): Promise<RemoteDaemonUnit> {
   const given = record(params).stateFile;
   const file = typeof given === "string" && path.isAbsolute(given) ? given : path.join(stateDir, `${key}.json`);
-  const unit = new RemoteUnit(defaultDeps(file));
+  const unit = new RemoteUnit({ ...defaultDeps(file), warn });
   await unit.init();
   const exited = Promise.withResolvers<Exit>();
   return {

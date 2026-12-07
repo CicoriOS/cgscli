@@ -1,0 +1,813 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cgscli <cgscli@localhost>
+Date: Mon, 7 Dec 2026 12:23:26 +0800
+Subject: [PATCH] P24: expose tunnel closed state, desktop safeguard language,
+ and extension UI activity
+
+Reason: Daemon gateway IPC needs closed-state inspection before draining or reusing cached tunnels, and CGS Desktop needs per-session safeguard language selection and extension_ui_activity pause/resume hooks for interactive confirmation timeouts (ADR 0084).
+Upstream: none (CGS-specific daemon tunnel state and safeguard RPC integration).
+Remove-when: upstream exposes tunnel closed state, extension UI activity timeout hooks, and localized safeguard overrides.
+---
+ packages/coding-agent/src/daemon/client.ts    |  5 ++
+ packages/coding-agent/src/daemon/module.ts    |  1 +
+ packages/coding-agent/src/daemon/protocol.ts  |  1 +
+ packages/coding-agent/src/daemon/server.ts    |  5 ++
+ .../src/extensibility/cgs-safeguard-hooks.ts  | 15 +++-
+ .../src/extensibility/extensions/types.ts     |  4 +
+ .../coding-agent/src/modes/rpc/rpc-mode.ts    | 75 +++++++++++++++++--
+ .../coding-agent/src/modes/rpc/rpc-types.ts   | 11 ++-
+ .../src/modes/rpc/wire/commands.ts            |  6 ++
+ .../coding-agent/src/modes/rpc/wire/frames.ts |  9 +++
+ .../src/modes/rpc/wire/rpc-wire.generated.ts  | 17 +++++
+ .../src/modes/rpc/wire/rpc-wire.schema.json   | 70 +++++++++++++++++
+ .../test/rpc-extension-ui.test.ts             | 57 +++++++++++++-
+ sdk/go/omp-rpc/wire.go                        | 31 ++++++++
+ sdk/python/omp-rpc/src/omp_rpc/_wire.py       | 20 +++++
+ sdk/rust/omp-rpc/src/wire.rs                  | 60 +++++++++++++++
+ 16 files changed, 378 insertions(+), 9 deletions(-)
+
+diff --git a/packages/coding-agent/src/daemon/client.ts b/packages/coding-agent/src/daemon/client.ts
+index af8b866..3503579 100644
+--- a/packages/coding-agent/src/daemon/client.ts
++++ b/packages/coding-agent/src/daemon/client.ts
+@@ -343,6 +343,7 @@ class Tunnel implements DaemonTunnel {
+ 	#onData: ((chunk: Uint8Array) => void) | undefined;
+ 	#onClose: ((reason: string | null) => void) | undefined;
+ 	#ended: { reason: string | null } | undefined;
++	#closing = false;
+ 
+ 	constructor(unit: UnitSnapshot, conn: IpcConnection) {
+ 		this.unit = unit;
+@@ -359,6 +360,9 @@ class Tunnel implements DaemonTunnel {
+ 		this.#ended = { reason };
+ 		this.#onClose?.(reason);
+ 	}
++	get closed(): boolean {
++		return this.#closing || this.#ended !== undefined || this.#conn.closed;
++	}
+ 
+ 	send(data: string | Uint8Array): boolean {
+ 		return this.#conn.send(data);
+@@ -379,6 +383,7 @@ class Tunnel implements DaemonTunnel {
+ 	}
+ 
+ 	close(): void {
++		this.#closing = true;
+ 		this.#conn.end();
+ 	}
+ 
+diff --git a/packages/coding-agent/src/daemon/module.ts b/packages/coding-agent/src/daemon/module.ts
+index 5145e83..f7d5afb 100644
+--- a/packages/coding-agent/src/daemon/module.ts
++++ b/packages/coding-agent/src/daemon/module.ts
+@@ -25,6 +25,7 @@ export interface ModuleClient {
+ /** Daemon side of an attached tunnel. */
+ export interface ModuleTunnel {
+ 	readonly client: ModuleClient;
++	readonly closed?: boolean;
+ 	send(data: string | Uint8Array): boolean;
+ 	drained(): Promise<void>;
+ 	/** Call once, synchronously inside `attach`; bytes received earlier are buffered. */
+diff --git a/packages/coding-agent/src/daemon/protocol.ts b/packages/coding-agent/src/daemon/protocol.ts
+index 7890fca..011548c 100644
+--- a/packages/coding-agent/src/daemon/protocol.ts
++++ b/packages/coding-agent/src/daemon/protocol.ts
+@@ -223,6 +223,7 @@ export type DaemonEvent = DaemonUnitEvent | DaemonCompletionEvent | DaemonNotify
+ /** Raw byte stream to one unit, after `attach`. */
+ export interface DaemonTunnel {
+ 	readonly unit: UnitSnapshot;
++	readonly closed?: boolean;
+ 	/** False once more than 1 MiB is unwritten; await {@link drained}. */
+ 	send(data: string | Uint8Array): boolean;
+ 	drained(): Promise<void>;
+diff --git a/packages/coding-agent/src/daemon/server.ts b/packages/coding-agent/src/daemon/server.ts
+index 25e77f7..3f04fb9 100644
+--- a/packages/coding-agent/src/daemon/server.ts
++++ b/packages/coding-agent/src/daemon/server.ts
+@@ -55,6 +55,7 @@ class ConnectionTunnel implements ModuleTunnel {
+ 	#onData: ((chunk: Uint8Array) => void) | undefined;
+ 	#onClose: (() => void) | undefined;
+ 	#closed = false;
++	#closing = false;
+ 
+ 	constructor(client: ModuleClient, connection: IpcConnection) {
+ 		this.client = client;
+@@ -71,6 +72,9 @@ class ConnectionTunnel implements ModuleTunnel {
+ 		this.#closed = true;
+ 		this.#onClose?.();
+ 	}
++	get closed(): boolean {
++		return this.#closing || this.#closed || this.#connection.closed;
++	}
+ 
+ 	send(data: string | Uint8Array): boolean {
+ 		return this.#connection.send(data);
+@@ -91,6 +95,7 @@ class ConnectionTunnel implements ModuleTunnel {
+ 	}
+ 
+ 	close(): void {
++		this.#closing = true;
+ 		this.#connection.end();
+ 		// The peer may keep its write half open; the unit's close handler must not wait for it.
+ 		queueMicrotask(() => this.ended());
+diff --git a/packages/coding-agent/src/extensibility/cgs-safeguard-hooks.ts b/packages/coding-agent/src/extensibility/cgs-safeguard-hooks.ts
+index a0b2327..75f28e2 100644
+--- a/packages/coding-agent/src/extensibility/cgs-safeguard-hooks.ts
++++ b/packages/coding-agent/src/extensibility/cgs-safeguard-hooks.ts
+@@ -2,7 +2,7 @@
+ 
+ export const CGS_EXECUTION_ENV_HOOK = Symbol.for("cgscli.executionEnv");
+ export const CGS_TOOL_TIMEOUT_PAUSE_HOOK = Symbol.for("cgscli.withToolTimeoutPause");
+-
++export const CGS_SAFEGUARD_LANGUAGE_KEY = Symbol.for("cgscli.safeguardLanguage");
+ export const CGS_SLOT_ENV_NAMES = [
+ 	"CGS_SLOT_1",
+ 	"CGS_SLOT_2",
+@@ -56,3 +56,16 @@ export function readCgsExecutionSlotPatch(): Record<string, string | null> {
+ export function isCgsSlotEnvName(key: string): boolean {
+ 	return Object.hasOwn(SLOT_ALLOWLIST, key);
+ }
++
++export function readCgsSafeguardLanguage(): string | null {
++	const value = Reflect.get(globalThis, CGS_SAFEGUARD_LANGUAGE_KEY);
++	return typeof value === "string" && value.trim() ? value : null;
++}
++
++export function setCgsSafeguardLanguage(language: string | null): void {
++	if (language === null || language.trim().toLowerCase() === "english") {
++		Reflect.deleteProperty(globalThis, CGS_SAFEGUARD_LANGUAGE_KEY);
++		return;
++	}
++	Reflect.set(globalThis, CGS_SAFEGUARD_LANGUAGE_KEY, language.trim());
++}
+diff --git a/packages/coding-agent/src/extensibility/extensions/types.ts b/packages/coding-agent/src/extensibility/extensions/types.ts
+index 16c908e..f5e0760 100644
+--- a/packages/coding-agent/src/extensibility/extensions/types.ts
++++ b/packages/coding-agent/src/extensibility/extensions/types.ts
+@@ -237,6 +237,10 @@ export interface ExtensionUIDialogOptions {
+ 	onTimeoutStart?: () => void;
+ 	/** Invoked when user input resets a UI-managed timeout countdown */
+ 	onTimeoutReset?: () => void;
++	/** Invoked when an active client focuses/interacts with the dialog and pauses auto-deny */
++	onTimeoutPause?: () => void;
++	/** Invoked when the client leaves/blurs and resumes auto-deny with a fresh timeout window */
++	onTimeoutResume?: (timeoutMs: number) => void;
+ 	/**
+ 	 * Form dialogs: invoked when `signal` closes the form before a submit (a message the user sent
+ 	 * instead), with the answers the user changed from the form's defaults and their option notes.
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+index c325c45..9c5709f 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+@@ -11,6 +11,7 @@
+  * - Prompt completion: one `prompt_result` per accepted prompt, correlated by the command `id`
+  * - Extension UI: Extension UI requests are emitted, client responds with extension_ui_response
+  */
++import { setCgsSafeguardLanguage } from "../../extensibility/cgs-safeguard-hooks";
+ import * as fs from "node:fs";
+ import * as path from "node:path";
+ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+@@ -214,8 +215,8 @@ const rpcDialogHandedOff = new Error("RPC dialog handed off to the terminal");
+ export type PendingExtensionRequest = {
+ 	resolve: (response: RpcExtensionUIResponse) => void;
+ 	reject: (error: Error) => void;
++	onActivity?: (active: boolean, timeoutMs?: number) => void;
+ };
+-
+ /** Pending extension UI request map that can fail closed when the RPC client disconnects. */
+ export class RpcPendingExtensionRequests extends Map<string, PendingExtensionRequest> {
+ 	#closedError: Error | undefined;
+@@ -414,6 +415,17 @@ function isRpcExtensionUIResponse(value: unknown): value is RpcExtensionUIRespon
+ 	return value.type === "extension_ui_response" && typeof value.id === "string";
+ }
+ 
++function isRpcExtensionUIActivity(
++	value: unknown,
++): value is { type: "extension_ui_activity"; id: string; active: boolean; timeoutMs?: number } {
++	if (!isRecord(value)) return false;
++	return (
++		value.type === "extension_ui_activity" &&
++		typeof value.id === "string" &&
++		typeof value.active === "boolean"
++	);
++}
++
+ /** Dispatch side-channel frames that must overtake the serialized command queue. */
+ export function dispatchRpcControlFrame(parsed: unknown, deps: RpcInputFrameDeps): boolean {
+ 	if (isRpcExtensionUIResponse(parsed)) {
+@@ -422,6 +434,11 @@ export function dispatchRpcControlFrame(parsed: unknown, deps: RpcInputFrameDeps
+ 		return true;
+ 	}
+ 
++	if (isRpcExtensionUIActivity(parsed)) {
++		const pending = deps.pendingExtensionRequests.get(parsed.id);
++		pending?.onActivity?.(parsed.active, parsed.timeoutMs);
++		return true;
++	}
+ 	if (isRpcHostToolResult(parsed)) {
+ 		deps.onHostToolResult(parsed);
+ 		return true;
+@@ -1460,9 +1477,11 @@ export function requestRpcDialog<T>(
+ 	const id = Snowflake.next() as string;
+ 	const { promise, resolve, reject } = Promise.withResolvers<T>();
+ 	let timeoutId: NodeJS.Timeout | undefined;
++	let settled = false;
+ 
+ 	const cleanup = () => {
+ 		clearTimeout(timeoutId);
++		timeoutId = undefined;
+ 		opts?.signal?.removeEventListener("abort", onAbort);
+ 		pendingRequests.delete(id);
+ 	};
+@@ -1476,23 +1495,33 @@ export function requestRpcDialog<T>(
+ 			targetId: id,
+ 		} as RpcExtensionUIRequest);
+ 	const onAbort = () => {
++		if (settled) return;
++		settled = true;
+ 		cancelHostDialog();
+ 		cleanup();
+ 		resolve(defaultValue);
+ 	};
+-	opts?.signal?.addEventListener("abort", onAbort, { once: true });
+-
+-	if (opts?.timeout !== undefined) {
++	const armTimer = (ms: number) => {
++		clearTimeout(timeoutId);
+ 		timeoutId = setTimeout(() => {
+-			opts.onTimeout?.();
++			if (settled) return;
++			settled = true;
++			opts?.onTimeout?.();
+ 			cancelHostDialog();
+ 			cleanup();
+ 			resolve(defaultValue);
+-		}, opts.timeout);
++		}, ms);
++	};
++	opts?.signal?.addEventListener("abort", onAbort, { once: true });
++
++	if (opts?.timeout !== undefined) {
++		armTimer(opts.timeout);
+ 	}
+ 
+ 	pendingRequests.set(id, {
+ 		resolve: response => {
++			if (settled) return;
++			settled = true;
+ 			cleanup();
+ 			try {
+ 				resolve(parseResponse(response));
+@@ -1501,9 +1530,29 @@ export function requestRpcDialog<T>(
+ 			}
+ 		},
+ 		reject: error => {
++			if (settled) return;
++			settled = true;
+ 			cleanup();
+ 			reject(error);
+ 		},
++		onActivity: (active, timeoutMs) => {
++			if (settled) return;
++			if (active) {
++				clearTimeout(timeoutId);
++				timeoutId = undefined;
++				opts?.onTimeoutPause?.();
++			} else {
++				const maxMs = opts?.timeout;
++				const nextMs =
++					typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
++						? maxMs !== undefined
++							? Math.min(timeoutMs, maxMs)
++							: timeoutMs
++						: maxMs;
++				if (nextMs !== undefined) armTimer(nextMs);
++				opts?.onTimeoutResume?.(nextMs ?? 15_000);
++			}
++		},
+ 	});
+ 	output({ type: "extension_ui_request", id, ...request } as RpcExtensionUIRequest);
+ 	return promise;
+@@ -2018,6 +2067,8 @@ function createRpcDispatcher(
+ 			inputDispatcher.dispatch(parsed);
+ 		} else if (isRpcExtensionUIResponse(parsed)) {
+ 			pendingExtensionRequests.get(parsed.id)?.resolve(parsed);
++		} else if (isRpcExtensionUIActivity(parsed)) {
++			pendingExtensionRequests.get(parsed.id)?.onActivity?.(parsed.active, parsed.timeoutMs);
+ 		} else if (isRecord(parsed) && parsed.type === "set_ask_dialog") {
+ 			output(setAskDialog(parsed as RpcCommand & { type: "set_ask_dialog" }));
+ 		} else {
+@@ -3034,6 +3085,18 @@ function createRpcDispatcher(
+ 				session.setTitleLanguage(language);
+ 				return success(id, "set_title_language", { language });
+ 			}
++			case "set_safeguard_language": {
++				const language = typeof command.language === "string" ? command.language.trim() : command.language;
++				if (language !== null && (typeof language !== "string" || !language || /[\r\n]/.test(language))) {
++					return error(
++						id,
++						"set_safeguard_language",
++						"Safeguard language must be a non-empty, single-line string or null",
++					);
++				}
++				setCgsSafeguardLanguage(language);
++				return success(id, "set_safeguard_language", { language });
++			}
+ 
+ 			case "handoff": {
+ 				await session.compact(command.customInstructions, { mode: "handoff" });
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-types.ts b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+index 2137afe..f5f3611 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-types.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+@@ -152,6 +152,7 @@ export type RpcCommand =
+ 	| { id?: string; type: "get_last_assistant_text" }
+ 	| { id?: string; type: "set_session_name"; name: string }
+ 	| { id?: string; type: "set_title_language"; language: string | null }
++	| { id?: string; type: "set_safeguard_language"; language: string | null }
+ 	| { id?: string; type: "handoff"; customInstructions?: string }
+ 
+ 	// Messages
+@@ -649,7 +650,7 @@ export type RpcResponse =
+ 	  }
+ 	| { id?: string; type: "response"; command: "set_session_name"; success: true }
+ 	| { id?: string; type: "response"; command: "set_title_language"; success: true; data: { language: string | null } }
+-	// Live voice
++	| { id?: string; type: "response"; command: "set_safeguard_language"; success: true; data: { language: string | null } }
+ 	| { id?: string; type: "response"; command: "live_start"; success: true; data: { voice: string } }
+ 	| {
+ 			id?: string;
+@@ -1022,6 +1023,14 @@ export type RpcExtensionUIResponse =
+ 	/** Submitted data of a `form` request, by control `name`; validated against the form. */
+ 	| { type: "extension_ui_response"; id: string; data: Record<string, unknown> };
+ 
++/** Client presence update for a pending timeout dialog (`active: true` pauses timeout, `false` restarts it). */
++export interface RpcExtensionUIActivity {
++	type: "extension_ui_activity";
++	id: string;
++	active: boolean;
++	timeoutMs?: number;
++}
++
+ // ============================================================================
+ // Helper type for extracting command types
+ // ============================================================================
+diff --git a/packages/coding-agent/src/modes/rpc/wire/commands.ts b/packages/coding-agent/src/modes/rpc/wire/commands.ts
+index 8b8feae..0493951 100644
+--- a/packages/coding-agent/src/modes/rpc/wire/commands.ts
++++ b/packages/coding-agent/src/modes/rpc/wire/commands.ts
+@@ -373,6 +373,12 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
+ 		params: { language: "string | null" },
+ 		result: { language: "string | null" },
+ 	},
++	{
++		name: "set_safeguard_language",
++		doc: "Set the language of Safeguard audit reasons and confirmation prompts for this RPC process; null or English uses the default.",
++		params: { language: "string | null" },
++		result: { language: "string | null" },
++	},
+ 	{
+ 		name: "handoff",
+ 		doc: "Hand the conversation off to a fresh session; null when no handoff was produced.",
+diff --git a/packages/coding-agent/src/modes/rpc/wire/frames.ts b/packages/coding-agent/src/modes/rpc/wire/frames.ts
+index 431ab68..d3eb912 100644
+--- a/packages/coding-agent/src/modes/rpc/wire/frames.ts
++++ b/packages/coding-agent/src/modes/rpc/wire/frames.ts
+@@ -283,6 +283,15 @@ export const frameDefs = {
+ 		"ValueUiResponse | ConfirmUiResponse | CancelUiResponse | AnswersUiResponse | DataUiResponse",
+ 		"Host reply to an extension UI request; variants share `type` and differ by their payload key.",
+ 	),
++	ExtensionUiActivity: doc(
++		{
++			type: "'extension_ui_activity'",
++			id: "string",
++			active: "boolean",
++			"timeoutMs?": "number",
++		},
++		"Client presence signal for an active timeout dialog: true pauses the timeout while present, false restarts it on departure.",
++	),
+ 
+ 	HostToolCallRequest: {
+ 		type: "'host_tool_call'",
+diff --git a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts
+index 5da42d1..23dfb91 100644
+--- a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts
++++ b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts
+@@ -1511,6 +1511,14 @@ export interface DataUiResponse {
+ /** Host reply to an extension UI request; variants share `type` and differ by their payload key. */
+ export type ExtensionUiResponse = ValueUiResponse | ConfirmUiResponse | CancelUiResponse | AnswersUiResponse | DataUiResponse;
+ 
++/** Client presence signal for an active timeout dialog: true pauses the timeout while present, false restarts it on departure. */
++export interface ExtensionUiActivity {
++	type: "extension_ui_activity";
++	id: string;
++	active: boolean;
++	timeoutMs?: number;
++}
++
+ export interface HostToolCallRequest {
+ 	type: "host_tool_call";
+ 	id: string;
+@@ -1946,6 +1954,14 @@ export interface SetTitleLanguageResult {
+ 	language: string | null;
+ }
+ 
++export interface SetSafeguardLanguageParams {
++	language: string | null;
++}
++
++export interface SetSafeguardLanguageResult {
++	language: string | null;
++}
++
+ export interface HandoffParams {
+ 	customInstructions?: string;
+ }
+@@ -2093,6 +2109,7 @@ export interface RpcWireCommands {
+ 	get_last_assistant_text: { params: undefined; result: GetLastAssistantTextResult };
+ 	set_session_name: { params: SetSessionNameParams; result: undefined };
+ 	set_title_language: { params: SetTitleLanguageParams; result: SetTitleLanguageResult };
++	set_safeguard_language: { params: SetSafeguardLanguageParams; result: SetSafeguardLanguageResult };
+ 	handoff: { params: HandoffParams; result: HandoffResult | null };
+ 	get_messages: { params: undefined; result: GetMessagesResult };
+ 	get_messages_page: { params: GetMessagesPageParams; result: MessagesPage };
+diff --git a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json
+index f8fca36..9023673 100644
+--- a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json
++++ b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json
+@@ -737,6 +737,17 @@
+ 				"completion": null,
+ 				"clientOmit": []
+ 			},
++			{
++				"name": "set_safeguard_language",
++				"doc": "Set the language of Safeguard audit reasons and confirmation prompts for this RPC process; null or English uses the default.",
++				"params": "SetSafeguardLanguageParams",
++				"result": "SetSafeguardLanguageResult",
++				"nullable": false,
++				"unwrap": null,
++				"timeoutMs": null,
++				"completion": null,
++				"clientOmit": []
++			},
+ 			{
+ 				"name": "handoff",
+ 				"doc": "Hand the conversation off to a fresh session; null when no handoff was produced.",
+@@ -5960,6 +5971,29 @@
+ 			],
+ 			"description": "Host reply to an extension UI request; variants share `type` and differ by their payload key."
+ 		},
++		"ExtensionUiActivity": {
++			"type": "object",
++			"properties": {
++				"type": {
++					"const": "extension_ui_activity"
++				},
++				"id": {
++					"type": "string"
++				},
++				"active": {
++					"type": "boolean"
++				},
++				"timeoutMs": {
++					"type": "number"
++				}
++			},
++			"required": [
++				"type",
++				"id",
++				"active"
++			],
++			"description": "Client presence signal for an active timeout dialog: true pauses the timeout while present, false restarts it on departure."
++		},
+ 		"HostToolCallRequest": {
+ 			"type": "object",
+ 			"properties": {
+@@ -7335,6 +7369,42 @@
+ 				"language"
+ 			]
+ 		},
++		"SetSafeguardLanguageParams": {
++			"type": "object",
++			"properties": {
++				"language": {
++					"anyOf": [
++						{
++							"type": "string"
++						},
++						{
++							"type": "null"
++						}
++					]
++				}
++			},
++			"required": [
++				"language"
++			]
++		},
++		"SetSafeguardLanguageResult": {
++			"type": "object",
++			"properties": {
++				"language": {
++					"anyOf": [
++						{
++							"type": "string"
++						},
++						{
++							"type": "null"
++						}
++					]
++				}
++			},
++			"required": [
++				"language"
++			]
++		},
+ 		"HandoffParams": {
+ 			"type": "object",
+ 			"properties": {
+diff --git a/packages/coding-agent/test/rpc-extension-ui.test.ts b/packages/coding-agent/test/rpc-extension-ui.test.ts
+index 536bca7..05f3225 100644
+--- a/packages/coding-agent/test/rpc-extension-ui.test.ts
++++ b/packages/coding-agent/test/rpc-extension-ui.test.ts
+@@ -4,6 +4,7 @@ import { isRecord, readJsonl, TempDir } from "@oh-my-pi/pi-utils";
+ import type { ExtensionAskDialogQuestion } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+ import { MAX_RPC_FRAME_BYTES } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
+ import {
++	dispatchRpcControlFrame,
+ 	type PendingExtensionRequest,
+ 	type RpcExtensionUIResponse,
+ 	requestRpcAskDialog,
+@@ -12,7 +13,6 @@ import {
+ 	requestRpcInput,
+ 	requestRpcSelect,
+ } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+-
+ function requireRequest(frame: object | undefined): { id: string } {
+ 	if (!frame || !("id" in frame)) {
+ 		throw new Error("Expected the RPC dialog request to carry an id");
+@@ -431,6 +431,61 @@ await runRpcMode(session);
+ 		await explicitUnmaskedResult;
+ 	});
+ 
++	it("pauses and restarts timeout dialogs on extension_ui_activity control frames", async () => {
++		vi.useFakeTimers();
++		try {
++			const pendingRequests = new Map<string, PendingExtensionRequest>();
++			const output = vi.fn<(frame: object) => void>();
++			const onTimeout = vi.fn();
++			const onTimeoutPause = vi.fn();
++			const onTimeoutResume = vi.fn();
++
++			const result = requestRpcDialog(
++				pendingRequests,
++				output,
++				{ timeout: 15_000, onTimeout, onTimeoutPause, onTimeoutResume },
++				false,
++				{ method: "confirm", title: "Safeguard", message: "Allow?" },
++				response => ("confirmed" in response ? response.confirmed : false),
++			);
++			const { id } = requireRequest(output.mock.calls[0]?.[0]);
++			const deps = {
++				pendingExtensionRequests: pendingRequests,
++				output,
++				handleCommand: vi.fn(),
++				errorResponse: vi.fn(),
++				onHostToolResult: vi.fn(),
++				onHostToolUpdate: vi.fn(),
++				onHostUriResult: vi.fn(),
++			};
++
++			expect(dispatchRpcControlFrame({ type: "extension_ui_activity", id, active: true }, deps)).toBe(true);
++			expect(onTimeoutPause).toHaveBeenCalledTimes(1);
++
++			// Waiting longer than original 15s must not time out while active.
++			vi.advanceTimersByTime(60_000);
++			await Promise.resolve();
++			expect(onTimeout).not.toHaveBeenCalled();
++			expect(pendingRequests.has(id)).toBe(true);
++
++			// Departure restarts timer (bounded by original timeout).
++			expect(
++				dispatchRpcControlFrame({ type: "extension_ui_activity", id, active: false, timeoutMs: 15_000 }, deps),
++			).toBe(true);
++			expect(onTimeoutResume).toHaveBeenCalledWith(15_000);
++			vi.advanceTimersByTime(14_999);
++			await Promise.resolve();
++			expect(onTimeout).not.toHaveBeenCalled();
++			vi.advanceTimersByTime(2);
++			await Promise.resolve();
++			expect(await result).toBe(false);
++			expect(onTimeout).toHaveBeenCalledTimes(1);
++			expect(pendingRequests.size).toBe(0);
++		} finally {
++			vi.useRealTimers();
++		}
++	});
++
+ 	it("rejects secret login input, completes ordinary OAuth input, and logs the stored account out", async () => {
+ 		await using temp = await TempDir.create("@rpc-login-");
+ 		const extensionPath = temp.join("login.mjs");
+diff --git a/sdk/go/omp-rpc/wire.go b/sdk/go/omp-rpc/wire.go
+index 4ffff80..f630742 100644
+--- a/sdk/go/omp-rpc/wire.go
++++ b/sdk/go/omp-rpc/wire.go
+@@ -7870,6 +7870,25 @@ func (v *SetTitleLanguageResult) decodeFrom(raw map[string]json.RawMessage) erro
+ 	return nil
+ }
+ 
++type SetSafeguardLanguageResult struct {
++	Language *string `json:"language"`
++}
++
++func (v *SetSafeguardLanguageResult) UnmarshalJSON(data []byte) error {
++	return decodeWith(data, "SetSafeguardLanguageResult", v.decodeFrom)
++}
++
++func (v *SetSafeguardLanguageResult) decodeFrom(raw map[string]json.RawMessage) error {
++	var out SetSafeguardLanguageResult
++	d := fieldDecoder{raw: raw, owner: "SetSafeguardLanguageResult"}
++	d.nullable("language", &out.Language)
++	if d.err != nil {
++		return d.err
++	}
++	*v = out
++	return nil
++}
++
+ type GetMessagesResult struct {
+ 	Messages []AgentMessage `json:"messages"`
+ }
+@@ -8734,6 +8753,18 @@ func (c Commands) SetTitleLanguage(ctx context.Context, p SetTitleLanguageComman
+ 	return out, err
+ }
+ 
++// SetSafeguardLanguageCommand holds the parameters of "set_safeguard_language".
++type SetSafeguardLanguageCommand struct {
++	Language *string `json:"language"`
++}
++
++// SetSafeguardLanguage sends "set_safeguard_language": Set the language of Safeguard audit reasons and confirmation prompts for this RPC process; null or English uses the default.
++func (c Commands) SetSafeguardLanguage(ctx context.Context, p SetSafeguardLanguageCommand) (SetSafeguardLanguageResult, error) {
++	var out SetSafeguardLanguageResult
++	err := c.call(ctx, "set_safeguard_language", p, 0, &out)
++	return out, err
++}
++
+ // HandoffCommand holds the parameters of "handoff".
+ type HandoffCommand struct {
+ 	CustomInstructions *string `json:"customInstructions,omitempty"`
+diff --git a/sdk/python/omp-rpc/src/omp_rpc/_wire.py b/sdk/python/omp-rpc/src/omp_rpc/_wire.py
+index 4dc1b08..b74fa9b 100644
+--- a/sdk/python/omp-rpc/src/omp_rpc/_wire.py
++++ b/sdk/python/omp-rpc/src/omp_rpc/_wire.py
+@@ -1788,6 +1788,11 @@ class SetTitleLanguageResult:
+     language: str | None
+ 
+ 
++@dataclass(slots=True, frozen=True, kw_only=True)
++class SetSafeguardLanguageResult:
++    language: str | None
++
++
+ @dataclass(slots=True, frozen=True, kw_only=True)
+ class LogoutResult:
+     remaining_source: str | None = None
+@@ -3380,6 +3385,13 @@ def parse_set_title_language_result(value: object, path: str = "SetTitleLanguage
+     )
+ 
+ 
++def parse_set_safeguard_language_result(value: object, path: str = "SetSafeguardLanguageResult") -> SetSafeguardLanguageResult:
++    payload = expect_object(value, path)
++    return SetSafeguardLanguageResult(
++        language=required(payload, "language", nullable(decode_str), path),
++    )
++
++
+ def parse_logout_result(value: object, path: str = "LogoutResult") -> LogoutResult:
+     payload = expect_object(value, path)
+     return LogoutResult(
+@@ -3911,6 +3923,12 @@ class WireClient:
+         params["language"] = language
+         return parse_set_title_language_result(self._command("set_title_language", params), "set_title_language")
+ 
++    def set_safeguard_language(self, language: str | None) -> SetSafeguardLanguageResult:
++        """Set the language of Safeguard audit reasons and confirmation prompts for this RPC process; null or English uses the default."""
++        params: dict[str, object] = {}
++        params["language"] = language
++        return parse_set_safeguard_language_result(self._command("set_safeguard_language", params), "set_safeguard_language")
++
+     def handoff(self, custom_instructions: str | None = None) -> HandoffResult | None:
+         """Hand the conversation off to a fresh session; null when no handoff was produced."""
+         params: dict[str, object] = {}
+@@ -4367,6 +4385,7 @@ __all__ = [
+     "SessionStats",
+     "SessionTree",
+     "SetEditorTextUiRequest",
++    "SetSafeguardLanguageResult",
+     "SetStatusUiRequest",
+     "SetTitleLanguageResult",
+     "SetTitleUiRequest",
+@@ -4554,6 +4573,7 @@ __all__ = [
+     "parse_session_stats",
+     "parse_session_tree",
+     "parse_set_editor_text_ui_request",
++    "parse_set_safeguard_language_result",
+     "parse_set_status_ui_request",
+     "parse_set_title_language_result",
+     "parse_set_title_ui_request",
+diff --git a/sdk/rust/omp-rpc/src/wire.rs b/sdk/rust/omp-rpc/src/wire.rs
+index e658d55..e5a8e51 100644
+--- a/sdk/rust/omp-rpc/src/wire.rs
++++ b/sdk/rust/omp-rpc/src/wire.rs
+@@ -4925,6 +4925,16 @@ impl<'de> Deserialize<'de> for ExtensionUiResponse {
+ 	}
+ }
+ 
++/// Client presence signal for an active timeout dialog: true pauses the timeout while present, false restarts it on departure.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct ExtensionUiActivity {
++	pub r#type: LitExtensionUiActivity,
++	pub id: String,
++	pub active: bool,
++	#[serde(rename = "timeoutMs", default, skip_serializing_if = "Option::is_none")]
++	pub timeout_ms: Option<f64>,
++}
++
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+ pub struct HostToolCallRequest {
+ 	pub id: String,
+@@ -5788,6 +5798,18 @@ pub struct SetTitleLanguageResult {
+ 	pub language: Option<String>,
+ }
+ 
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct SetSafeguardLanguageParams {
++	#[serde(deserialize_with = "Deserialize::deserialize")]
++	pub language: Option<String>,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct SetSafeguardLanguageResult {
++	#[serde(deserialize_with = "Deserialize::deserialize")]
++	pub language: Option<String>,
++}
++
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+ pub struct HandoffParams {
+ 	#[serde(rename = "customInstructions", default, skip_serializing_if = "Option::is_none")]
+@@ -6221,6 +6243,27 @@ impl<'de> Deserialize<'de> for LitTrue {
+ 	}
+ }
+ 
++/// The constant `"extension_ui_activity"`.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
++pub struct LitExtensionUiActivity;
++
++impl Serialize for LitExtensionUiActivity {
++	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++		serializer.serialize_str("extension_ui_activity")
++	}
++}
++
++impl<'de> Deserialize<'de> for LitExtensionUiActivity {
++	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
++		let value = Value::deserialize(deserializer)?;
++		if value.as_str() == Some("extension_ui_activity") {
++			Ok(Self)
++		} else {
++			Err(D::Error::custom(format!("expected \"extension_ui_activity\", got {value}")))
++		}
++	}
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+ pub enum HostUriResultContentType {
+ 	#[serde(rename = "text/markdown")]
+@@ -7472,6 +7515,23 @@ impl Command for SetTitleLanguageCommand {
+ 	}
+ }
+ 
++/// Set the language of Safeguard audit reasons and confirmation prompts for this RPC process; null or English uses the default.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
++pub struct SetSafeguardLanguageCommand {
++	#[serde(deserialize_with = "Deserialize::deserialize")]
++	pub language: Option<String>,
++}
++
++impl Command for SetSafeguardLanguageCommand {
++	const NAME: &'static str = "set_safeguard_language";
++	const TIMEOUT_MS: Option<u64> = None;
++	type Output = SetSafeguardLanguageResult;
++
++	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
++		serde_json::from_value::<SetSafeguardLanguageResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
++	}
++}
++
+ /// Hand the conversation off to a fresh session; null when no handoff was produced.
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+ pub struct HandoffCommand {
+-- 
+2.47.3
+

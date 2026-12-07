@@ -494,7 +494,7 @@ export async function collectServerUsage(agentDir: string, options: ServerUsageO
   }
   const knownIds = new Set(byId.keys());
 
-  const tokenManager = options.account === undefined ? createTokenManager({ agentDir, via: options.via, env: options.env }) : null;
+  const tokenManager = options.account === undefined ? createTokenManager({ agentDir, via: options.via, env: options.env, ...(options.now ? { now: options.now } : {}) }) : null;
   const freshAccount = tokenManager ? await tokenManager.getAccount().catch(() => initialAccount) : initialAccount;
   let activeToken = freshAccount?.accessToken ?? initialAccount.accessToken;
 

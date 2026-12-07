@@ -4,8 +4,8 @@
 
 export const CGS_EXECUTION_ENV_HOOK = Symbol.for("cgscli.executionEnv");
 export const CGS_TOOL_TIMEOUT_PAUSE_HOOK = Symbol.for("cgscli.withToolTimeoutPause");
+export const CGS_SAFEGUARD_LANGUAGE_KEY = Symbol.for("cgscli.safeguardLanguage");
 const SHARED_VAULT_KEY = Symbol.for("cgscli.safeguardSlotVault");
-
 export const MAX_SLOTS = 10;
 
 export interface SlotStatus {
@@ -125,8 +125,15 @@ export function installExecutionEnvHook(vault: SlotVault): void {
   Reflect.set(globalThis, CGS_EXECUTION_ENV_HOOK, () => vault.envOverrides());
 }
 
+export interface SafeguardConfirmOptions {
+  signal?: AbortSignal;
+  timeout?: number;
+  onTimeoutPause?: () => void;
+  onTimeoutResume?: (timeoutMs: number) => void;
+}
+
 export interface SafeguardUi {
-  confirm(title: string, message: string, options?: { signal?: AbortSignal; timeout?: number }): Promise<boolean>;
+  confirm(title: string, message: string, options?: SafeguardConfirmOptions): Promise<boolean>;
   input(
     title: string,
     placeholder?: string,
@@ -152,6 +159,7 @@ export interface SensitiveInputParams {
 export interface SensitiveInputToolOptions {
   vault: SlotVault;
   resolveUi: (ctx: { hasUI?: boolean; ui?: SafeguardUi }) => SafeguardUi | null;
+  getLanguage?: () => string | null;
   typebox?: {
     Type: {
       Object(props: Record<string, unknown>, opts?: Record<string, unknown>): unknown;
@@ -279,11 +287,14 @@ export function createSensitiveInputTool(options: SensitiveInputToolOptions) {
       const varName = slotVarName(targetSlot);
       const existing = options.vault.metadata(targetSlot);
 
+      const zh = typeof options.getLanguage?.() === "string" && /^zh\b|chinese/i.test(options.getLanguage()!.trim());
       return await withToolTimeoutPause(async () => {
         if (existing) {
           const confirmed = await ui.confirm(
-            `Overwrite ${varName}`,
-            `Overwrite Slot ${targetSlot} (current purpose: ${existing.label}) with "${label}"?`,
+            zh ? `覆盖 ${varName}` : `Overwrite ${varName}`,
+            zh
+              ? `要覆盖槽位 ${targetSlot}（当前用途：${existing.label}）并写入“${label}”吗？`
+              : `Overwrite Slot ${targetSlot} (current purpose: ${existing.label}) with "${label}"?`,
             { signal },
           );
           if (!confirmed) {
@@ -295,10 +306,14 @@ export function createSensitiveInputTool(options: SensitiveInputToolOptions) {
           }
         }
 
-        const promptTitle = existing
-          ? `Enter new secret for ${varName} (overwriting Slot ${targetSlot}, current purpose: ${existing.label})`
-          : `Enter secret for ${varName} (purpose: ${label})`;
-        const entered = await ui.input(promptTitle, `Purpose: ${label}`, {
+        const promptTitle = zh
+          ? existing
+            ? `请输入 ${varName} 的新密钥（覆盖槽位 ${targetSlot}，当前用途：${existing.label}）`
+            : `请输入 ${varName} 的密钥（用途：${label}）`
+          : existing
+            ? `Enter new secret for ${varName} (overwriting Slot ${targetSlot}, current purpose: ${existing.label})`
+            : `Enter secret for ${varName} (purpose: ${label})`;
+        const entered = await ui.input(promptTitle, zh ? `用途：${label}` : `Purpose: ${label}`, {
           signal,
           secret: true,
         });

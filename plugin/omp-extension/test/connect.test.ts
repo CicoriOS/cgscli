@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, expect, test, vi } from "bun:test";
 import { createConnect, inheritedArgs, remoteStateFile, selfCommand, YIELD_NOTICE_MS, type UnitPort, type UnitStatus } from "../connect.ts";
 import { writeAccount } from "../account.ts";
+import { createBackgroundNotices } from "../background-notices.ts";
 
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true }); });
@@ -108,11 +109,11 @@ test("once set up, bare /connect only reports and /connect off keeps the passwor
   expect(u.notes.at(-1)).toContain("kept");
 });
 
-test("a daemon error becomes a plain message", async () => {
-  const c = createConnect({ agentDir: agentDir(), openUnit: async () => { throw new Error("daemon unreachable"); }, env: {} });
+test("a daemon error gives /connect an actionable message without rendering the raw error", async () => {
+  const c = createConnect({ agentDir: agentDir(), openUnit: async () => { throw new Error("internal socket path"); }, env: {} });
   const u = ui([]);
   await c.run("status", u.ctx);
-  expect(u.notes).toEqual(["daemon unreachable"]);
+  expect(u.notes).toEqual(["CGS Connect could not complete this command. Check the CGS logs."]);
 });
 
 test("without a login there is nothing to configure", async () => {
@@ -160,6 +161,31 @@ test("a terminal registers with the unit while remote access is off (ADR 0047)",
   expect(opened).toBe(1);
   expect(JSON.parse(lines[0]!)).toMatchObject({ type: "live_hello", cwd: "/test" });
   expect(unit.methods()).toEqual(["configure"]);
+});
+
+test("failed live registration warns in the TUI once until the live connection is restored", async () => {
+  const u = ui([]);
+  const logged = Promise.withResolvers<void>();
+  const notices = createBackgroundNotices(() => logged.resolve());
+  const unit = fakeUnit(status());
+  let failed = true;
+  let close!: (reason: string | null) => void;
+  unit.port.attach = async () => {
+    if (failed) throw new Error("internal socket path");
+    return { start(_data, onClose) { close = onClose; }, send() { return true; }, close() {} };
+  };
+  const c = createConnect({ agentDir: agentDir(), notices, openUnit: async () => unit.port, env: {} });
+  c.tuiAttach({ session: () => ({ cwd: "/test" }), attach: () => ({ receive() {}, close() {} }) }, u.ctx);
+  await logged.promise;
+  await c.resume();
+  expect(u.notes).toEqual(["CGS Connect could not register this terminal with the local service. Check /connect status."]);
+  failed = false;
+  await c.resume();
+  expect(u.notes).toHaveLength(1);
+  close("unexpected");
+  expect(u.notes.at(-1)).toContain("could not register");
+  expect(u.notes).toHaveLength(2);
+  c.stopTui();
 });
 
 test("sessions inherit the extension and overlay flags of this process", () => {
@@ -271,11 +297,7 @@ test("a refuse line says the session is open in the desktop, then closes the TUI
 
 test("a rejected TUI abort is reported and does not prevent shutdown on takeover", async () => {
   vi.useFakeTimers();
-  const logged = Promise.withResolvers<string>();
-  const log = vi.spyOn(process.stderr, "write").mockImplementation((message) => {
-    logged.resolve(String(message));
-    return true;
-  });
+  const logged = Promise.withResolvers<{ message: string; fields: unknown }>();
   try {
     const unit = fakeUnit(status());
     const read = Promise.withResolvers<(chunk: Uint8Array) => void>();
@@ -286,7 +308,8 @@ test("a rejected TUI abort is reported and does not prevent shutdown on takeover
       send() { return true; },
       close() {},
     });
-    const c = createConnect({ agentDir: agentDir(), openUnit: async () => unit.port, env: {} });
+    const notices = createBackgroundNotices((message, fields) => logged.resolve({ message, fields }));
+    const c = createConnect({ agentDir: agentDir(), openUnit: async () => unit.port, notices, env: {} });
     c.tuiAttach(
       { session: () => ({ cwd: "/test" }), attach: () => ({ receive() {}, close() {} }) },
       { ui: { notify() {} }, abort: () => abort.promise, shutdown },
@@ -295,9 +318,29 @@ test("a rejected TUI abort is reported and does not prevent shutdown on takeover
     vi.advanceTimersByTime(YIELD_NOTICE_MS);
     expect(shutdown).toHaveBeenCalledTimes(1);
     abort.reject(new Error("abort unwind failed"));
-    expect(await logged.promise).toBe("cgs: remote access: abort unwind failed\n");
+    expect(await logged.promise).toEqual({ message: "CGS: desktop takeover abort failed", fields: { kind: "unexpected" } });
   } finally {
-    log.mockRestore();
     vi.useRealTimers();
   }
+});
+
+test("stopTui closes the opened unit port so its daemon lease is released", async () => {
+  const unit = fakeUnit(status());
+  let closed = 0;
+  unit.port.close = () => { closed++; };
+  const started = Promise.withResolvers<void>();
+  unit.port.attach = async () => ({
+    start() { started.resolve(); },
+    send() { return true; },
+    close() {},
+  });
+  const c = createConnect({ agentDir: agentDir(), openUnit: async () => unit.port, env: {} });
+  c.tuiAttach(
+    { session: () => ({ cwd: "/test" }), attach: () => ({ receive() {}, close() {} }) },
+    { ui: { notify() {} }, abort() {}, shutdown() {} },
+  );
+  await started.promise;
+  c.stopTui();
+  await Promise.resolve();
+  expect(closed).toBe(1);
 });

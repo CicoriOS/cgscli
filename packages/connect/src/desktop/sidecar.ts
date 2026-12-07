@@ -11,6 +11,7 @@ import { applyDefaultLayout, resolveAgentDir } from "../agent-config.ts";
 import { remoteStateFile } from "../remote/daemon/store.ts";
 import { initialWarmWorkspace } from "../remote/host/store.ts";
 import { createCalls, errorCode, type CallHandlerFactory, type CallHandlers, type CallRegistry } from "./calls.ts";
+import type { DaemonIdentity } from "./daemon-control.ts";
 import { trafficFor } from "./traffic.ts";
 import { SIDECAR_PROTOCOL, type SidecarContext, type State, type TunnelPort, type UnitPort } from "./context.ts";
 
@@ -18,6 +19,7 @@ import { SIDECAR_PROTOCOL, type SidecarContext, type State, type TunnelPort, typ
 export const UNIT_KEY = "device";
 const RETRY_BASE_MS = 250;
 const RETRY_CAP_MS = 30_000;
+const TAKEOVER_CANCELLED = "daemon_takeover_cancelled";
 
 /** The part of omp's daemon client this process uses (`DaemonClient` in omp, structurally). */
 export interface DaemonClientLike {
@@ -28,11 +30,11 @@ export interface DaemonClientLike {
   close?(): void;
 }
 
-/** What P19 passes: omp's `daemonClient()` factory and the arguments after the module path. The rest lets tests drive
- * stdio directly. */
+/** P19's client factories and the arguments after the module path. The rest lets tests drive stdio directly. */
 export interface SidecarHost {
-  /** `daemonClient` from omp's client module: resolves the process-shared client (P19 passes the exported function). */
+  /** Legacy hosted clients only. Electron requires the guarded factory before it loads this module. */
   daemonClient: () => Promise<DaemonClientLike>;
+  desktopDaemonClient?: (confirm: (daemon: DaemonIdentity) => Promise<boolean>) => Promise<DaemonClientLike>;
   argv?: readonly string[];
   input?: AsyncIterable<string | Uint8Array>;
   output?: { write(text: string): unknown };
@@ -151,9 +153,12 @@ class Sidecar {
   #connecting: Promise<void> | null = null;
   #retrying = false;
   #shuttingDown = false;
+  readonly #rejectedTakeovers = new Set<string>();
+  #pendingTakeover: { id: string; key: string; resolve(accepted: boolean): void } | null = null;
 
   constructor(host: SidecarHost) {
-    this.#connectClient = host.daemonClient;
+    const guarded = host.desktopDaemonClient;
+    this.#connectClient = guarded ? () => guarded((daemon) => this.#confirmTakeover(daemon)) : host.daemonClient;
     this.#argv = host.argv ?? [];
     this.#env = host.env ?? process.env;
     this.#input = host.input ?? process.stdin;
@@ -177,12 +182,15 @@ class Sidecar {
     this.#write({ type: "hello", protocol: SIDECAR_PROTOCOL, cli: this.#state.cli });
     this.#registry = await createCalls(this.#context(), await optionalFactories());
     void this.#reconnect();
-    await this.#readInput();
-    await this.#shutdown();
+    try {
+      await this.#readInput();
+    } finally {
+      await this.#shutdown();
+    }
   }
 
   #write(message: object): void {
-    this.#output.write(`${JSON.stringify(message)}\n`);
+    if (!this.#shuttingDown) this.#output.write(`${JSON.stringify(message)}\n`);
   }
 
   #setState(next: State): void {
@@ -220,41 +228,71 @@ class Sidecar {
   async #readInput(): Promise<void> {
     const decoder = new TextDecoder();
     let rest = "";
+    // Calls and Mux frames stay serial, but either may wait for the modal. Read its answer (and shutdown)
+    // independently of that queue so neither the dialog nor teardown can deadlock behind a request.
+    let ordered = Promise.resolve();
     for await (const chunk of this.#input) {
       rest += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
       for (let i = rest.indexOf("\n"); i >= 0; i = rest.indexOf("\n")) {
         const line = rest.slice(0, i);
         rest = rest.slice(i + 1);
-        await this.#line(line);
-        if (this.#shuttingDown) return;
+        if (!line.trim()) continue;
+        let message: Record<string, unknown>;
+        try {
+          const parsed: unknown = JSON.parse(line);
+          if (!parsed || typeof parsed !== "object") continue;
+          message = parsed as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        if (message.type === "shutdown") {
+          this.#shuttingDown = true;
+          return;
+        }
+        if (message.type === "daemon-takeover-response") {
+          if (this.#pendingTakeover && message.id === this.#pendingTakeover.id && typeof message.accepted === "boolean") {
+            this.#finishTakeover(message.accepted);
+          }
+          continue;
+        }
+        const mux = typeof message.type === "string" && Object.hasOwn(MUX_MESSAGES, message.type);
+        if (message.type === "call" || mux) {
+          ordered = ordered.then(() => {
+            if (!this.#shuttingDown) return mux ? this.#sendMux(line) : this.#call(message);
+          });
+        }
       }
     }
   }
 
-  async #line(line: string): Promise<void> {
-    if (!line.trim()) return;
-    let message: Record<string, unknown>;
+  async #confirmTakeover(daemon: DaemonIdentity): Promise<boolean> {
+    if (this.#shuttingDown || this.#pendingTakeover) return false;
+    const key = JSON.stringify([daemon.pid, daemon.build, daemon.startedAt]);
+    if (this.#rejectedTakeovers.has(key)) return false;
+    const id = crypto.randomUUID();
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    this.#pendingTakeover = { id, key, resolve };
+    this.#write({ type: "daemon-takeover", id, daemon });
+    return promise;
+  }
+
+  #finishTakeover(accepted: boolean): void {
+    const pending = this.#pendingTakeover;
+    if (!pending) return;
+    this.#pendingTakeover = null;
+    if (!accepted) this.#rejectedTakeovers.add(pending.key);
+    pending.resolve(accepted);
+  }
+
+  async #sendMux(line: string): Promise<void> {
+    await this.#ensureConnected().catch(() => {});
+    if (this.#shuttingDown) return;
     try {
-      const parsed: unknown = JSON.parse(line);
-      if (!parsed || typeof parsed !== "object") return;
-      message = parsed as Record<string, unknown>;
+      // The local channel is one JSON message per line (local-channel.md section 3): split on the client side
+      // removed the terminator, and without it the unit's reader would keep the message buffered forever.
+      this.#tunnel?.send(`${line}\n`);
     } catch {
-      return;
-    }
-    if (message.type === "shutdown") {
-      this.#shuttingDown = true;
-      return;
-    }
-    if (message.type === "call") return this.#call(message);
-    if (typeof message.type === "string" && Object.hasOwn(MUX_MESSAGES, message.type)) {
-      await this.#ensureConnected().catch(() => {});
-      try {
-        // The local channel is one JSON message per line (local-channel.md section 3): split on the client side
-        // removed the terminator, and without it the unit's reader would keep the message buffered forever.
-        this.#tunnel?.send(`${line}\n`);
-      } catch {
-        // The tunnel is gone; the reconnect path brings a new one and the page reconnects its mux.
-      }
+      // The tunnel is gone; the reconnect path brings a new one and the page reconnects its mux.
     }
   }
 
@@ -278,7 +316,8 @@ class Sidecar {
   /** Runs the connect sequence; callers share one attempt (`#connecting`). */
   #ensureConnected(): Promise<void> {
     this.#connecting ??= this.#connect().catch((error: unknown) => {
-      this.#connecting = null;
+      // Calls arriving after Cancel must not restart the service. A new sidecar can ask again.
+      if (errorCode(error) !== TAKEOVER_CANCELLED) this.#connecting = null;
       throw error;
     });
     return this.#connecting;
@@ -286,7 +325,9 @@ class Sidecar {
 
   async #connect(): Promise<void> {
     const opened = await this.#openUnit();
+    if (this.#shuttingDown) return;
     await this.#configureUnit(opened.port);
+    if (this.#shuttingDown) return;
     const tunnel = await opened.port.attach(`local:${crypto.randomUUID()}`);
     if (this.#shuttingDown) {
       tunnel.close();
@@ -337,6 +378,7 @@ class Sidecar {
 
   async #doOpen(): Promise<OpenedUnit> {
     const client = await this.#daemon();
+    if (this.#shuttingDown) throw new Error("sidecar_shutting_down");
     const opened = await client.open({
       kind: "cgsconnect",
       scope: { kind: "global" },
@@ -413,6 +455,7 @@ class Sidecar {
         return;
       } catch (error) {
         this.#setState({ phase: "error", error: messageOf(error), protocol: SIDECAR_PROTOCOL, cli: this.#state.cli });
+        if (errorCode(error) === TAKEOVER_CANCELLED || this.#shuttingDown) return;
       }
       await sleep(this.#retryDelay(attempt));
     }
@@ -429,7 +472,7 @@ class Sidecar {
     if (release) await release(opened.lease).catch(() => {});
   }
 
-  /** omp's daemon client, resolved once (P19 hands over `daemonClient`, the function). */
+  /** Resolve the chosen P19 factory once per successful connection. */
   #daemon(): Promise<DaemonClientLike> {
     this.#client ??= this.#connectClient().catch((error: unknown) => {
       this.#client = null;
@@ -440,6 +483,7 @@ class Sidecar {
 
   async #shutdown(): Promise<void> {
     this.#shuttingDown = true;
+    this.#finishTakeover(false);
     const tunnel = this.#tunnel;
     this.#tunnel = null;
     tunnel?.close();
