@@ -41,7 +41,7 @@ function begin(turn: Turn): void {
   write({ type: "queue_update", steering: [], followUp: [] });
 }
 
-function settle(turn: Turn): void {
+function settle(turn: Turn, status?: "aborted" | "error"): void {
   if (active !== turn) return;
   active = undefined;
   if (!turn.acked) {
@@ -50,6 +50,7 @@ function settle(turn: Turn): void {
   }
   write({ type: "message_end", messageId: `m-${turn.id}` });
   write({ type: "agent_end", messages: [] });
+  if (status) write({ type: "prompt_result", id: turn.id, agentInvoked: true, status, sessionSettled: true });
   write({ type: "session_settled" });
 }
 
@@ -112,7 +113,7 @@ function handle(cmd: Cmd): void {
     case "finish":
       if (!active) return fail(cmd, "nothing to finish");
       if (active.text === "stream") write({ type: "tool_execution_end", toolCallId: "call-1", toolName: "bash", result: { content: [{ type: "text", text: "done" }] } });
-      settle(active);
+      settle(active, cmd.status === "aborted" || cmd.status === "error" ? cmd.status : undefined);
       return ok(cmd);
     case "ask":
       write({ type: "extension_ui_request", id: "ui-1", method: "confirm", title: "Confirm", message: "Proceed?" });

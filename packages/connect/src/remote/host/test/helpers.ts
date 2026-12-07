@@ -1,24 +1,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createHost, type Host, type HostOptions, type Who } from "../index.ts";
+import { createHost, type ChildStatus, type Host, type HostOptions, type Who } from "../index.ts";
 
+export type { ChildStatus } from "../index.ts";
 export type Frame = Record<string, any>;
-
-/** The ChildStatus fields the host returns from GET /api/children and POST /api/children. */
-export interface ChildStatus {
-  id: string;
-  cwd: string;
-  sessionPath?: string;
-  title?: string;
-  updatedAt: number;
-  ring: "idle" | "work" | "think" | "tool";
-  level: string;
-  unseen: boolean;
-  controller?: { kind: "desktop" | "remote" | "terminal"; name: string; mine?: boolean };
-  incognito?: boolean;
-  fresh?: true;
-}
 
 export const FAKE_OMP = path.join(import.meta.dir, "fixtures", "fake-omp.ts");
 export const DEVICE = "test-device";

@@ -14,7 +14,8 @@ import { createStore, SessionPathError, type Store } from "./store.ts";
 export type { Completion, SessionRow, Sessions, Store, Workspace } from "./store.ts";
 export { createStore } from "./store.ts";
 
-export type Ring = "idle" | "work" | "think" | "tool";
+type ActivityRing = "idle" | "work" | "think" | "tool";
+export type Ring = ActivityRing | "done";
 
 /** Who may write a conversation now (ADR 0047). A terminal holds one too, without a stream of ours. */
 export interface Controller {
@@ -31,6 +32,7 @@ export interface ChildStatus {
   sessionPath?: string;
   title?: string;
   updatedAt: number;
+  /** `done` is a settled, unseen completion, not a running child. */
   ring: Ring;
   level: string;
   unseen: boolean;
@@ -186,12 +188,15 @@ type Frame = {
   success?: boolean;
   error?: string;
   sessionSettled?: boolean;
+  status?: "completed" | "aborted" | "error";
+  agentInvoked?: boolean;
   resolved?: string;
   toolName?: string;
   toolCallId?: string;
   arguments?: Record<string, unknown>;
   html?: unknown;
   message?: { role?: string; content?: unknown } | string | null;
+  messages?: { role?: string; stopReason?: string }[];
   assistantMessageEvent?: { type?: string; partial?: { role?: string; content?: unknown } };
   data?: { model?: unknown; sessionFile?: string; sessionId?: string; thinkingLevel?: string; isStreaming?: boolean; isSettled?: boolean; cancelled?: boolean };
 };
@@ -205,7 +210,8 @@ interface Socket {
 }
 
 interface Child {
-  status: ChildStatus;
+  status: ChildStatus & { ring: ActivityRing };
+  failedTurn?: boolean;
   proc: Bun.Subprocess<"pipe", "pipe", "pipe">;
   sockets: Map<string, Socket>;
   dialogs: Map<string, Frame>;
@@ -315,7 +321,7 @@ function textOf(content: unknown): string {
 }
 
 /** The ring state a frame asks for while a prompt runs, if any. */
-function ringFor(f: Frame): Ring | undefined {
+function ringFor(f: Frame): ActivityRing | undefined {
   if (f.type === "tool_execution_start") return "tool";
   if (f.type === "tool_execution_end") return "work";
   if (f.type !== "message_update") return undefined;
@@ -442,8 +448,10 @@ export function createHost(opts: HostOptions): Host {
   function statusFor(child: Child, who?: Who): ChildStatus {
     const c = child.controller;
     const fresh = child.newSession && !child.everAttached && !child.wrote;
+    const { status } = child;
     return {
-      ...child.status,
+      ...status,
+      ring: status.ring === "idle" && status.unseen && !child.failedTurn ? "done" : status.ring,
       ...(fresh ? { fresh: true as const } : {}),
       controller: c ? { kind: c.kind, name: c.name, mine: !!who && c.key !== undefined && c.key === who.key } : undefined,
     };
@@ -582,11 +590,26 @@ export function createHost(opts: HostOptions): Host {
       if (ext.onChildFrame?.(handle, f)) return;
     }
     const s = child.status;
+    if (f.type === "agent_end") {
+      let stop: string | undefined;
+      const messages = f.messages ?? [];
+      for (let i = messages.length - 1; i >= 0; i--) {
+        if (messages[i]?.role === "assistant") {
+          stop = messages[i]?.stopReason;
+          break;
+        }
+      }
+      child.failedTurn = stop === "error" || stop === "aborted";
+    } else if (f.type === "prompt_result" && f.agentInvoked !== false && f.status) {
+      child.failedTurn = f.status !== "completed";
+    }
     if (f.type === "agent_start") {
+      child.failedTurn = false;
       s.ring = "work";
       s.unseen = false;
       s.updatedAt = Date.now();
     } else if (f.type === "session_settled" || (f.type === "prompt_result" && f.sessionSettled)) {
+      // `agent_end` can be followed by queued work. Only a settled session can show the completion marker.
       if (s.ring !== "idle") {
         s.unseen = child.sockets.size === 0;
         s.updatedAt = child.idleSince = Date.now();
@@ -930,6 +953,7 @@ export function createHost(opts: HostOptions): Host {
       // A desktop opening an existing conversation takes over its lifecycle: released shortly after it leaves (ADR 0047).
       if (who?.kind === "desktop") existing.desktop = true;
       existing.idleSince = Date.now();
+      existing.status.unseen = false;
       return statusFor(existing, who);
     }
     const pending = opening.get(sessionPath);

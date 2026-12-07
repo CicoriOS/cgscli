@@ -112,7 +112,7 @@ export class LiveRegistry {
     for (const entry of this.#entries.values()) {
       const h = entry.hello;
       if (!h) continue;
-      out.push({ id: LIVE_PREFIX + entry.id, cwd: h.cwd, sessionPath: h.sessionPath, title: h.title, updatedAt: h.updatedAt, ring: h.ring, level: h.level, unseen: h.unseen, controller: { kind: "terminal", name } });
+      out.push({ id: LIVE_PREFIX + entry.id, cwd: h.cwd, sessionPath: h.sessionPath, title: h.title, updatedAt: h.updatedAt, ring: h.ring === "idle" && h.unseen ? "done" : h.ring, level: h.level, unseen: h.unseen, controller: { kind: "terminal", name } });
     }
     return out;
   }
@@ -227,6 +227,7 @@ export class LiveRegistry {
       const socket = entry.socket;
       if (socket && !socket.ready) {
         socket.ready = true;
+        if (entry.hello) entry.hello.unseen = false;
         // Before the browser's first frame: under protocol v1 omp replaces a response over 1 MiB (a long session's
         // get_entries) with "RPC response exceeded the transport limit". Under v2 it arrives as chunks, joined below.
         const request = { type: "negotiate_protocol", id: LIVE_NEGOTIATE_ID, protocolVersion: 2 };
@@ -252,6 +253,7 @@ export class LiveRegistry {
         entry.tunnel.send(`${refuseLine(DESKTOP_NAME)}\n`);
         return;
       }
+      if (socket?.ready) hello.unseen = false;
       entry.hello = hello;
       if (hello.sessionPath !== undefined) this.#onRegistered?.(hello.sessionPath);
       return;

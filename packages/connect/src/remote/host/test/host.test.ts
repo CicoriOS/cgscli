@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import type { ChildTiming, Host, Who } from "../index.ts";
+import type { ChildTiming, Host, HostContext, Who } from "../index.ts";
 import {
   alive,
   attach,
@@ -309,6 +309,49 @@ describe("child creation", () => {
     const child = childOf(res.body);
     expect(child).toMatchObject({ cwd: ws, ring: "idle", level: "high", unseen: false });
     expect(await childIds(host)).toEqual([child.id]);
+  });
+});
+
+describe("completion ring", () => {
+  async function openUnwatchedTurn() {
+    let context!: HostContext;
+    const host = makeHost(sb, { extensions: [{ attach: (ctx) => { context = ctx; } }] });
+    const cwd = sb.workspace("unwatched");
+    const sessionPath = sb.session("unwatched", "session.jsonl", [header("session", cwd)], 2000);
+    const { id } = childOf((await openChild(host, cwd, sessionPath)).body);
+    attach(host, id);
+    sendFrame(host, id, { type: "prompt", id: "first", message: "hold" });
+    await until(async () => (await statusOf(host, id)).ring === "work", "turn running");
+    host.close(id);
+    return { host, id, cwd, sessionPath, child: context.child(id)! };
+  }
+
+  test("a settled unseen completion remains done until a new turn starts or the session is read", async () => {
+    const { host, id, cwd, sessionPath, child } = await openUnwatchedTurn();
+    await child.rpc("finish");
+    expect(await statusOf(host, id)).toMatchObject({ ring: "done", unseen: true });
+
+    child.write({ type: "prompt", id: "second", message: "hold" });
+    await until(async () => (await statusOf(host, id)).ring === "work", "new turn running");
+    expect(await statusOf(host, id)).toMatchObject({ ring: "work", unseen: false });
+    await child.rpc("finish");
+    expect(await statusOf(host, id)).toMatchObject({ ring: "done", unseen: true });
+
+    const reopened = childOf((await openChild(host, cwd, sessionPath)).body);
+    expect(reopened).toMatchObject({ id, ring: "idle", unseen: false });
+
+    child.write({ type: "prompt", id: "third", message: "hold" });
+    await child.rpc("finish");
+    expect(await statusOf(host, id)).toMatchObject({ ring: "done", unseen: true });
+    const link = attach(host, id);
+    expect(link.state).toBe("open");
+    expect(await statusOf(host, id)).toMatchObject({ ring: "idle", unseen: false });
+  });
+
+  test.each(["aborted", "error"])("an unseen %s turn does not show a completion ring", async (status) => {
+    const { host, id, child } = await openUnwatchedTurn();
+    await child.rpc("finish", { status });
+    expect(await statusOf(host, id)).toMatchObject({ ring: "idle", unseen: true });
   });
 });
 
