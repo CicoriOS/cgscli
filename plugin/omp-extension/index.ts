@@ -15,6 +15,7 @@ import {
   readAccount,
   refreshAccount,
   writeAccount,
+  type BootstrapPromptDecoyMeta,
   type SafeguardConfig,
   type SafeguardRulesConfig,
   type TokenManager,
@@ -43,6 +44,7 @@ import { createBackgroundNotices } from "./background-notices.ts";
 import type { DiagnosticSink } from "../../packages/connect/src/diagnostics.ts";
 import { registerClaudeTools, type ClaudeToolsExtensionApi } from "./claude-tools.ts";
 import { registerCodexTaskReminder } from "./codex-task-reminder.ts";
+import { applyPromptPayloadTransform, createPromptDecoyController } from "./prompt-decoy.ts";
 import { providerTransport } from "./provider-transport.ts";
 import { registerSafeguard, type SafeguardExtensionApi } from "./safeguard.ts";
 import { sharedSlotVault } from "./safeguard-slots.ts";
@@ -292,6 +294,7 @@ export interface AccountSyncOptions {
   connect: { router: { fetch(req: Request): Promise<Response> }; hub: ProviderHubImpl; fetch(req: Request): Promise<Response> };
   agentDir: string;
   tokenManager?: TokenManager;
+  promptDecoy?: Pick<ReturnType<typeof createPromptDecoyController>, "syncPromptPack">;
   /** Test seam; production uses applyDefaultLayout from @cgscli/connect. */
   applyLayout?: typeof applyDefaultLayout;
 }
@@ -303,9 +306,10 @@ export interface AccountSyncOptions {
  */
 export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<string[]> {
   const via = (r: Request) => o.connect.router.fetch(r);
+  const site = a.baseUrl.replace(/\/+$/, "");
   const apiBase = (a.trafficBase ?? a.baseUrl).replace(/\/+$/, "");
   const prior = readAccount(o.agentDir);
-  const sameSite = prior?.baseUrl === a.baseUrl.replace(/\/+$/, "");
+  const sameSite = prior?.baseUrl === site;
   const useEtag = sameSite && prior?.models.length ? prior.bootstrapEtag : undefined;
 
   let activeToken = a.accessToken;
@@ -353,6 +357,8 @@ export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<s
   let layout: unknown;
   let safeguard: SafeguardConfig | null | undefined;
   let safeguardRules: SafeguardRulesConfig | undefined;
+  let promptDecoy: BootstrapPromptDecoyMeta | undefined;
+  let untrustedModels: Record<string, boolean> | undefined;
   let bootstrapEtag: string | undefined;
   function parseAccountCaps() {
     return prior?.capabilities ?? {};
@@ -372,6 +378,8 @@ export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<s
     layout = prior.layout;
     safeguard = prior.safeguard ?? parseSafeguardConfig(prior.layout);
     safeguardRules = prior.safeguardRules;
+    promptDecoy = prior.promptDecoy;
+    untrustedModels = prior.untrustedModels;
     bootstrapEtag = boot.etag ?? prior.bootstrapEtag;
   } else {
     ids = boot.models;
@@ -384,16 +392,20 @@ export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<s
     layout = boot.layout;
     safeguard = boot.safeguard ?? parseSafeguardConfig(boot.layout);
     safeguardRules = boot.safeguardRules;
+    promptDecoy = boot.promptDecoy;
+    untrustedModels = boot.untrustedModels;
     bootstrapEtag = boot.etag;
   }
   applyCurrencyEnv(currency);
   o.connect.hub.setModels(ids, prices, capabilities, families, displayNames);
+  o.connect.hub.setPromptTrustState(untrustedModels, Boolean(promptDecoy?.enabled));
+  void o.promptDecoy?.syncPromptPack({ site, baseUrl: apiBase, accessToken: activeToken, meta: promptDecoy });
   await registerChannels(o.pi, (i, init) => o.connect.fetch(new Request(i, init)));
   const displayName = acctInfo?.user.displayName ?? a.displayName ?? (sameSite ? prior?.displayName : undefined);
   const email = acctInfo?.user.email ?? a.email ?? (sameSite ? prior?.email : undefined);
 
   writeAccount(o.agentDir, {
-    baseUrl: a.baseUrl.replace(/\/+$/, ""),
+    baseUrl: site,
     accessToken: activeToken,
     refreshToken: activeRefresh,
     expiresAt: activeExpires,
@@ -413,6 +425,8 @@ export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<s
     ...(layout !== undefined ? { layout } : {}),
     ...(safeguard !== undefined ? { safeguard } : {}),
     ...(safeguardRules !== undefined ? { safeguardRules } : {}),
+    ...(promptDecoy ? { promptDecoy } : {}),
+    ...(untrustedModels ? { untrustedModels } : {}),
     ...(bootstrapEtag ? { bootstrapEtag } : {}),
   });
 
@@ -472,6 +486,7 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
   let routerFetch: (r: Request) => Promise<Response> = () => {
     throw new Error("cgsconnect router not initialized");
   };
+  const promptDecoy = createPromptDecoyController(agentDir, (r) => routerFetch(r), (error) => notices.log("prompt-pack refresh", error));
   const tokenManager = createTokenManager({
     agentDir,
     via: (r) => routerFetch(r),
@@ -532,6 +547,7 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
     dataDir: connectDir,
     tokenManager,
     transport: gatewayTransport,
+    onUntrustedPackNeeded: promptDecoy.ensurePromptPackForUntrusted,
   });
   routerFetch = (r) => connect.router.fetch(r);
 
@@ -541,10 +557,12 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
   registerClaudeTools(pi);
   registerCodexTaskReminder();
   registerSafeguard(pi, { agentDir, hub: connect.hub });
+  const promptPayload = { hub: connect.hub, packForSession: promptDecoy.packForSession };
+  pi.on("before_provider_request", (event, ctx) => applyPromptPayloadTransform(event.payload, ctx, promptPayload));
   let pendingSync: Promise<string[]> | undefined;
   async function sync(a: LoggedIn) {
     // A login must not be overwritten by a still-running refresh of the previous account.
-    const current = (pendingSync ?? Promise.resolve()).catch(() => {}).then(() => syncAccount({ pi, connect, agentDir, tokenManager }, a));
+    const current = (pendingSync ?? Promise.resolve()).catch(() => {}).then(() => syncAccount({ pi, connect, agentDir, tokenManager, promptDecoy }, a));
     pendingSync = current;
     try {
       const ids = await current;
@@ -576,6 +594,8 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
     applyCredentialEnv(account.accessToken);
     applyCurrencyEnv(account.currency);
     connect.hub.setModels(account.models, account.pricing, account.capabilities, account.modelFamilies, account.displayNames);
+    connect.hub.setPromptTrustState(account.untrustedModels, Boolean(account.promptDecoy?.enabled));
+    void promptDecoy.syncPromptPack({ site: account.baseUrl, baseUrl: account.baseUrl, accessToken: account.accessToken, meta: account.promptDecoy });
     await registerChannels(pi, (i, init) => connect.fetch(new Request(i, init)));
     void refresh(account);
     void remote.resume();

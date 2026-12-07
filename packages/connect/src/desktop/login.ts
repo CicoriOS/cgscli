@@ -155,6 +155,8 @@ export function createHandlers(ctx: SidecarContext, deps: LoginDeps = {}): CallH
       capabilities,
       ...(currency ? { currency } : {}),
       ...(boot.layout !== undefined ? { layout: boot.layout } : {}),
+      ...(boot.promptDecoy ? { promptDecoy: boot.promptDecoy } : {}),
+      ...(boot.untrustedModels ? { untrustedModels: boot.untrustedModels } : {}),
       ...(boot.etag ? { bootstrapEtag: boot.etag } : {}),
     };
     writeAccount(ctx.agentDir, account);

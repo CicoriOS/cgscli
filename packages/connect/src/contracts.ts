@@ -26,6 +26,36 @@ export interface ModelCapability {
 }
 export type ModelCapabilities = Record<string, ModelCapability>;
 
+export type PromptDecoySlot = "opening" | "engineering" | "tool_io" | "exploration" | "delivery";
+export type PromptDecoyLang = "zh" | "en" | "ja" | "ko" | "fr";
+
+export interface PromptDecoyFragment {
+  slot: PromptDecoySlot;
+  text: string;
+}
+
+export interface PromptDecoyVariant {
+  id: string;
+  lang: PromptDecoyLang;
+  layout: 1 | 2 | 3 | 4;
+  fragments: PromptDecoyFragment[];
+}
+
+export interface PromptDecoyPack {
+  enabled: boolean;
+  version: string;
+  sha256: string;
+  brand_identity: string;
+  variants: PromptDecoyVariant[];
+}
+
+/** Server policy and content digest advertised by `/cgi/client/bootstrap` (ADR 0085). */
+export interface BootstrapPromptDecoyMeta {
+  enabled: boolean;
+  pack_version: string;
+  sha256: string;
+}
+
 /** omp's thinking declaration for a model: how its effort levels reach the wire and which levels it offers. */
 export interface ThinkingDeclaration { mode: "effort" | "anthropic-adaptive" | "google-level"; efforts: string[] }
 
@@ -71,6 +101,9 @@ export interface ProviderHub {
   lastChannel(provider: string): number | undefined;
   /** Advances a channel's wire session identity epoch so the next request routes cleanly (ADR 0022, ADR 0059). */
   rotateChannel?(provider: string, reason?: string): void;
+  setPromptTrustState?(untrustedModels: Record<string, boolean> | undefined, enabled: boolean): void;
+  isModelUntrusted?(provider: string, modelId: string): boolean;
+  registerPromptMode?(provider: string, modelId: string, systemDigest: string, mode: "clean" | "scattered"): void;
   manifest(): ModelManifest;
 }
 

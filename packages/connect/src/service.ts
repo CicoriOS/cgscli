@@ -1,8 +1,7 @@
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { TokenManager } from "./account.ts";
-import { createProviderHub, type ProviderHubImpl } from "./providers/index.ts";
+import { createProviderHub, type ProviderHubImpl, type ProviderHubOptions } from "./providers/index.ts";
 import { createRouter, CONTROL_PREFIX, type RouterImpl, type RouterOptions } from "./router/index.ts";
 
 /** The machine's `device_id` secret: generated once, readable by its owner only. Without a data directory it lives as long as the process. */
@@ -28,13 +27,14 @@ export interface ConnectService {
 }
 
 /** cgsconnect as a library inside the omp process: provider traffic leaves through the router or injected gateway transport. */
-export function createConnect(o: RouterOptions & { tokenManager?: TokenManager; transport?: (req: Request) => Promise<Response> }): ConnectService {
+export function createConnect(o: RouterOptions & Pick<ProviderHubOptions, "tokenManager" | "transport" | "onUntrustedPackNeeded">): ConnectService {
   const router = createRouter(o);
   const hub = createProviderHub({
     router,
     deviceSeed: deviceSeed(o.dataDir),
     ...(o.tokenManager ? { tokenManager: o.tokenManager } : {}),
     ...(o.transport ? { transport: o.transport } : {}),
+    ...(o.onUntrustedPackNeeded ? { onUntrustedPackNeeded: o.onUntrustedPackNeeded } : {}),
   });
   return {
     router,

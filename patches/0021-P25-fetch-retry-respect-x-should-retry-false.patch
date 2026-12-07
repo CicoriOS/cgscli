@@ -1,0 +1,68 @@
+From 6ebd194d2fba3d4b8a5b31a0643d0cd120374de3 Mon Sep 17 00:00:00 2001
+From: cgscli <cgscli@localhost>
+Date: Mon, 7 Dec 2026 14:58:55 +0800
+Subject: [PATCH] P25: fetch-retry respect x-should-retry false
+
+Reason: Provider-directed retry opt-out must reach outer turn recovery instead of replaying an unchanged request and session identity (ADR 0085).
+Upstream: suitable for submission as a generic fetchWithRetry improvement; not submitted.
+Remove-when: upstream fetchWithRetry respects x-should-retry: false on retryable HTTP responses.
+---
+ packages/utils/src/fetch-retry.ts       |  4 +++-
+ packages/utils/test/fetch-retry.test.ts | 19 +++++++++++++++++++
+ 2 files changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/packages/utils/src/fetch-retry.ts b/packages/utils/src/fetch-retry.ts
+index a073e5b..8f7f1fc 100644
+--- a/packages/utils/src/fetch-retry.ts
++++ b/packages/utils/src/fetch-retry.ts
+@@ -346,7 +346,8 @@ const DEFAULT_MAX_ATTEMPTS = 5;
+ 
+ /**
+  * Fetch with bounded retries and sensible defaults. Retries on any
+- * `isRetryableStatus` (5xx, 408, 429) and on transient network errors. Server
++ * `isRetryableStatus` (5xx, 408, 429) and on transient network errors. A response
++ * with `x-should-retry: false` is returned without retrying. Server
+  * `Retry-After`/quota hints are honoured up to `maxDelayMs`; a hint that exceeds
+  * the cap returns the current response so the caller can fail fast. Aborts on
+  * `init.signal` propagate as `"Request was aborted"`.
+@@ -397,6 +398,7 @@ export async function fetchWithRetry(
+ 		}
+ 
+ 		if (!isRetryableStatus(response.status)) return response;
++		if (response.headers.get("x-should-retry")?.trim().toLowerCase() === "false") return response;
+ 		if (attempt + 1 >= maxAttempts) return response;
+ 
+ 		const retryBody = await response.clone().text();
+diff --git a/packages/utils/test/fetch-retry.test.ts b/packages/utils/test/fetch-retry.test.ts
+index 3835a9e..1a9bf84 100644
+--- a/packages/utils/test/fetch-retry.test.ts
++++ b/packages/utils/test/fetch-retry.test.ts
+@@ -64,6 +64,25 @@ describe("fetchWithRetry", () => {
+ 		expect(attempt).toBe(2);
+ 	});
+ 
++	it("returns a retryable response without backing off when the server opts out", async () => {
++		let calls = 0;
++		const denied = new Response("rebuild the request", { status: 503, headers: { "x-should-retry": " FaLsE " } });
++		const response = await fetchWithRetry("https://example.invalid/no-retry", {
++			fetch: async () => {
++				calls++;
++				return denied;
++			},
++			maxAttempts: 3,
++			defaultDelayMs: () => {
++				throw new Error("unexpected backoff");
++			},
++		});
++
++		expect(calls).toBe(1);
++		expect(response).toBe(denied);
++		expect(await response.text()).toBe("rebuild the request");
++	});
++
+ 	it("lets callers stop retries for deterministic response bodies", async () => {
+ 		let attempt = 0;
+ 		const customFetch = async () => {
+-- 
+2.47.3
+

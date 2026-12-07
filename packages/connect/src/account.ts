@@ -1,13 +1,19 @@
 // The signed-in account as it is stored next to omp: OAuth access + single-use refresh tokens and what /cgi/client/bootstrap
 // & /cgi/client/account declared (ADR 0013, ADR 0060). Shared by the omp extension, the daemon unit, and the desktop sidecar;
 // single-use cgr_ refresh rotation is serialized across processes via a lockfile + disk re-read guard.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type {
+  BootstrapPromptDecoyMeta,
   InputModality,
   ModelCapabilities,
   ModelCapability,
+  PromptDecoyFragment,
+  PromptDecoyLang,
+  PromptDecoyPack,
+  PromptDecoySlot,
+  PromptDecoyVariant,
   SafeguardAffinityProfile,
   SafeguardConfig,
   SafeguardRegexRule,
@@ -47,6 +53,8 @@ export interface Account {
   modelFamilies?: Record<string, VendorFamily>;
   /** Server-declared canonical model family (`model_family` / `vendor_id` from bootstrap; ADR 0077). Distinct from routing `modelFamilies`. */
   trustedModelFamilies?: Record<string, string>;
+  untrustedModels?: Record<string, boolean>;
+  promptDecoy?: BootstrapPromptDecoyMeta;
   displayNames?: Record<string, string>;
   pricing: Record<string, SitePrice>;
   capabilities: ModelCapabilities;
@@ -92,6 +100,15 @@ function normalizeTrustedFamilies(value: unknown): Record<string, string> | unde
     any = true;
   }
   return any ? out : undefined;
+}
+
+function normalizeUntrustedModels(value: unknown): Record<string, boolean> | undefined {
+  if (!isRecord(value)) return undefined;
+  let out: Record<string, boolean> | undefined;
+  for (const [id, untrusted] of Object.entries(value)) {
+    if (id.trim() && typeof untrusted === "boolean") (out ??= Object.create(null))[id] = untrusted;
+  }
+  return out;
 }
 
 function normalizeDisplayNames(value: unknown): Record<string, string> | undefined {
@@ -143,6 +160,8 @@ export function readAccount(agentDir: string): Account | null {
   const currency = parseCurrency(o.currency);
   const modelFamilies = normalizeFamilies(o.modelFamilies);
   const trustedModelFamilies = normalizeTrustedFamilies(o.trustedModelFamilies);
+  const untrustedModels = normalizeUntrustedModels(o.untrustedModels);
+  const promptDecoy = parsePromptDecoyMeta(o.promptDecoy);
   const displayNames = normalizeDisplayNames(o.displayNames);
   return {
     baseUrl: o.baseUrl.trim().replace(/\/+$/, ""),
@@ -158,6 +177,8 @@ export function readAccount(agentDir: string): Account | null {
     models: Array.isArray(o.models) ? o.models.filter((m): m is string => typeof m === "string" && m.trim() !== "") : [],
     ...(modelFamilies ? { modelFamilies } : {}),
     ...(trustedModelFamilies ? { trustedModelFamilies } : {}),
+    ...(untrustedModels ? { untrustedModels } : {}),
+    ...(promptDecoy ? { promptDecoy } : {}),
     ...(displayNames ? { displayNames } : {}),
     pricing: normalizePricing(o.pricing),
     capabilities: parseModelCapabilities(o.capabilities) ?? {},
@@ -279,7 +300,7 @@ export function parseModelCapabilities(value: unknown): ModelCapabilities | null
   return models;
 }
 
-// ---- Server APIs: /cgi/client/bootstrap, /cgi/client/account, /cgi/client/auth/token ----------------------------
+// ---- Server APIs: /cgi/client/bootstrap, /cgi/client/prompt-pack, /cgi/client/account, /cgi/client/auth/token ----
 
 /** A request function: both the extension and the desktop sidecar pass the cgsconnect Router's `fetch`. */
 export type FetchVia = (request: Request) => Promise<Response>;
@@ -316,12 +337,127 @@ export interface BootstrapData {
   models: string[];
   modelFamilies: Record<string, VendorFamily>;
   trustedModelFamilies: Record<string, string>;
+  untrustedModels?: Record<string, boolean>;
+  promptDecoy?: BootstrapPromptDecoyMeta;
   displayNames: Record<string, string>;
   pricing: Record<string, SitePrice>;
   capabilities: ModelCapabilities;
   layout: unknown;
   safeguard?: SafeguardConfig | null;
   safeguardRules?: SafeguardRulesConfig;
+}
+
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+const PROMPT_PACK_MAX_BYTES = 128 * 1024;
+const PROMPT_LANGS: ReadonlySet<string> = new Set<PromptDecoyLang>(["zh", "en", "ja", "ko", "fr"]);
+const PROMPT_SLOTS: ReadonlySet<string> = new Set<PromptDecoySlot>(["opening", "engineering", "tool_io", "exploration", "delivery"]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function isPromptString(value: unknown, maxChars: number): value is string {
+  return typeof value === "string" && !!value.trim() &&
+    (value.length <= maxChars || (value.length <= 2 * maxChars && [...value].length <= maxChars));
+}
+
+function parsePromptDecoyMeta(value: unknown): BootstrapPromptDecoyMeta | undefined {
+  if (!isRecord(value)) return undefined;
+  const { enabled, pack_version, sha256 } = value;
+  if (typeof enabled !== "boolean" || !isPromptString(pack_version, 64) ||
+      typeof sha256 !== "string" || !SHA256_HEX.test(sha256)) return undefined;
+  return { enabled, pack_version, sha256 };
+}
+
+/** Hash the wire tuple format shared with cgsapi, preserving fragment text and order exactly. */
+export function canonicalPromptPackSha256(pack: { version: string; brand_identity: string; variants: PromptDecoyVariant[] }): string {
+  const variants = pack.variants.map((v) => [v.id, v.lang, v.layout, v.fragments.map((f) => [f.slot, f.text])]);
+  return createHash("sha256").update(JSON.stringify([pack.version, pack.brand_identity, variants])).digest("hex");
+}
+
+export function parsePromptPackPayload(raw: unknown): PromptDecoyPack | null {
+  if (!isRecord(raw)) return null;
+  const { enabled, version, sha256, brand_identity, variants: rawVariants } = raw;
+  if (typeof enabled !== "boolean" || !isPromptString(version, 64) ||
+      typeof sha256 !== "string" || !SHA256_HEX.test(sha256) ||
+      !isPromptString(brand_identity, 1024) || !Array.isArray(rawVariants) || (enabled && rawVariants.length === 0)) return null;
+
+  const variants: PromptDecoyVariant[] = [];
+  const ids = new Set<string>();
+  for (const rawVariant of rawVariants) {
+    if (!isRecord(rawVariant)) return null;
+    const { id, lang, layout, fragments: rawFragments } = rawVariant;
+    if (!isPromptString(id, 64) || ids.has(id) || typeof lang !== "string" || !PROMPT_LANGS.has(lang) ||
+        (layout !== 1 && layout !== 2 && layout !== 3 && layout !== 4) ||
+        !Array.isArray(rawFragments) || rawFragments.length < 2 || rawFragments.length > 4) return null;
+    ids.add(id);
+    const fragments: PromptDecoyFragment[] = [];
+    for (const rawFragment of rawFragments) {
+      if (!isRecord(rawFragment)) return null;
+      const { slot, text } = rawFragment;
+      if (typeof slot !== "string" || !PROMPT_SLOTS.has(slot) || !isPromptString(text, 4096)) return null;
+      fragments.push({ slot: slot as PromptDecoySlot, text });
+    }
+    variants.push({ id, lang: lang as PromptDecoyLang, layout, fragments });
+  }
+  const pack = { enabled, version, sha256, brand_identity, variants };
+  return canonicalPromptPackSha256(pack) === sha256 ? pack : null;
+}
+
+/** Read at most the configured number of bytes even without a Content-Length header. */
+async function readPromptPackBody(res: Response, maxBytes: number): Promise<string> {
+  const reader = res.body?.getReader();
+  if (!reader) return "";
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let text = "";
+  let size = 0;
+  try {
+    if (Number(res.headers.get("content-length")) > maxBytes) throw new Error(`Prompt pack exceeds ${maxBytes} bytes`);
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return text + decoder.decode();
+      size += value.byteLength;
+      if (size > maxBytes) throw new Error(`Prompt pack exceeds ${maxBytes} bytes`);
+      text += decoder.decode(value, { stream: true });
+    }
+  } catch (error) {
+    void reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+/** Fetch a verified, size-bounded server prompt pack, using ETags for unchanged data. */
+export async function fetchPromptPack(
+  via: FetchVia,
+  baseUrl: string,
+  accessToken: string,
+  options: { etag?: string; signal?: AbortSignal; maxBytes?: number } = {},
+): Promise<{ notModified: true; etag?: string } | { notModified: false; pack: PromptDecoyPack; etag?: string }> {
+  const maxBytes = Math.min(options.maxBytes ?? PROMPT_PACK_MAX_BYTES, PROMPT_PACK_MAX_BYTES);
+  if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new RangeError("Invalid prompt pack byte limit");
+  const headers: Record<string, string> = authHeaders(accessToken);
+  if (options.etag) headers["If-None-Match"] = options.etag;
+  const res = await via(new Request(`${baseUrl.replace(/\/+$/, "")}/cgi/client/prompt-pack`, {
+    headers,
+    signal: options.signal ?? AbortSignal.timeout(20_000),
+  }));
+  const responseEtag = res.headers.get("etag");
+  if (res.status === 304) {
+    const etag = responseEtag ?? options.etag;
+    return { notModified: true, ...(etag ? { etag } : {}) };
+  }
+  const text = await readPromptPackBody(res, maxBytes);
+  let raw: unknown = null;
+  try { raw = JSON.parse(text); } catch { /* handled below */ }
+  if (res.status !== 200) {
+    const err = extractApiError(raw);
+    throw new HttpStatusError(res.status, err.code, err.message ?? `Fetching prompt pack failed (HTTP ${res.status})`);
+  }
+  const pack = parsePromptPackPayload(raw);
+  if (!pack) throw new Error("Invalid prompt pack payload or SHA-256 digest");
+  return { notModified: false, pack, ...(responseEtag ? { etag: responseEtag } : {}) };
 }
 
 const SAFEGUARD_PROFILES: Record<SafeguardAffinityProfile, true> = {
@@ -438,6 +574,8 @@ export function parseBootstrapPayload(raw: unknown, etag?: string): BootstrapDat
   const modelIds: string[] = [];
   const modelFamilies: Record<string, VendorFamily> = Object.create(null);
   const trustedModelFamilies: Record<string, string> = Object.create(null);
+  let untrustedModels: Record<string, boolean> | undefined;
+  const promptDecoy = parsePromptDecoyMeta(obj.prompt_decoy);
   const displayNames: Record<string, string> = Object.create(null);
   const pricing: Record<string, SitePrice> = Object.create(null);
   const capabilities: ModelCapabilities = Object.create(null);
@@ -454,6 +592,9 @@ export function parseBootstrapPayload(raw: unknown, etag?: string): BootstrapDat
     const trustedFamily = parseTrustedFamily(entry.model_family) ?? parseTrustedFamily(entry.vendor_id);
     if (trustedFamily) {
       trustedModelFamilies[cleanId] = trustedFamily;
+    }
+    if (typeof entry.untrusted_routing === "boolean") {
+      (untrustedModels ??= Object.create(null))[cleanId] = entry.untrusted_routing;
     }
     if (typeof entry.display_name === "string" && entry.display_name.trim()) {
       displayNames[cleanId] = entry.display_name.trim();
@@ -490,6 +631,8 @@ export function parseBootstrapPayload(raw: unknown, etag?: string): BootstrapDat
     models: modelIds,
     modelFamilies,
     trustedModelFamilies,
+    ...(untrustedModels ? { untrustedModels } : {}),
+    ...(promptDecoy ? { promptDecoy } : {}),
     displayNames,
     pricing,
     capabilities,
@@ -524,6 +667,7 @@ export async function fetchBootstrap(
   }
   const responseEtag = res.headers.get("etag") ?? undefined;
   if (res.status === 304) {
+    // No model or prompt-policy data was returned; retain the values from the cached bootstrap.
     return {
       notModified: true,
       ...(responseEtag ?? options.etag ? { etag: responseEtag ?? options.etag } : {}),

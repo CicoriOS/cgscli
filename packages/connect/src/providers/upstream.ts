@@ -14,6 +14,7 @@ export interface Upstream {
   limited: boolean;
   rotate: boolean;
   refresh: boolean;
+  untrusted?: boolean;
   reason: string;
 }
 
@@ -41,14 +42,16 @@ export function parseUpstream(h: string | null): Upstream | null {
     limited: flag("limited"),
     rotate: flag("rotate"),
     refresh: flag("refresh"),
+    ...(kv.has("untrusted") ? { untrusted: flag("untrusted") } : {}),
     reason: kv.get("reason") ?? "none",
   };
 }
 
 /**
  * NewAPI gave up on the account that served a request (`rotate=1`) and the request failed. Answer with the provider's
- * own transient error instead, so omp's ordinary retry sends it again, now under the new session identity
- * (ADR 0022). Deliberately not a usage limit: omp would block its only credential. A success is never touched.
+ * own transient error instead, so omp can recover under the new session identity (ADR 0022). On a trust switch,
+ * the gateway's `x-should-retry: false` tells omp to rebuild the turn rather than retry the same HTTP body (ADR 0085).
+ * Deliberately not a usage limit: omp would block its only credential. A success is never touched.
  */
 export function transientFailure(provider: Channel, status: number, original: string, u: Upstream): { status: number; body: string } | null {
   if (!u.rotate || status < 400) return null;

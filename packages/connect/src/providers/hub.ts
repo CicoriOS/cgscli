@@ -21,9 +21,14 @@ export interface ProviderHubOptions {
   tokenManager?: TokenManager;
   /** Optional inference transport override (e.g. daemon `/cgi/gateway/ws` MUX); defaults to `router.fetch`. */
   transport?: (req: Request) => Promise<Response>;
+  /** Refresh the local prompt pack after the gateway blocks a clean request to an untrusted upstream. */
+  onUntrustedPackNeeded?: (provider: string, modelId: string) => Promise<void>;
 }
 
 export interface ProviderHubImpl extends ProviderHub {
+  setPromptTrustState: NonNullable<ProviderHub["setPromptTrustState"]>;
+  isModelUntrusted: NonNullable<ProviderHub["isModelUntrusted"]>;
+  registerPromptMode: NonNullable<ProviderHub["registerPromptMode"]>;
   setModels(
     ids: string[],
     pricing?: Record<string, SitePrice>,
@@ -36,6 +41,97 @@ export interface ProviderHubImpl extends ProviderHub {
 }
 
 const HOP = ["connection", "keep-alive", "transfer-encoding", "content-length", "content-encoding"];
+const PROMPT_MODE_HEADER = "x-cgs-prompt-mode";
+const MAX_PROMPT_MODES = 512;
+const BODY_DECODER = new TextDecoder();
+type PromptMode = "clean" | "scattered";
+type SystemTextContainer = { target: Record<string, unknown>; key: string; text: string };
+
+export function promptSystemDigest(systemText: string): string {
+  return createHash("sha256").update(systemText).digest("hex");
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+/** The extension mutates the same protocol text that the hub inspects after serialization. */
+export function systemTextContainer(
+  channel: Channel,
+  body: unknown,
+  matches?: (text: string) => boolean,
+): SystemTextContainer | undefined {
+  const payload = asRecord(body);
+  if (!payload) return;
+  const candidate = (target: Record<string, unknown> | undefined, key: string): SystemTextContainer | undefined => {
+    const text = target?.[key];
+    if (target && typeof text === "string" && text && (!matches || matches(text))) return { target, key, text };
+  };
+
+  switch (channel) {
+    case "cgs-claude": {
+      if (!Array.isArray(payload.system)) return candidate(payload, "system");
+      let fallback: SystemTextContainer | undefined;
+      for (const entry of payload.system) {
+        const block = asRecord(entry);
+        const text = block?.text;
+        if (typeof text !== "string") continue;
+        const start = text.trimStart();
+        if (start.startsWith("<project-context>")) break;
+        if (start.startsWith("x-anthropic-billing-header:") || start.startsWith("You are Claude Code, Anthropic's official CLI for Claude.")) continue;
+        const match = candidate(block, "text");
+        if (!match) continue;
+        if (matches || start.startsWith("You are omp's trusted coding assistant.") ||
+            start.startsWith("You are CGS (Cicori Good Service)'s trusted coding assistant.")) return match;
+        fallback ??= match;
+      }
+      return fallback;
+    }
+    case "cgs-codex":
+    case "cgs-openai": {
+      const instructions = candidate(payload, "instructions");
+      if (instructions) return instructions;
+      for (const list of [payload.input, payload.messages]) {
+        if (!Array.isArray(list)) continue;
+        for (const entry of list) {
+          const message = asRecord(entry);
+          if (!message || (message.role !== "system" && message.role !== "developer")) continue;
+          const match = candidate(message, "content");
+          if (match) return match;
+          if (!Array.isArray(message.content)) continue;
+          for (const item of message.content) {
+            const part = asRecord(item);
+            if (part?.type !== "input_text" && part?.type !== "text") continue;
+            const text = candidate(part, "text");
+            if (text) return text;
+          }
+        }
+      }
+      return;
+    }
+    case "cgs-antigravity": {
+      const instruction = asRecord(asRecord(payload.request)?.systemInstruction) ?? asRecord(payload.systemInstruction);
+      const parts = instruction?.parts;
+      return Array.isArray(parts) ? candidate(asRecord(parts[0]), "text") : undefined;
+    }
+  }
+}
+
+export function extractSystemTextFromBody(channel: Channel, body: unknown): string | undefined {
+  return systemTextContainer(channel, body)?.text;
+}
+
+function parseBody(text: string): Record<string, unknown> | undefined {
+  try { return asRecord(JSON.parse(text)); } catch { return undefined; }
+}
+
+function requestModel(rest: string, parsed: Record<string, unknown> | undefined): string | undefined {
+  if (typeof parsed?.model === "string" && parsed.model) return parsed.model;
+  const model = /^\/v1beta\/models\/([^/:]+):[^/]+$/.exec(rest)?.[1];
+  if (model) {
+    try { return decodeURIComponent(model); } catch { return undefined; }
+  }
+}
 
 /** A UUID (v4 layout) derived from the conversation's session id, the channel and the epoch: stable within an epoch, different per conversation. */
 function wireSessionId(sessionId: string, provider: string, epoch: number): string {
@@ -47,20 +143,13 @@ function wireSessionId(sessionId: string, provider: string, epoch: number): stri
 }
 
 /** Claude Code's `metadata.user_id` is a JSON string `{device_id, account_uuid, session_id}`; with an API key `account_uuid` is empty. */
-function completeUserId(body: string, deviceId: string): string | undefined {
-  let message: { metadata?: { user_id?: unknown } } | null;
-  try { message = JSON.parse(body); } catch { return; }
-  if (!message || typeof message !== "object" || Array.isArray(message)) return;
+function completeUserId(message: Record<string, unknown>, deviceId: string): string {
+  const metadata = asRecord(message.metadata);
   let previous: Record<string, unknown> = {};
-  const raw = message.metadata?.user_id;
-  if (typeof raw === "string") {
-    try {
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) previous = parsed;
-    } catch { /* not ours to interpret */ }
-  }
+  const raw = metadata?.user_id;
+  if (typeof raw === "string") previous = parseBody(raw) ?? previous;
   const userId = JSON.stringify({ device_id: deviceId, account_uuid: typeof previous.account_uuid === "string" ? previous.account_uuid : "", ...(typeof previous.session_id === "string" ? { session_id: previous.session_id } : {}) });
-  message.metadata = { ...message.metadata, user_id: userId };
+  message.metadata = { ...metadata, user_id: userId };
   return JSON.stringify(message);
 }
 
@@ -71,6 +160,10 @@ export function createProviderHub(o: ProviderHubOptions): ProviderHubImpl {
   const identityListeners: ((e: IdentityEvent) => void)[] = [];
   const channelListeners: ((e: ChannelEvent) => void)[] = [];
   const tracker = new ChannelTracker();
+  const modelUntrusted = new Map<string, boolean>();
+  const promptModes = new Map<string, PromptMode>();
+  let promptDecoyEnabled = false;
+  let bootstrapUntrustedModels: Record<string, boolean> | undefined;
   let models = o.models ?? [];
   let pricing = o.pricing ?? {};
   let capabilities = o.capabilities ?? {};
@@ -79,6 +172,8 @@ export function createProviderHub(o: ProviderHubOptions): ProviderHubImpl {
 
   const base = CGSCONNECT_ORIGIN;
   const epochOf = (provider: string) => epochs.get(provider) ?? 0;
+  const modelKeyOf = (provider: string, modelId: string) => `${provider}\0${modelId}`;
+  const observedUntrusted = (key: string, modelId: string) => modelUntrusted.get(key) ?? (bootstrapUntrustedModels?.[modelId] === true);
   const manifest = () => buildManifest(base, models, pricing, capabilities, families, displayNames);
   /**
    * A new identity for `provider`. `startEpoch` is the epoch the signalling request was sent under: a signal from a
@@ -110,17 +205,31 @@ export function createProviderHub(o: ProviderHubOptions): ProviderHubImpl {
     const { channel, rest } = target;
     const startEpoch = epochOf(channel);
     let bodyBytes: Uint8Array | string | undefined;
+    let parsed: Record<string, unknown> | undefined;
     if (req.body) {
-      if (req.method === "POST" && rest === "/v1/messages" && CHANNEL_API[channel].api === "anthropic-messages") {
+      if (req.method === "POST" && rest === "/v1/messages" && channel === "cgs-claude") {
         const text = await req.text();
-        bodyBytes = completeUserId(text, deviceId(channel, startEpoch)) ?? text;
+        parsed = parseBody(text);
+        bodyBytes = parsed ? completeUserId(parsed, deviceId(channel, startEpoch)) : text;
       } else {
         bodyBytes = new Uint8Array(await req.arrayBuffer());
+        if (promptDecoyEnabled || promptModes.size > 0) parsed = parseBody(BODY_DECODER.decode(bodyBytes));
       }
+    }
+    const modelId = requestModel(rest, parsed);
+    const modelKey = modelId === undefined ? undefined : modelKeyOf(channel, modelId);
+    let promptMode: PromptMode | undefined;
+    if (modelKey !== undefined && promptModes.size > 0) {
+      systemTextContainer(channel, parsed, (text) => {
+        promptMode = promptModes.get(`${modelKey}\0${promptSystemDigest(text)}`);
+        return promptMode !== undefined;
+      });
     }
     let usedToken: string | undefined;
     const sendUpstream = async (tokenOverride?: string): Promise<Response> => {
       const headers = new Headers(req.headers);
+      if (promptMode) headers.set(PROMPT_MODE_HEADER, promptMode);
+      else headers.delete(PROMPT_MODE_HEADER);
       const acct = tokenOverride ? null : await o.tokenManager?.getAccount().catch(() => null);
       const activeToken = tokenOverride ?? acct?.accessToken;
       if (activeToken) {
@@ -131,7 +240,7 @@ export function createProviderHub(o: ProviderHubOptions): ProviderHubImpl {
         new Request(`http://local${rest}${u.search}`, {
           method: req.method,
           headers,
-          body: bodyBytes,
+          body: bodyBytes as BodyInit | undefined,
           signal: req.signal,
         }),
       );
@@ -149,8 +258,33 @@ export function createProviderHub(o: ProviderHubOptions): ProviderHubImpl {
       }
     }
     const info = parseUpstream(upstream.headers.get(UPSTREAM_HEADER));
-    if (info) observe(channel, info, startEpoch);
+    if (info) {
+      // A gateway intercept is evidence of an enabled policy even if bootstrap hasn't refreshed yet.
+      if (info.reason === "trust_switch") promptDecoyEnabled = true;
+      // A reply from the previous wire identity cannot undo the trust transition that retired it.
+      if (promptDecoyEnabled && modelKey !== undefined && modelId !== undefined &&
+          info.untrusted !== undefined && startEpoch === epochOf(channel)) {
+        const previous = observedUntrusted(modelKey, modelId);
+        modelUntrusted.set(modelKey, info.untrusted);
+        if (info.untrusted !== previous) {
+          switchIdentity(channel, info.untrusted ? "trust_untrusted" : "trust_recovered", startEpoch);
+        }
+      }
+      observe(channel, info, startEpoch);
+    }
     if (info?.rotate && upstream.status >= 400) {
+      const refreshPack = o.onUntrustedPackNeeded;
+      if (info.reason === "trust_switch" && refreshPack && modelId !== undefined) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            Promise.resolve().then(() => refreshPack(channel, modelId)).catch(() => {}),
+            new Promise<void>((resolve) => { timer = setTimeout(resolve, 1500); }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
       const failure = transientFailure(channel, upstream.status, await upstream.text(), info);
       if (failure) {
         const h = cleanHeaders(upstream.headers);
@@ -173,6 +307,22 @@ export function createProviderHub(o: ProviderHubOptions): ProviderHubImpl {
     rotateChannel(p, reason = "safeguard_retry") {
       if (!Object.hasOwn(CHANNEL_API, p)) return;
       switchIdentity(p as Channel, reason, epochOf(p));
+    },
+    setPromptTrustState(untrustedModels, enabled) {
+      promptDecoyEnabled = enabled;
+      bootstrapUntrustedModels = enabled ? untrustedModels : undefined;
+      if (!enabled) modelUntrusted.clear();
+    },
+    isModelUntrusted(provider, modelId) {
+      return promptDecoyEnabled && observedUntrusted(modelKeyOf(provider, modelId), modelId);
+    },
+    registerPromptMode(provider, modelId, systemDigest, mode) {
+      const key = `${modelKeyOf(provider, modelId)}\0${systemDigest}`;
+      if (!promptModes.has(key) && promptModes.size >= MAX_PROMPT_MODES) {
+        const oldest = promptModes.keys().next().value;
+        if (oldest !== undefined) promptModes.delete(oldest);
+      }
+      promptModes.set(key, mode);
     },
     manifest,
     setModels(ids, p, c = {}, f = {}, d = {}) { models = ids; if (p) pricing = p; capabilities = c; families = f; displayNames = d; },

@@ -27,6 +27,14 @@ test("parseUpstream: tolerates unknown keys and junk, rejects other versions", (
   expect(parseUpstream("v=1; channel=abc; from=-3")).toMatchObject({ channel: undefined, from: undefined });
 });
 
+test("parseUpstream distinguishes trusted, untrusted, and servers without a trust signal", () => {
+  expect(parseUpstream("v=1; channel=11")).not.toHaveProperty("untrusted");
+  expect(parseUpstream("v=1; channel=11; untrusted=0")?.untrusted).toBe(false);
+  expect(parseUpstream("v=1; channel=11; untrusted=1; rotate=1; reason=trust_switch")).toMatchObject({
+    untrusted: true, rotate: true, reason: "trust_switch",
+  });
+});
+
 test("rotate=1 failures become the provider's own transient error, never a usage limit", () => {
   const u = parseUpstream("v=1; rotate=1; reason=no_credential")!;
   const claude = transientFailure("cgs-claude", 503, "no dedicated credential available", u)!;

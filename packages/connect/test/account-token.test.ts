@@ -5,17 +5,22 @@ import { afterEach, expect, test } from "bun:test";
 import {
   NANO_PER_UNIT,
   TokenRevokedError,
+  canonicalPromptPackSha256,
   createTokenManager,
   credentialsLockPath,
   credentialsPath,
   fetchBootstrap,
+  fetchPromptPack,
   formatNanoAmount,
   getFreshAccount,
+  parseBootstrapPayload,
   parseModelCapabilities,
+  parsePromptPackPayload,
   readAccount,
   refreshAccount,
   writeAccount,
 } from "../src/account.ts";
+import type { PromptDecoyPack } from "../src/contracts.ts";
 
 const dirs: string[] = [];
 const tmp = () => {
@@ -26,6 +31,18 @@ const tmp = () => {
 afterEach(() => {
   for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
 });
+
+const promptPack: PromptDecoyPack = {
+  enabled: true,
+  version: "v1",
+  sha256: "b4cb7cd4330194de89c8edb301057e254a12e7440a72acb17e6de6331a462509",
+  brand_identity: "Brand",
+  variants: [{ id: "fr-2", lang: "fr", layout: 2, fragments: [
+    { slot: "opening", text: "Étiquette" },
+    { slot: "delivery", text: "[一]" },
+  ] }],
+};
+const promptDecoy = { enabled: true, pack_version: promptPack.version, sha256: promptPack.sha256 };
 
 test("automatic compaction declarations accept only integers in 1..100", () => {
   const models = parseModelCapabilities(Object.fromEntries([1, 40, 100, 0, 101, 1.25, "40", true].map(
@@ -58,6 +75,7 @@ test("fetchBootstrap converts pricing_nano, collects modelFamilies/displayNames/
           "claude-sonnet-4.5": {
             display_name: "Claude Sonnet 4.5",
             family: "anthropic",
+            untrusted_routing: false,
             capabilities: { input: ["text", "image"], thinking_levels: ["low", "high"], context_window: 200000, max_output_tokens: 64000, reasoning: true },
             pricing_nano: {
               input_per_m_nano: 3 * NANO_PER_UNIT,
@@ -69,6 +87,7 @@ test("fetchBootstrap converts pricing_nano, collects modelFamilies/displayNames/
           },
           "qwen-custom": {
             family: "other",
+            untrusted_routing: true,
             pricing_nano: {
               input_per_m_nano: 1 * NANO_PER_UNIT,
               output_per_m_nano: 2 * NANO_PER_UNIT,
@@ -76,6 +95,7 @@ test("fetchBootstrap converts pricing_nano, collects modelFamilies/displayNames/
             },
           },
         },
+        prompt_decoy: promptDecoy,
         currency: { code: "USD", symbol: "$", prefix: "$" },
         layout: { orchestrator: { model: "cgs-claude/claude-sonnet-4.5" } },
       },
@@ -88,6 +108,8 @@ test("fetchBootstrap converts pricing_nano, collects modelFamilies/displayNames/
   expect(first.etag).toBe('"v1"');
   expect(first.models).toEqual(["claude-sonnet-4.5", "qwen-custom"]);
   expect(first.modelFamilies).toEqual({ "claude-sonnet-4.5": "anthropic", "qwen-custom": "other" });
+  expect(first.untrustedModels).toEqual({ "claude-sonnet-4.5": false, "qwen-custom": true });
+  expect(first.promptDecoy).toEqual(promptDecoy);
   expect(first.displayNames).toEqual({ "claude-sonnet-4.5": "Claude Sonnet 4.5" });
   expect(first.pricing["claude-sonnet-4.5"]).toEqual({ input: 3, output: 15, cache_read: 0.3, cache_write: 3.75 });
   expect(first.pricing["qwen-custom"]).toEqual({ input: 1, output: 2, cache_write: 0.5 });
@@ -96,7 +118,96 @@ test("fetchBootstrap converts pricing_nano, collects modelFamilies/displayNames/
   const second = await fetchBootstrap(via, "https://cgs.test", "cgc_1", { etag: first.etag });
   expect(second.notModified).toBe(true);
   expect(second.etag).toBe('"v2"');
+  expect(second.untrustedModels).toBeUndefined();
+  expect(second.promptDecoy).toBeUndefined();
   expect(seenHeaders).toEqual([null, '"v1"']);
+});
+
+test("bootstrap and cached account ignore malformed optional trust policy fields", () => {
+  const old = parseBootstrapPayload({
+    models: { legacy: {}, invalid: { untrusted_routing: "true" } },
+    prompt_decoy: { ...promptDecoy, sha256: "invalid" },
+  });
+  expect(old.untrustedModels).toBeUndefined();
+  expect(old.promptDecoy).toBeUndefined();
+
+  const dir = tmp();
+  writeAccount(dir, {
+    baseUrl: "https://cgs.test",
+    accessToken: "cgc_test",
+    refreshToken: "cgr_test",
+    expiresAt: 1_000_000,
+    models: ["trusted", "untrusted"],
+    pricing: {},
+    capabilities: {},
+    untrustedModels: { trusted: false, untrusted: true },
+    promptDecoy,
+  });
+  expect(readAccount(dir)).toMatchObject({ untrustedModels: { trusted: false, untrusted: true }, promptDecoy });
+});
+
+test("prompt pack SHA-256 is canonical and verified after validating variant data", () => {
+  expect(canonicalPromptPackSha256(promptPack)).toBe(promptPack.sha256);
+  expect(parsePromptPackPayload(promptPack)).toEqual(promptPack);
+  expect(parsePromptPackPayload({ ...promptPack, enabled: false })).toEqual({ ...promptPack, enabled: false });
+  expect(parsePromptPackPayload({ ...promptPack, brand_identity: "Tampered" })).toBeNull();
+  expect(parsePromptPackPayload({ ...promptPack, sha256: promptPack.sha256.toUpperCase() })).toBeNull();
+  const variant = promptPack.variants[0]!;
+  for (const variants of [
+    [],
+    [variant, variant],
+    [{ ...variant, lang: "de" }],
+    [{ ...variant, layout: 5 }],
+    [{ ...variant, fragments: [{ slot: "unknown", text: "text" }, variant.fragments[1]!] }],
+    [{ ...variant, fragments: [{ slot: "opening", text: 3 }, variant.fragments[1]!] }],
+    [{ ...variant, fragments: [variant.fragments[0]!] }],
+  ]) {
+    const invalid = { ...promptPack, variants };
+    expect(parsePromptPackPayload({
+      ...invalid,
+      sha256: canonicalPromptPackSha256(invalid as PromptDecoyPack),
+    })).toBeNull();
+  }
+  const disabledBase = { ...promptPack, enabled: false, variants: [] };
+  const disabled = { ...disabledBase, sha256: canonicalPromptPackSha256(disabledBase) };
+  expect(parsePromptPackPayload(disabled)).toMatchObject(disabled);
+});
+
+test("fetchPromptPack authenticates, uses ETags, and verifies the response digest", async () => {
+  const via = async (req: Request) => {
+    expect(req.url).toBe("https://cgs.test/cgi/client/prompt-pack");
+    expect(req.method).toBe("GET");
+    expect(req.headers.get("authorization")).toBe("Bearer cgc_test");
+    if (req.headers.get("if-none-match") === '"v1"') return new Response(null, { status: 304 });
+    return Response.json(promptPack, { headers: { etag: '"v1"' } });
+  };
+  expect(await fetchPromptPack(via, "https://cgs.test/", "cgc_test")).toEqual({
+    notModified: false, etag: '"v1"', pack: promptPack,
+  });
+  expect(await fetchPromptPack(via, "https://cgs.test", "cgc_test", { etag: '"v1"' })).toEqual({
+    notModified: true, etag: '"v1"',
+  });
+  await expect(fetchPromptPack(
+    async () => Response.json({ ...promptPack, version: "tampered" }),
+    "https://cgs.test", "cgc_test",
+  )).rejects.toThrow("SHA-256");
+});
+
+test("fetchPromptPack limits actual streamed bytes and callers cannot increase the hard cap", async () => {
+  const bytes = new TextEncoder().encode(JSON.stringify(promptPack));
+  const via = async () => new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      // Enqueue small chunks, splitting UTF-8 characters across boundaries.
+      for (let i = 0; i < bytes.length; i++) controller.enqueue(bytes.subarray(i, i + 1));
+      controller.close();
+    },
+  }));
+  await expect(fetchPromptPack(via, "https://cgs.test", "cgc_test", { maxBytes: bytes.length - 1 })).rejects.toThrow("exceeds");
+  expect((await fetchPromptPack(via, "https://cgs.test", "cgc_test", { maxBytes: bytes.length })).notModified).toBe(false);
+  await expect(fetchPromptPack(
+    async () => new Response("x".repeat(128 * 1024 + 1)),
+    "https://cgs.test", "cgc_test", { maxBytes: 256 * 1024 },
+  )).rejects.toThrow("exceeds 131072 bytes");
 });
 
 test("refreshAccount serializes concurrent callers and skips refresh if another process already rotated on disk", async () => {
