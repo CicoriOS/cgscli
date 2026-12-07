@@ -2,8 +2,10 @@
 // busy/takeover rules, and the post-authentication routing of the controller's messages to the session host. This file
 // owns ordering (calls into a session are serialized; events are applied before their outgoing bytes are forwarded),
 // bounds on unauthenticated work, and which session may reach the host.
+import type { DiagnosticSink } from "../../diagnostics.ts";
 import type { Host, Who } from "../host/index.ts";
-import { DeviceSession, splitFrame, type AuthorizedBrowser, type DeviceCredentials, type WireEvent, type WireMessage } from "../wire/index.ts";
+import { DeviceSession, RtcDelivery, splitFrame, type AuthorizedBrowser, type DeviceCredentials, type WireEvent, type WireMessage } from "../wire/index.ts";
+import { RtcPeerAdapter, type RtcPeerConfig } from "./rtc-peer.ts";
 
 /** Sessions that have not authenticated yet. Opens beyond this are hung up at once. */
 export const MAX_PENDING = 8;
@@ -32,6 +34,8 @@ export interface SessionsOptions {
   host: Host;
   now?: () => number;
   handshakeTimeoutMs?: number;
+  rtc?: RtcPeerConfig;
+  log?: DiagnosticSink;
 }
 
 type Phase = "pre" | "waiting" | "control" | "readonly";
@@ -47,6 +51,8 @@ interface Session {
   preBytes: number;
   /** Serializes outbound messages, so records of two messages never interleave. */
   outbound: Promise<void>;
+  rtc?: RtcPeerAdapter;
+  rtcDelivery?: RtcDelivery;
   /** Host streams this session opened, by the browser's cid. */
   cids: Set<string>;
   timer: ReturnType<typeof setTimeout> | null;
@@ -117,11 +123,16 @@ export class Sessions {
       s.preBytes += bytes.length;
       if (s.preBytes > MAX_PRE_AUTH_BYTES) return this.#end(s, true);
     }
-    if (s.queued >= MAX_QUEUED) return this.#end(s, true);
+    if (!this.#enqueueInbound(s, () => this.#process(s, bytes))) this.#end(s, true);
+  }
+
+  #enqueueInbound(s: Session, run: () => Promise<void>): boolean {
+    if (s.dead || s.queued >= MAX_QUEUED) return false;
     s.queued++;
-    s.inbound = s.inbound.then(() => this.#process(s, bytes)).finally(() => {
-      s.queued--;
-    });
+    s.inbound = s.inbound.then(() => {
+      if (!s.dead) return run();
+    }).catch(() => this.#end(s, true)).finally(() => { s.queued--; });
+    return true;
   }
 
   /** The relay closed `sid` (the browser left, or the link dropped). */
@@ -224,6 +235,46 @@ export class Sessions {
   }
 
   #route(s: Session, message: WireMessage): void {
+    if (s.phase === "pre") return;
+    switch (message.k) {
+      case "rtc_ack":
+        s.rtcDelivery?.acknowledge(message);
+        return;
+      case "rtc_data": {
+        const ack = s.rtcDelivery?.receive(message, (payload) => this.#route(s, payload));
+        if (ack) void this.#enqueueOutbound(s, () => this.#sendRelay(s, ack)).catch(() => this.#end(s, true));
+        return;
+      }
+      case "rtc_offer":
+        s.rtcDelivery ??= new RtcDelivery(() => s.rtc?.fallback("delivery_timeout"));
+        (s.rtc ??= new RtcPeerAdapter({
+          ...this.#o.rtc,
+          log: this.#o.log,
+          openP2pChannel: (epoch) => s.device.openP2pChannel(epoch),
+          enqueueOutbound: (run) => this.#enqueueOutbound(s, run),
+          sendRelay: (signal) => this.#sendRelay(s, signal),
+          enqueueInbound: (run) => this.#enqueueInbound(s, run),
+          onFallback: () => {
+            void this.#enqueueOutbound(s, () => this.#replayRtc(s)).catch(() => this.#end(s, true));
+          },
+          onMessage: (app) => {
+            if (s.dead) return;
+            try {
+              this.#route(s, app);
+            } catch {
+              this.#end(s, true);
+            }
+          },
+        })).relay(message);
+        return;
+      case "rtc_answer":
+      case "rtc_ice":
+      case "rtc_end":
+      case "rtc_switch":
+      case "rtc_switch_ack":
+        s.rtc?.relay(message);
+        return;
+    }
     if (s.phase === "waiting") {
       if (message.k === "takeover") void this.#takeover(s).catch(() => this.#end(s, true));
       return;
@@ -297,18 +348,44 @@ export class Sessions {
   }
 
   #send(s: Session, message: WireMessage): Promise<void> {
-    const run = s.outbound.then(async () => {
-      if (s.dead) return;
-      for (const payload of await s.device.send(message)) this.#o.send(s.sid, payload);
+    return this.#enqueueOutbound(s, async () => {
+      const rtc = s.rtc;
+      const data = rtc?.active ? s.rtcDelivery?.track(message) : undefined;
+      if (data && rtc && await rtc.send(data)) return;
+      if (rtc?.active) rtc.fallback();
+      if (rtc) await this.#replayRtc(s);
+      if (!data) await this.#sendRelay(s, message);
+    }).catch(() => this.#end(s, true));
+  }
+
+  async #replayRtc(s: Session): Promise<void> {
+    if (s.rtc?.active) return;
+    const replay = s.rtcDelivery?.takePending();
+    if (!replay) return;
+    for (const data of replay) {
+      await this.#sendRelay(s, data);
+    }
+  }
+
+  async #sendRelay(s: Session, message: WireMessage): Promise<void> {
+    if (s.dead) return;
+    for (const payload of await s.device.send(message)) this.#o.send(s.sid, payload);
+  }
+
+  #enqueueOutbound(s: Session, send: () => Promise<void>): Promise<void> {
+    const run = s.outbound.then(() => {
+      if (!s.dead) return send();
     });
     s.outbound = run.catch(() => {});
-    return run.catch(() => this.#end(s, true));
+    return run;
   }
 
   #end(s: Session, hangup: boolean): void {
     if (s.dead) return;
     s.dead = true;
     if (s.timer) clearTimeout(s.timer);
+    s.rtc?.close();
+    s.rtcDelivery?.close();
     this.#attemptDone(s);
     this.#release(s);
     this.#sessions.delete(s.sid);

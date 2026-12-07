@@ -25,13 +25,17 @@ export interface Channel {
   open(cipher: Uint8Array): Uint8Array;
 }
 
+export interface SplitChannel extends Channel {
+  openP2pChannel(epoch: number): Channel;
+}
+
 export interface Noise {
   /** Produces the next handshake message this side sends. */
   write(): Uint8Array;
   /** Consumes the next handshake message the peer sends. Throws on any malformed or unauthenticated input. */
   read(msg: Uint8Array): void;
   /** Completes the handshake and returns the transport channel. May be called exactly once. */
-  split(): Channel;
+  split(): SplitChannel;
 }
 
 export interface StaticKeys {
@@ -63,6 +67,7 @@ const NONCE_LIMIT = (1n << 64n) - 1n;
 
 const EMPTY = new Uint8Array(0);
 const te = new TextEncoder();
+const P2P_LABEL = te.encode("cgscli connect p2p v1");
 
 type Token = "e" | "es" | "ee" | "psk";
 interface Pattern { preResponderStatic: boolean; msgs: Token[][] }
@@ -169,6 +174,10 @@ class CipherState {
     return chacha20poly1305(this.k, this.nextNonce(), EMPTY).decrypt(cipher);
   }
 
+  derive(info: Uint8Array): CipherState {
+    return new CipherState(hmac(blake2s, this.k, info), 0n);
+  }
+
   private nextNonce(): Uint8Array {
     if (this.n >= NONCE_LIMIT) throw new Error("noise: key exhausted, start a new handshake");
     const nonce = nonceBytes(this.n);
@@ -182,7 +191,7 @@ class CipherState {
 class Session implements Channel {
   private closed = false;
 
-  constructor(private readonly tx: CipherState, private readonly rx: CipherState) {}
+  constructor(protected readonly tx: CipherState, protected readonly rx: CipherState) {}
 
   seal(plain: Uint8Array): Uint8Array {
     this.assertOpen();
@@ -203,6 +212,23 @@ class Session implements Channel {
 
   private assertOpen(): void {
     if (this.closed) throw new Error("noise: channel closed after a rejected message");
+  }
+}
+
+class SplitSession extends Session implements SplitChannel {
+  private lastP2pEpoch = -1;
+
+  openP2pChannel(epoch: number): Channel {
+    if (!Number.isSafeInteger(epoch) || epoch < 0) throw new Error("noise: invalid P2P epoch");
+    if (epoch <= this.lastP2pEpoch) throw new Error("noise: P2P epoch must increase");
+    // Domain-separate from the relay's keys. The split keys are already distinct by role
+    // and direction. Fixed-width encoding distinguishes every supported epoch.
+    const info = new Uint8Array(P2P_LABEL.length + 8);
+    info.set(P2P_LABEL);
+    new DataView(info.buffer).setBigUint64(P2P_LABEL.length, BigInt(epoch));
+    const channel = new Session(this.tx.derive(info), this.rx.derive(info));
+    this.lastP2pEpoch = epoch;
+    return channel;
   }
 }
 
@@ -308,7 +334,7 @@ function build(o: NoiseOptions, inputs: TestInputs = {}): NoiseHarness {
     }
   };
 
-  const split = (): Channel => {
+  const split = (): SplitChannel => {
     if (phase === "failed") throw new Error("noise: handshake failed");
     if (phase === "split") throw new Error("noise: split already called");
     if (next !== msgs.length) throw new Error("noise: handshake incomplete");
@@ -317,7 +343,7 @@ function build(o: NoiseOptions, inputs: TestInputs = {}): NoiseHarness {
     e = null;
     re = null;
     const [tx, rx] = initiator ? [c1, c2] : [c2, c1];
-    return new Session(new CipherState(tx, startNonce), new CipherState(rx, startNonce));
+    return new SplitSession(new CipherState(tx, startNonce), new CipherState(rx, startNonce));
   };
 
   return {

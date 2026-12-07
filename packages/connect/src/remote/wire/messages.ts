@@ -31,6 +31,10 @@ const FLAG_LAST = 0x02;
 const FLAG_DEFLATE = 0x04;
 const KNOWN_FLAGS = FLAG_FIRST | FLAG_LAST | FLAG_DEFLATE;
 const MAX_JSON_DEPTH = 64;
+const MAX_SDP_CHARS = 64 * 1024;
+const MAX_ICE_CANDIDATE_CHARS = 4096;
+const MAX_SDP_MID_CHARS = 256;
+const MAX_RTC_REASON_CHARS = 1024;
 
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -45,7 +49,7 @@ export class WireError extends Error {
 /** The `close` reason for a stream that names no running child: reopening it cannot succeed. */
 export const UNKNOWN_CHILD_REASON = "Unknown omp child";
 
-export type WireMessage =
+export type WireApplicationMessage =
   | { k: "hello"; proto: 1 }
   | { k: "busy" | "taken_over"; by: string }
   | { k: "takeover" }
@@ -56,6 +60,20 @@ export type WireMessage =
   | { k: "ready"; cid: string }
   | { k: "frame"; cid: string; text: string }
   | { k: "close"; cid: string; reason?: string };
+
+export type RtcData = { k: "rtc_data"; seq: number; message: WireApplicationMessage };
+export type RtcAck = { k: "rtc_ack"; seq: number };
+
+export type WireMessage =
+  | WireApplicationMessage
+  | RtcData
+  | RtcAck
+  | { k: "rtc_offer"; epoch: number; sdp: string }
+  | { k: "rtc_answer"; epoch: number; sdp: string }
+  | { k: "rtc_ice"; epoch: number; candidate: string; sdpMid?: string | null; sdpMLineIndex?: number | null }
+  | { k: "rtc_end"; epoch: number; reason?: string }
+  | { k: "rtc_switch"; epoch: number; target: "p2p" | "relay" }
+  | { k: "rtc_switch_ack"; epoch: number; target: "p2p" | "relay" };
 
 export interface EncodeOptions {
   /** Deflate bodies over WIRE_LIMITS.compressAboveBytes when smaller. Default true. Pass false for secrets mixed with attacker-controlled text. */
@@ -300,6 +318,49 @@ function validateMessage(value: unknown): WireMessage {
       requireString(value, "cid");
       if (value.reason !== undefined) requireString(value, "reason");
       break;
+    case "rtc_offer":
+    case "rtc_answer":
+      fields(value, ["k", "epoch", "sdp"]);
+      requireRtcEpoch(value.epoch);
+      requireBoundedString(value.sdp, "sdp", MAX_SDP_CHARS, 1);
+      break;
+    case "rtc_ice": {
+      fields(value, ["k", "epoch", "candidate"], ["sdpMid", "sdpMLineIndex"]);
+      requireRtcEpoch(value.epoch);
+      requireBoundedString(value.candidate, "candidate", MAX_ICE_CANDIDATE_CHARS);
+      if (Object.hasOwn(value, "sdpMid") && value.sdpMid !== null) {
+        requireBoundedString(value.sdpMid, "sdpMid", MAX_SDP_MID_CHARS);
+      }
+      const index = value.sdpMLineIndex;
+      if (Object.hasOwn(value, "sdpMLineIndex") && index !== null &&
+          (typeof index !== "number" || !Number.isInteger(index) || index < 0 || index > 0xffff)) {
+        throw new WireError("rtc_ice.sdpMLineIndex must be null or an unsigned 16-bit integer");
+      }
+      break;
+    }
+    case "rtc_end":
+      fields(value, ["k", "epoch"], ["reason"]);
+      requireRtcEpoch(value.epoch);
+      if (Object.hasOwn(value, "reason")) requireBoundedString(value.reason, "reason", MAX_RTC_REASON_CHARS);
+      break;
+    case "rtc_ack":
+      fields(value, ["k", "seq"]);
+      requireRtcSequence(value.seq);
+      break;
+    case "rtc_data":
+      fields(value, ["k", "seq", "message"]);
+      requireRtcSequence(value.seq);
+      if (!isPlainObject(value.message) || typeof value.message.k !== "string" || value.message.k.startsWith("rtc_")) {
+        throw new WireError("RTC data must contain an application message");
+      }
+      validateMessage(value.message);
+      break;
+    case "rtc_switch":
+    case "rtc_switch_ack":
+      fields(value, ["k", "epoch", "target"]);
+      requireRtcEpoch(value.epoch);
+      if (value.target !== "p2p" && value.target !== "relay") throw new WireError("RTC target must be p2p or relay");
+      break;
     default:
       throw new WireError("unknown message kind");
   }
@@ -317,6 +378,24 @@ function fields(o: Record<string, unknown>, required: readonly string[], optiona
 
 function requireString(o: Record<string, unknown>, key: string): void {
   if (typeof o[key] !== "string") throw new WireError(`field "${key}" must be a string`);
+}
+
+function requireRtcEpoch(epoch: unknown): void {
+  if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 0) {
+    throw new WireError("RTC epoch must be a non-negative safe integer");
+  }
+}
+
+function requireRtcSequence(seq: unknown): void {
+  if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 1) {
+    throw new WireError("RTC delivery sequence must be a positive safe integer");
+  }
+}
+
+function requireBoundedString(value: unknown, key: string, max: number, min = 0): void {
+  if (typeof value !== "string" || value.length < min || value.length > max) {
+    throw new WireError(`RTC field "${key}" must be a string of ${min} to ${max} code units`);
+  }
 }
 
 /** Rejects anything that JSON cannot represent (undefined, NaN, functions, bigint, class instances) and nesting past the depth limit. */

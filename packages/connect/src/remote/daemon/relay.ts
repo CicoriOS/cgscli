@@ -1,7 +1,9 @@
 // Device side of the relay (`GET /cgi/relay`; cgsapi ADR 0013, client ADR 0036/0057/0060). The device dials out
 // with its Bearer `cgc_` access token (refreshing via TokenManager before reconnects), keeps the link up with capped
 // exponential backoff, and multiplexes sessions by sid. The relay only sees envelopes; `data` payloads are E2E Noise.
+import { createHash } from "node:crypto";
 import { extractApiError, parseClientAccount, TokenRevokedError, type TokenManager } from "../../account.ts";
+import { diagnosticFields } from "../../diagnostics.ts";
 import { ENVELOPE_VERSION, parseEnvelope, type CtlBody } from "../envelope.ts";
 
 export interface RelayAccount {
@@ -18,6 +20,8 @@ export interface RelayCallbacks {
   data(sid: string, bytes: Uint8Array): void;
   close(sid: string): void;
   disconnected(code: number): void;
+  /** Receives sanitized relay lifecycle and dropped-send diagnostics. */
+  log?: (msg: string) => void;
 }
 
 const RECONNECT_INITIAL_MS = 1_000;
@@ -50,6 +54,32 @@ function endpoint(baseUrl: string, path: string): URL {
 function bearer(accessToken: string): string {
   if (!accessToken) throw new Error("access_token_missing");
   return `Bearer ${accessToken}`;
+}
+
+function wsErrorDetail(error: unknown): string {
+  // Errors can echo request headers, URLs and response bodies. Extract only known transport
+  // details, not fragments of arbitrary error text. Event properties need not have safe getters.
+  try {
+    const event = error as Partial<ErrorEvent> | null | undefined;
+    const fields = diagnosticFields(event?.error ?? error);
+    if (fields.kind === "system") return String(fields.code);
+    if (fields.kind === "timeout") return "timeout";
+    const message = event?.message;
+    if (typeof message === "string") {
+      const code = /\b(ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE)\b/.exec(message)?.[1];
+      if (code) return code;
+      const status = /\b(?:HTTP(?:\/[\d.]+)?|status(?: code)?)[: ]+([1-5]\d\d)\b/i.exec(message)?.[1];
+      if (status) return `http_status_${status}`;
+      if (/certificate|TLS handshake/i.test(message)) return "tls_error";
+      if (/timed? out|timeout/i.test(message)) return "timeout";
+      if (/connection refused/i.test(message)) return "connection_refused";
+      if (/connection reset/i.test(message)) return "connection_reset";
+      if (/connection closed/i.test(message)) return "connection_closed";
+      if (/handshake|upgrade/i.test(message)) return "handshake_failed";
+    }
+    if (event?.type === "error") return "error";
+  } catch { /* malformed event: retain the generic classification */ }
+  return "ws_error";
 }
 
 export class DeviceRelay {
@@ -104,18 +134,27 @@ export class DeviceRelay {
         }
       }
       ws.close(1000);
+      this.#log("ws_closed code=1000 cause=stop");
     }
-    this.#endSessions();
+    this.#endSessions("stopped");
   }
 
-  // Dropped silently when the link is down or the sid has no live session: that session is already gone.
-  send(sid: string, bytes: Uint8Array): void {
+  // True means handed to the socket, not acknowledged by the peer.
+  send(sid: string, bytes: Uint8Array): boolean {
     const ws = this.#ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      this.#logSid("send dropped", sid, " reason=offline");
+      return false;
+    }
     const seq = this.#sessions.get(sid);
-    if (!ws || ws.readyState !== WebSocket.OPEN || seq === undefined) return;
+    if (seq === undefined) {
+      this.#logSid("send dropped", sid, " reason=unknown_sid");
+      return false;
+    }
     this.#sessions.set(sid, seq + 1);
     const payload = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
     ws.send(JSON.stringify({ v: ENVELOPE_VERSION, type: "data", sid, seq, payload }));
+    return true;
   }
 
   // Ends session `sid` from this side: the relay is told, and the callback is not fired (the caller already knows).
@@ -124,6 +163,7 @@ export class DeviceRelay {
     const seq = this.#sessions.get(sid);
     if (seq === undefined) return;
     this.#sessions.delete(sid);
+    this.#logSid("sid hangup", sid);
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ v: ENVELOPE_VERSION, type: "ctl", sid, seq, payload: { op: "close", reason: "hangup" } }));
     }
@@ -131,6 +171,7 @@ export class DeviceRelay {
 
   async #dial(): Promise<void> {
     const gen = ++this.#gen;
+    this.#log(`dial path=/cgi/relay attempt=${this.#attempt}`);
     let token = this.#lastToken;
     if (this.#account.tokenManager) {
       try {
@@ -161,16 +202,23 @@ export class DeviceRelay {
           if (gen === this.#gen) {
             this.#attempt = 0;
             this.#authRefreshedOn4401 = false;
+            this.#log("ws_open");
           }
         };
         ws.onmessage = (e) => {
           if (gen === this.#gen) this.#receive(e.data);
         };
-        ws.onerror = () => void this.#lost(gen, CLOSE_ABNORMAL);
+        ws.onerror = (error) => this.#socketError(gen, error);
         ws.onclose = (e) => void this.#lost(gen, e.code);
       },
-      () => void this.#lost(gen, CLOSE_ABNORMAL),
+      (error) => this.#socketError(gen, error),
     );
+  }
+
+  #socketError(gen: number, error: unknown): void {
+    if (gen !== this.#gen) return;
+    if (this.#cb.log) this.#log(`ws_error detail=${wsErrorDetail(error)}`);
+    void this.#lost(gen, CLOSE_ABNORMAL);
   }
 
   // Called once per socket: the first of error/close wins, the other is stale and ignored.
@@ -179,25 +227,35 @@ export class DeviceRelay {
     const lostGen = ++this.#gen;
     const ws = this.#ws;
     this.#ws = null;
+    this.#log(`ws_closed code=${code}`);
     try { ws?.close(); } catch { /* stale WebSocket */ }
-    this.#endSessions();
+    this.#endSessions("link_lost");
 
     // If the relay rejected an expiring/rotated cgc_ token with 4401, attempt one locked refresh before declaring fatal.
     if (code === CLOSE_UNAUTHENTICATED && this.#account.tokenManager && !this.#authRefreshedOn4401 && this.#running) {
       this.#authRefreshedOn4401 = true;
+      let outcome = "unchanged";
       try {
         const refreshed = await this.#account.tokenManager.refreshAfter401(this.#lastToken);
         if (lostGen !== this.#gen) return;
         if (refreshed?.accessToken && refreshed.accessToken !== this.#lastToken) {
           this.#lastToken = refreshed.accessToken;
+          outcome = "rotated";
           code = CLOSE_ABNORMAL;
         }
       } catch (e) {
-        if (!(e instanceof TokenRevokedError)) {
+        if (lostGen !== this.#gen) return;
+        if (e instanceof TokenRevokedError) {
+          outcome = "revoked";
+        } else {
           // Transient error refreshing: treat as network disconnect, keep trying.
+          outcome = "transient_error";
           code = CLOSE_ABNORMAL;
         }
       }
+      this.#log(`4401 refresh outcome=${outcome}`);
+    } else if (code === CLOSE_UNAUTHENTICATED) {
+      this.#log("4401 refresh outcome=skipped");
     }
 
     // Stopping or restarting while the refresh was in flight invalidates its disconnect too.
@@ -207,11 +265,13 @@ export class DeviceRelay {
   }
 
   #scheduleReconnect(): void {
-    const delay = reconnectDelayMs(this.#attempt++);
+    const attempt = this.#attempt++;
+    const delay = reconnectDelayMs(attempt);
     this.#timer = setTimeout(() => {
       this.#timer = null;
       if (this.#running) void this.#dial();
     }, delay);
+    this.#log(`reconnect_scheduled delay=${delay} attempt=${attempt}`);
   }
 
   #clearTimer(): void {
@@ -238,17 +298,36 @@ export class DeviceRelay {
     if (body.op === "open") {
       if (this.#sessions.has(sid)) return;
       this.#sessions.set(sid, 0);
+      this.#logSid("sid open", sid);
       this.#cb.open(sid);
       return;
     }
     // `close`, and `error` for a sid, both end that session.
-    if (this.#sessions.delete(sid)) this.#cb.close(sid);
+    if (this.#sessions.delete(sid)) {
+      this.#logSid("sid close", sid, body.op === "close" ? " cause=remote_close" : " cause=remote_error");
+      this.#cb.close(sid);
+    }
   }
 
-  #endSessions(): void {
+  #endSessions(cause: "stopped" | "link_lost"): void {
     const sids = [...this.#sessions.keys()];
     this.#sessions.clear();
-    for (const sid of sids) this.#cb.close(sid);
+    for (const sid of sids) {
+      this.#logSid("sid close", sid, ` cause=${cause}`);
+      this.#cb.close(sid);
+    }
+  }
+
+  #logSid(event: string, sid: string, extra = ""): void {
+    if (!this.#cb.log) return;
+    // Sids are supplied by the relay or a caller. Keep a correlation ID without copying text into logs.
+    const label = createHash("sha256").update(sid).digest("hex").slice(0, 12);
+    this.#log(`${event} sid=${label}${extra}`);
+  }
+
+  #log(event: string): void {
+    try { this.#cb.log?.(`relay ${event}`); }
+    catch { /* logging must not interrupt relay state transitions */ }
   }
 }
 

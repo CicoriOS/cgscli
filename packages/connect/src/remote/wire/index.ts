@@ -14,6 +14,10 @@ export {
   type DeviceCredentials,
 } from "./credentials.ts";
 export { encodeMessage, FrameDecoder, UNKNOWN_CHILD_REASON, WIRE_LIMITS, WireError, type EncodeOptions, type WireMessage } from "./messages.ts";
+// For P2P application data, seal each encodeMessage record with openP2pChannel's
+// cipher before chunking it. Reassemble, open, and feed a separate FrameDecoder on receive.
+export { encodeRtcChunks, RtcChunkReassembler, RTC_MAX_FRAME_BYTES, RTC_MAX_RECORD_BYTES } from "./rtc.ts";
+export { RtcDelivery } from "./rtc-delivery.ts";
 export {
   BrowserSession,
   DeviceSession,

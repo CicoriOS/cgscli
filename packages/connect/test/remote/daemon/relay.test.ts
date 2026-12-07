@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { type Connect, DeviceRelay, reconnectDelayMs, remoteApi, type RelayCallbacks } from "../../../src/remote/daemon/relay.ts";
-import { parseEnvelope } from "../../../src/remote/envelope.ts";
+import { type CtlBody, type Envelope, parseEnvelope } from "../../../src/remote/envelope.ts";
 
 // ---- helpers -----------------------------------------------------------------------------------------------------------
 
@@ -27,24 +27,26 @@ async function until(pred: () => boolean, what: string): Promise<void> {
 }
 
 const b64 = (bytes: number[]) => Buffer.from(bytes).toString("base64");
-const ctlFrame = (sid: string, seq: number, payload: { op: string; reason?: string }) => ({ v: 1, type: "ctl", sid, seq, payload });
-const dataFrame = (sid: string, seq: number, bytes: number[]) => ({ v: 1, type: "data", sid, seq, payload: b64(bytes) });
+const ctlFrame = (sid: string, seq: number, payload: CtlBody): Envelope => ({ v: 1, type: "ctl", sid, seq, payload });
+const dataFrame = (sid: string, seq: number, bytes: number[]): Envelope => ({ v: 1, type: "data", sid, seq, payload: b64(bytes) });
 
 function callbacks() {
   const ev = { opened: [] as string[], closed: [] as string[], data: [] as { sid: string; bytes: number[] }[], disconnected: [] as number[] };
+  const logs: string[] = [];
   const cb: RelayCallbacks = {
     open: (sid) => ev.opened.push(sid),
     data: (sid, bytes) => ev.data.push({ sid, bytes: [...bytes] }),
     close: (sid) => ev.closed.push(sid),
     disconnected: (code) => ev.disconnected.push(code),
+    log: (msg) => logs.push(msg),
   };
-  return { cb, ev };
+  return { cb, ev, logs };
 }
 
 function device(baseUrl: string, accessToken = "s3cret", tokenManager?: ConstructorParameters<typeof DeviceRelay>[0]["tokenManager"]) {
-  const { cb, ev } = callbacks();
+  const { cb, ev, logs } = callbacks();
   const dev = track(new DeviceRelay({ baseUrl, accessToken, ...(tokenManager ? { tokenManager } : {}) }, cb, direct(baseUrl)));
-  return { dev, ev };
+  return { dev, ev, logs };
 }
 
 // ---- fake relay: a Bun WebSocket server on /relay that records every upgrade and every device frame ----------------
@@ -149,7 +151,11 @@ test("dials /cgi/relay with the Bearer credential and reports online", async () 
 
 test("sessions open, data flows both ways per sid, unknown sids are dropped, ctl close ends the session", async () => {
   const relay = track(startFakeRelay());
-  const { dev, ev } = device(relay.baseUrl);
+  const { dev, ev, logs } = device(relay.baseUrl);
+  const untrustedSid = "cgc_do_not_log\nfake event";
+  expect(dev.send(untrustedSid, Uint8Array.of(9))).toBe(false);
+  const offline = logs[0] ?? "";
+  expect(offline).toMatch(/^relay send dropped sid=[a-f\d]{12} reason=offline$/);
   dev.start();
   await until(() => dev.online, "online");
 
@@ -158,9 +164,10 @@ test("sessions open, data flows both ways per sid, unknown sids are dropped, ctl
   expect(ev.opened).toEqual(["s1"]);
 
   // Frames on one socket arrive in order, so the trailing s1 frame proves the unknown-sid send was never emitted.
-  dev.send("s1", Uint8Array.of(1, 2, 3));
+  expect(dev.send("s1", Uint8Array.of(1, 2, 3))).toBe(true);
   dev.send("s1", Uint8Array.of(250));
-  dev.send("ghost", Uint8Array.of(9));
+  expect(dev.send(untrustedSid, Uint8Array.of(9))).toBe(false);
+  expect(logs.at(-1)).toBe(offline.replace("reason=offline", "reason=unknown_sid"));
   dev.send("s1", Uint8Array.of(42));
   await until(() => relay.inbound.length === 3, "three data frames");
   expect(relay.inbound.map((s) => parseEnvelope(s))).toEqual([
@@ -182,16 +189,58 @@ test("sessions open, data flows both ways per sid, unknown sids are dropped, ctl
   // s1 is gone: its send is dropped. A fresh s2 sends after it, so index 3 must be s2, not s1.
   relay.say(ctlFrame("s2", 2, { op: "open" }));
   await until(() => ev.opened.length === 2, "open s2");
-  dev.send("s1", Uint8Array.of(4));
+  expect(dev.send("s1", Uint8Array.of(4))).toBe(false);
   dev.send("s2", Uint8Array.of(5));
   await until(() => relay.inbound.length === 4, "s2 frame");
   expect(parseEnvelope(relay.inbound[3] ?? "")).toEqual(dataFrame("s2", 0, [5]));
+
+  dev.hangup("s2");
+  await until(() => relay.inbound.length === 5, "hangup s2");
+  expect(parseEnvelope(relay.inbound[4] ?? "")).toEqual(ctlFrame("s2", 1, { op: "close", reason: "hangup" }));
+  expect(ev.closed).toEqual(["s1"]);
+  const sidLogs = logs.filter((msg) => msg.startsWith("relay sid "));
+  expect(sidLogs.map((msg) => msg.replace(/sid=[a-f\d]{12}/, "sid=<id>"))).toEqual([
+    "relay sid open sid=<id>",
+    "relay sid close sid=<id> cause=remote_close",
+    "relay sid open sid=<id>",
+    "relay sid hangup sid=<id>",
+  ]);
+  dev.stop();
+});
+
+test("WebSocket error detail and reconnect lifecycle are logged without copying credentials or bodies", async () => {
+  const relay = track(startFakeRelay());
+  const { cb, ev, logs } = callbacks();
+  const accessToken = "private-device-credential";
+  const connect = direct(relay.baseUrl);
+  const sockets: WebSocket[] = [];
+  const dev = track(new DeviceRelay({ baseUrl: relay.baseUrl, accessToken }, cb, async (path, headers) => {
+    const ws = await connect(path, headers);
+    sockets.push(ws);
+    return ws;
+  }));
+  dev.start();
+  await until(() => dev.online, "online");
+  const ws = sockets[0]!;
+  ws.onerror?.(new ErrorEvent("error", {
+    message: `ECONNRESET Authorization: Bearer ${accessToken} Cookie: private-cookie; private-response-body`,
+  }));
+
+  expect(ev.disconnected).toEqual([1006]);
+  expect(logs).toEqual([
+    "relay dial path=/cgi/relay attempt=0",
+    "relay ws_open",
+    "relay ws_error detail=ECONNRESET",
+    "relay ws_closed code=1006",
+    "relay reconnect_scheduled delay=1000 attempt=0",
+  ]);
+  expect(logs.join("\n")).not.toContain(accessToken);
   dev.stop();
 });
 
 test("a dropped link closes every session, reports the close code, and reconnects", async () => {
   const relay = track(startFakeRelay());
-  const { dev, ev } = device(relay.baseUrl);
+  const { dev, ev, logs } = device(relay.baseUrl);
   dev.start();
   await until(() => dev.online, "online");
   relay.say(ctlFrame("s1", 0, { op: "open" }));
@@ -202,6 +251,8 @@ test("a dropped link closes every session, reports the close code, and reconnect
   expect(ev.disconnected).toEqual([1011]);
   expect(ev.closed).toEqual(["s1"]);
   expect(dev.online).toBe(false);
+  expect(logs).toContain("relay ws_closed code=1011");
+  expect(logs.some((msg) => /^relay sid close sid=[a-f\d]{12} cause=link_lost$/.test(msg))).toBe(true);
 
   await until(() => relay.upgrades.length === 2 && dev.online, "reconnected");
   expect(relay.upgrades[1]).toEqual({ path: "/cgi/relay", auth: "Bearer s3cret" });
@@ -266,7 +317,7 @@ test("4401 triggers tokenManager refresh and reconnects with the rotated accessT
       return { baseUrl: relay.baseUrl, accessToken: token, refreshToken: "cgr_2", expiresAt: Date.now() + 60_000, models: [], pricing: {}, capabilities: {} };
     },
   };
-  const { dev, ev } = device(relay.baseUrl, "stale_cgc", tokenManager);
+  const { dev, ev, logs } = device(relay.baseUrl, "stale_cgc", tokenManager);
   dev.start();
   await until(() => dev.online, "initial connect");
   relay.closeLive(4401);
@@ -275,6 +326,9 @@ test("4401 triggers tokenManager refresh and reconnects with the rotated accessT
   expect(relay.upgrades[1]).toEqual({ path: "/cgi/relay", auth: "Bearer fresh_cgc" });
   // Treated as transient disconnect while refresh succeeded rather than fatal 4401 teardown.
   expect(ev.disconnected).toEqual([1006]);
+  expect(logs).toContain("relay ws_closed code=4401");
+  expect(logs).toContain("relay 4401 refresh outcome=rotated");
+  expect(logs.join("\n")).not.toMatch(/stale_cgc|fresh_cgc|cgr_/);
   dev.stop();
 });
 

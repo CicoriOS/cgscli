@@ -29,7 +29,7 @@
 import { equalBytes, concatBytes, fromBase64, text, toBase64, utf8 } from "./bytes.ts";
 import type { AuthorizedBrowser, DeviceCredentials } from "./credentials.ts";
 import { encodeMessage, FrameDecoder, WireError, type EncodeOptions, type WireMessage } from "./messages.ts";
-import { createNoise, type Channel } from "./noise.ts";
+import { createNoise, type Channel, type SplitChannel } from "./noise.ts";
 import { deriveSecret, startPake } from "./pake.ts";
 
 export type Via = "password" | "key";
@@ -130,9 +130,9 @@ function checkLength(bytes: Uint8Array, min: number, what: string): void {
 type DeviceState =
   | { s: "idle" }
   | { s: "pw_challenge"; pake: ReturnType<typeof startPake>; salt: Uint8Array; nonce: Uint8Array }
-  | { s: "pw_register"; channel: Channel }
-  | { s: "resume_proof"; channel: Channel; nonce: Uint8Array }
-  | { s: "authed"; channel: Channel; decoder: FrameDecoder }
+  | { s: "pw_register"; channel: SplitChannel }
+  | { s: "resume_proof"; channel: SplitChannel; nonce: Uint8Array }
+  | { s: "authed"; channel: SplitChannel; decoder: FrameDecoder }
   | { s: "dead" };
 
 export interface DeviceSessionOptions {
@@ -181,6 +181,17 @@ export class DeviceSession {
     if (st.s !== "authed") throw new WireError("session is not authenticated");
     const records = await encodeMessage(message, options);
     return records.map((r) => tagged(DATA, st.channel.seal(tagged(KIND_RECORD, r))));
+  }
+
+  /**
+   * Opens an ordered P2P record channel after authentication. Each epoch must
+   * increase, even after a drop: reopening would reuse AEAD key/nonce pairs.
+   * This channel never consumes relay `send`/`receive` state.
+   */
+  openP2pChannel(epoch: number): Channel {
+    const st = this.state;
+    if (st.s !== "authed") throw new WireError("session is not authenticated");
+    return st.channel.openP2pChannel(epoch);
   }
 
   private fail(via: Via, code: string, outgoing: Uint8Array[]): Step {
@@ -287,12 +298,12 @@ type BrowserState =
   | { s: "pw_wait" }
   | { s: "pw_answer"; challenge: PasswordChallenge }
   | { s: "pw_reply"; noise: ReturnType<typeof createNoise> }
-  | { s: "pw_device"; channel: Channel }
-  | { s: "pw_registering"; channel: Channel; pin: string; keys: CryptoKeyPair; jwk: JsonWebKey }
+  | { s: "pw_device"; channel: SplitChannel }
+  | { s: "pw_registering"; channel: SplitChannel; pin: string; keys: CryptoKeyPair; jwk: JsonWebKey }
   | { s: "resume_wait"; noise: ReturnType<typeof createNoise>; saved: SavedBrowser }
-  | { s: "resume_challenge"; channel: Channel; saved: SavedBrowser }
-  | { s: "resume_proof"; channel: Channel }
-  | { s: "authed"; channel: Channel; decoder: FrameDecoder }
+  | { s: "resume_challenge"; channel: SplitChannel; saved: SavedBrowser }
+  | { s: "resume_proof"; channel: SplitChannel }
+  | { s: "authed"; channel: SplitChannel; decoder: FrameDecoder }
   | { s: "dead" };
 
 /** What the device sent in PW_CHALLENGE, held until the password is known. `pin` is the device key (base64). */
@@ -379,6 +390,17 @@ export class BrowserSession {
     if (st.s !== "authed") throw new WireError("session is not authenticated");
     const records = await encodeMessage(message, options);
     return records.map((r) => tagged(DATA, st.channel.seal(tagged(KIND_RECORD, r))));
+  }
+
+  /**
+   * Opens an ordered P2P record channel after authentication. Each epoch must
+   * increase, even after a drop: reopening would reuse AEAD key/nonce pairs.
+   * This channel never consumes relay `send`/`receive` state.
+   */
+  openP2pChannel(epoch: number): Channel {
+    const st = this.state;
+    if (st.s !== "authed") throw new WireError("session is not authenticated");
+    return st.channel.openP2pChannel(epoch);
   }
 
   private fail(via: Via, code: string): Step {

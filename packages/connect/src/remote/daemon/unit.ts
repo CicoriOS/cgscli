@@ -7,6 +7,7 @@ import { createDesktopPluginAdaptor, type DesktopPluginAdaptor } from "../../des
 import { createTokenManager, readAccount, type TokenManager } from "../../account.ts";
 import { DeviceRelay, remoteApi, type RelayAccount, type RelayCallbacks } from "./relay.ts";
 import { Sessions, type SessionsStatus } from "./sessions.ts";
+import type { RtcPeerConfig } from "./rtc-peer.ts";
 import { LIVE_PREFIX, LiveRegistry, type LiveTunnel } from "./live.ts";
 import { trafficFor } from "../../desktop/traffic.ts";
 import { createRouter, type RouterImpl, type SocketInit } from "../../router/index.ts";
@@ -82,7 +83,7 @@ export interface Link {
   readonly online: boolean;
   start(): void;
   stop(): void;
-  send(sid: string, bytes: Uint8Array): void;
+  send(sid: string, bytes: Uint8Array): boolean | void;
   /** Ends relay session `sid` from the device side. */
   hangup(sid: string): void;
 }
@@ -110,6 +111,8 @@ export interface UnitDeps {
   accountIntervalMs?: number;
   /** Test seam for gateway WebSocket connections opened by `infer:` channels. */
   gatewayWebSocket?: (url: string, init: SocketInit) => WebSocket;
+  /** Optional RTC negotiation, ICE servers and peer factory. */
+  rtc?: RtcPeerConfig;
   /** Third-party provider commands: tests inject a fake; the default runs this cgs CLI so omp owns OAuth and storage. */
   providerCommands?: ProviderCommandPort;
   /** How often logged-in third-party quotas are probed; default 5 minutes (ADR 0073). */
@@ -208,6 +211,8 @@ export class RemoteUnit {
       hangup: (sid) => this.#link?.hangup(sid),
       host: this.#lazyHost(),
       now: deps.now,
+      rtc: deps.rtc,
+      log: deps.warn,
     });
   }
 
@@ -701,6 +706,7 @@ export class RemoteUnit {
       ...(hello.dataDir ? { dataDir: hello.dataDir } : {}),
       env,
       tokenManager,
+      ...(this.#deps.warn ? { log: this.#deps.warn } : {}),
       ...(this.#deps.gatewayWebSocket ? { webSocket: this.#deps.gatewayWebSocket } : {}),
     });
     this.#gateways.set(key, { client, router });
@@ -837,6 +843,7 @@ export class RemoteUnit {
         data: (sid, bytes) => this.#sessions.data(sid, bytes),
         close: (sid) => this.#sessions.close(sid),
         disconnected: (code) => void this.#disconnected(link, code),
+        ...(this.#deps.warn ? { log: this.#deps.warn } : {}),
       },
     );
     this.#link = link;

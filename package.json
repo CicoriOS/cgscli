@@ -11,6 +11,7 @@
     "@noble/ciphers": "^2.4.0",
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "^2.4.0",
+    "werift": "0.29.3",
     "yaml": "^2.9.1"
   }
 }
