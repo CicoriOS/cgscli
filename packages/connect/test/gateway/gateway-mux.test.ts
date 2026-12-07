@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -292,6 +292,131 @@ test("rotates domains & Cloudflare preferred IP with fixed connection_id, resume
   expect(seenSessions).toEqual([firstSid, rotatedSid]);
   expect(seenDeviceIds[0]).toBeDefined();
 });
+
+const originalBootId = "boot-one-private-suffix";
+for (const { label, nextBootId, accepted, elapsedMs, replay } of [
+  { label: "requeues within the same boot", nextBootId: originalBootId, replay: true },
+  { label: "fails across different boots", nextBootId: "boot-two-private-suffix" },
+  { label: "fails after server acceptance", nextBootId: originalBootId, accepted: true },
+  { label: "fails when the new boot ID is absent" },
+  { label: "fails at the replay deadline", nextBootId: originalBootId, elapsedMs: 60_000 },
+]) {
+  test(`unconfirmed request reported unknown on reconnect: ${label}`, async () => {
+    const accessToken = "cgc_replay_secret";
+    const requestBody = "private-prompt-body";
+    const responseBody = "private-model-output";
+    const logs: string[] = [];
+    const requestHeads: string[] = [];
+    const resumedStreams: NonNullable<Extract<GatewayOutboundCtrl, { type: "attach" }>["streams"]> = [];
+    const replayChunks: Array<{ seq: number; text: string }> = [];
+    const decoder = new TextDecoder();
+    const clock = elapsedMs === undefined ? undefined : spyOn(Date, "now");
+    if (clock) cleanups.push(() => clock.mockRestore());
+    let generation = 0;
+    const srv = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req, server) {
+        if (server.upgrade(req)) return;
+        return new Response("upgrade failed", { status: 400 });
+      },
+      websocket: {
+        message(ws, message) {
+          const { ctrl, payload } = decodeEnvelope<GatewayOutboundCtrl>(message as Uint8Array);
+          if (ctrl.type === "attach") {
+            const serverBootId = ++generation === 1 ? originalBootId : nextBootId;
+            ws.send(encodeEnvelope({
+              type: "attach_ok",
+              connection_id: ctrl.connection_id,
+              generation,
+              server_boot_id: serverBootId,
+              limits: { max_frame_bytes: 65536, max_body_bytes: 65536, replay_buffer_bytes: 65536 },
+            }));
+            for (const cursor of ctrl.streams ?? []) {
+              resumedStreams.push(cursor);
+              ws.send(encodeEnvelope({ type: "stream_state", request_id: cursor.request_id, state: "unknown" }));
+            }
+            return;
+          }
+          if (ctrl.type === "req_head") {
+            requestHeads.push(ctrl.request_id);
+            if (generation === 1) {
+              if (accepted) {
+                ws.send(encodeEnvelope({ type: "accepted", request_id: ctrl.request_id, state: "uploading" }));
+              }
+              if (elapsedMs !== undefined) clock?.mockReturnValue(Date.now() + elapsedMs);
+              ws.close(1011, `Bearer ${accessToken}; Cookie=cgr_close_secret; ${requestBody}`);
+              return;
+            }
+            ws.send(encodeEnvelope({ type: "accepted", request_id: ctrl.request_id, state: "uploading" }));
+          }
+          if (generation === 2 && (ctrl.type === "req_head" || ctrl.type === "req_body")) {
+            replayChunks.push({ seq: ctrl.type === "req_head" ? 0 : ctrl.seq, text: decoder.decode(payload) });
+            if (ctrl.eof) {
+              ws.send(encodeEnvelope({ type: "resp_head", request_id: ctrl.request_id, seq: 1, status: 200, headers: [] }));
+              ws.send(encodeEnvelope({ type: "resp_body", request_id: ctrl.request_id, seq: 2, eof: true }, new TextEncoder().encode(responseBody)));
+            }
+          }
+        },
+      },
+    });
+    cleanups.push(() => srv.stop(true));
+    const mux = new GatewayMuxClient({
+      upstream: "https://mux.example/?token=private-upstream-query",
+      accessToken,
+      chunkBytes: 8,
+      reconnectBaseMs: 5,
+      log: (line) => logs.push(line),
+      webSocket: (_url, init) => new WebSocket(`ws://127.0.0.1:${srv.port}/cgi/gateway/ws`, init as unknown as string[]),
+    });
+    cleanups.push(() => mux.stop());
+
+    const result = mux.fetch(new Request("https://local/v1/messages?token=private-request-query", {
+      method: "POST",
+      body: requestBody,
+      headers: { Authorization: `Bearer ${accessToken}`, Cookie: "private-request-cookie" },
+    }));
+    if (replay) {
+      const response = await result;
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe(responseBody);
+      expect(replayChunks.map(({ seq }) => seq)).toEqual([0, 1, 2]);
+      expect(replayChunks.map(({ text }) => text).join("")).toBe(requestBody);
+    } else {
+      await expect(result).rejects.toMatchObject({
+        code: "gateway_stream_unknown",
+        message: "Request is unknown to gateway on reconnect",
+      });
+      expect(replayChunks).toEqual([]);
+    }
+    const requestId = requestHeads[0]!;
+    expect(requestHeads).toEqual(replay ? [requestId, requestId] : [requestId]);
+    expect(resumedStreams).toEqual([{ request_id: requestId, resp_seq: 0 }]);
+    expect(mux.activeRequestCount()).toBe(0);
+
+    const { timeline } = mux.status();
+    const outcome = replay ? "requeued_unconfirmed" : "rejected";
+    expect(timeline).toContainEqual(expect.objectContaining({ event: "attach", streamCount: 1, requestId }));
+    expect(timeline).toContainEqual(expect.objectContaining({ event: "attach_ok", serverBootIdPrefix: "boot-one", generation: 1 }));
+    expect(timeline.filter((entry) => entry.event === "req_sent")).toEqual(
+      (replay ? [1, 2] : [1]).map((generation) => expect.objectContaining({ requestId, generation })),
+    );
+    expect(timeline).toContainEqual(expect.objectContaining({ event: "stream_state", requestId, reason: "unknown" }));
+    expect(timeline).toContainEqual(expect.objectContaining({ event: "req_unknown", requestId, generation: 2, reason: outcome }));
+    expect(timeline).toContainEqual(expect.objectContaining({
+      event: "ws_closed", code: 1011, reason: "ws_close", attachedDurationMs: expect.any(Number),
+    }));
+    expect(timeline).toContainEqual(expect.objectContaining({ event: "reconnect_scheduled", delayMs: 5 }));
+    if (accepted) expect(timeline).toContainEqual(expect.objectContaining({ event: "accepted", requestId, generation: 1 }));
+    const log = logs.join("\n");
+    expect(log).toMatch(/gateway attach_ok .*gen=1 .*boot=boot-one/);
+    expect(log).toMatch(new RegExp(`gateway req_sent .*req=${requestId.slice(0, 8)}`));
+    expect(log).toMatch(new RegExp(`gateway req_unknown .*req=${requestId.slice(0, 8)} \\(${outcome}\\)`));
+    expect(`${log}\n${JSON.stringify(timeline)}`).not.toMatch(
+      /Authorization|Bearer|cgc_|cgr_|Cookie|private-(?:prompt|model|upstream|request|suffix)/i,
+    );
+  });
+}
 
 test("ping timeout triggers rotation, and 4401 refreshes cgc_ token under TokenManager before reattaching same connection_id", async () => {
   const agentDir = tmpDir("gw-4401-");

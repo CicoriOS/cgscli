@@ -32,6 +32,8 @@ const HOP_HEADERS: Record<string, true> = {
   authorization: true,
 };
 
+const UNCONFIRMED_REPLAY_WINDOW_MS = 60_000;
+
 export class GatewayError extends Error {
   constructor(
     readonly code: string,
@@ -56,6 +58,11 @@ export interface GatewayTimelineEvent {
   requestId?: string;
   seq?: number;
   reason?: string;
+  streamCount?: number;
+  serverBootIdPrefix?: string;
+  code?: number;
+  attachedDurationMs?: number;
+  delayMs?: number;
 }
 
 export interface GatewayStatus {
@@ -111,6 +118,9 @@ interface TrackedRequest {
   sink: GatewayStreamSink;
   state: "queued" | "accepted_uploading" | "running" | "streaming" | "cancelling" | "done";
   sentOverWs: boolean;
+  serverAccepted: boolean;
+  firstSentAt?: number;
+  sentServerBootId?: string;
   awaitingResume: boolean;
   nextUploadSeq: number;
   lastRecvSeq: number;
@@ -123,6 +133,8 @@ interface TrackedRequest {
 
 const targetLabel = (t: GatewayEntryTarget) => (t.ip ? `${t.origin.host}@${t.ip}` : t.origin.host);
 
+const isDiagnosticId = (id: string) => /^[a-z0-9_-]+$/i.test(id) && !/^cg[cr]_/i.test(id);
+
 function toBytes(data: unknown): Uint8Array | null {
   if (data instanceof ArrayBuffer) return new Uint8Array(data);
   if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
@@ -131,6 +143,7 @@ function toBytes(data: unknown): Uint8Array | null {
 
 interface GatewaySocket {
   ws: WebSocket;
+  attachedAt?: number;
   disconnect(reason: string, code?: number, immediate?: boolean): void;
 }
 
@@ -158,6 +171,7 @@ export class GatewayMuxClient {
   #wrappedOnce = false;
   #state: GatewayStatus["state"] = "idle";
   #generation = 0;
+  #serverBootId: string | undefined;
   #socket: GatewaySocket | null = null;
   #attached = false;
   #attempt = 0;
@@ -246,6 +260,7 @@ export class GatewayMuxClient {
       sink,
       state: "queued",
       sentOverWs: false,
+      serverAccepted: false,
       awaitingResume: false,
       nextUploadSeq: 0,
       lastRecvSeq: 0,
@@ -275,10 +290,10 @@ export class GatewayMuxClient {
     req.cancelReason = reason;
     req.state = "cancelling";
     this.#removeUpload(requestId);
-    this.#record("req_cancel", { requestId, reason });
+    this.#record("req_cancel", { requestId });
 
     if (!req.sentOverWs) {
-      // Never sent over any socket: safe to drop locally without contacting the server.
+      // Nothing sent or the same server just confirmed it has no record of the request.
       this.#requests.delete(requestId);
       req.state = "done";
       this.#notifyCancelAck(req, "cancelled");
@@ -364,24 +379,36 @@ export class GatewayMuxClient {
       event,
       ...extra,
     };
+    if (entry.requestId !== undefined && (typeof entry.requestId !== "string" || !isDiagnosticId(entry.requestId))) {
+      delete entry.requestId;
+    }
+    if (entry.seq !== undefined && !Number.isSafeInteger(entry.seq)) delete entry.seq;
     this.#timeline.push(entry);
     if (this.#timeline.length > this.#maxTimeline) {
       this.#timeline.splice(0, this.#timeline.length - this.#maxTimeline);
     }
     try {
       this.#log(
-        `gateway ${event} conn=${this.#connectionId.slice(0, 8)} gen=${this.#generation}${extra.endpoint ? ` ep=${extra.endpoint}` : ""}${extra.requestId ? ` req=${extra.requestId.slice(0, 8)}` : ""}${extra.reason ? ` (${extra.reason})` : ""}`,
+        `gateway ${event} conn=${this.#connectionId.slice(0, 8)} gen=${entry.generation}` +
+        (entry.endpoint ? ` ep=${entry.endpoint}` : "") +
+        (entry.requestId ? ` req=${entry.requestId.slice(0, 8)}` : "") +
+        (entry.streamCount !== undefined ? ` streams=${entry.streamCount}` : "") +
+        (entry.serverBootIdPrefix ? ` boot=${entry.serverBootIdPrefix}` : "") +
+        (entry.code !== undefined ? ` code=${entry.code}` : "") +
+        (entry.attachedDurationMs !== undefined ? ` attached_ms=${entry.attachedDurationMs}` : "") +
+        (entry.delayMs !== undefined ? ` delay_ms=${entry.delayMs}` : "") +
+        (entry.reason ? ` (${entry.reason})` : ""),
       );
     } catch { /* an observer must not interrupt gateway state transitions */ }
   }
 
   #ensureConnected(): void {
     if (this.#stopped || this.#dialing || this.#socket || this.#reconnectTimer) return;
-    void this.#dial().catch((e) => {
+    void this.#dial().catch(() => {
       this.#dialing = false;
       if (this.#stopped) return;
       const socket = this.#socket;
-      if (socket) socket.disconnect(`dial_error: ${e instanceof Error ? e.message : String(e)}`);
+      if (socket) socket.disconnect("dial_error");
       else this.#scheduleReconnect("dial_error");
     });
   }
@@ -414,10 +441,10 @@ export class GatewayMuxClient {
     if (httpsHosts.length === 0) return;
     try {
       const loadFn = this.#cfHooks.loadRanges ?? loadRanges;
-      const { cidrs } = await loadFn({ dir: this.#dataDir, log: this.#log });
+      const { cidrs } = await loadFn({ dir: this.#dataDir });
       const perHost = await Promise.all(
         httpsHosts.map(async (host) => {
-          const best = await preferIps(host, this.#cf!, { probe: this.#cfHooks.probe, ranges: cidrs, log: this.#log });
+          const best = await preferIps(host, this.#cf!, { probe: this.#cfHooks.probe, ranges: cidrs });
           const candidate = this.#candidates.find((c) => c.hostname === host)!;
           return best.slice(0, 5).map((hit) => ({ origin: candidate, ip: hit.ip }));
         }),
@@ -428,8 +455,8 @@ export class GatewayMuxClient {
         this.#entryIdx = this.#candidates.length;
         this.#record("cf_targets_loaded", { reason: `${added.length} IPs` });
       }
-    } catch (e) {
-      this.#record("cf_targets_failed", { reason: e instanceof Error ? e.message : String(e) });
+    } catch {
+      this.#record("cf_targets_failed");
     }
   }
 
@@ -484,9 +511,10 @@ export class GatewayMuxClient {
     try {
       ws = this.#webSocket(url, init);
       ws.binaryType = "arraybuffer";
-    } catch (e) {
+    } catch {
       this.#dialing = false;
-      this.#rotateEntry(e instanceof Error ? e.message : String(e));
+      this.#record("ws_error", { endpoint: ep, reason: "ws_construct_error" });
+      this.#rotateEntry("ws_construct_error");
       this.#scheduleReconnect("ws_construct_error");
       return;
     }
@@ -509,7 +537,12 @@ export class GatewayMuxClient {
         if (ws.readyState < WebSocket.CLOSING) {
           try { ws.close(4000, "gateway disconnected"); } catch { /* already disconnected */ }
         }
-        this.#record("ws_closed", { endpoint: ep, reason: code ? `${reason}:${code}` : reason });
+        this.#record("ws_closed", {
+          endpoint: ep,
+          reason,
+          ...(code !== undefined ? { code } : {}),
+          attachedDurationMs: socket.attachedAt === undefined ? 0 : Math.round(performance.now() - socket.attachedAt),
+        });
 
         if (this.#stopped) return;
         if (code === 4401 && this.#tokenManager && !this.#authRefreshTried) {
@@ -544,6 +577,11 @@ export class GatewayMuxClient {
       if (this.#attachTimer) { clearTimeout(this.#attachTimer); this.#attachTimer = null; }
       this.#attachTimer = setTimeout(() => socket.disconnect("attach_timeout"), this.#pongTimeoutMs);
       this.#attachTimer.unref?.();
+      this.#record("attach", {
+        endpoint: ep,
+        streamCount: streams.length,
+        ...(streams[0] ? { requestId: streams[0].request_id } : {}),
+      });
       this.#sendRaw(socket, encodeEnvelope({
         type: "attach",
         connection_id: this.#connectionId,
@@ -554,15 +592,15 @@ export class GatewayMuxClient {
     const receive = (bytes: Uint8Array | null) => {
       if (bytes && this.#socket === socket) this.#onMessage(socket, bytes);
     };
-    const readFailed = (e: unknown) => {
-      socket.disconnect(`ws_read_error: ${e instanceof Error ? e.message : String(e)}`);
+    const readFailed = () => {
+      socket.disconnect("ws_read_error");
     };
     let pendingMessage: Promise<void> | null = null;
     ws.addEventListener("message", (ev) => {
       if (this.#socket !== socket) return;
       const data: unknown = (ev as MessageEvent).data;
       if (!pendingMessage && !(data instanceof Blob)) {
-        try { receive(toBytes(data)); } catch (e) { readFailed(e); }
+        try { receive(toBytes(data)); } catch { readFailed(); }
         return;
       }
       // Blob conversion is asynchronous; later frames still have to be dispatched in wire order.
@@ -576,13 +614,16 @@ export class GatewayMuxClient {
     });
 
     ws.addEventListener("error", (ev) => {
+      if (this.#socket !== socket) return;
       const msg = (ev as ErrorEvent)?.message ?? "";
-      socket.disconnect(msg || "ws_error", !opened && /401|unauthorized/i.test(msg) ? 4401 : undefined);
+      const code = !opened && /401|unauthorized/i.test(msg) ? 4401 : undefined;
+      this.#record("ws_error", { endpoint: ep, ...(code !== undefined ? { code } : {}) });
+      socket.disconnect("ws_error", code);
     });
 
     ws.addEventListener("close", (ev) => {
-      const ce = ev as CloseEvent;
-      socket.disconnect(ce.reason || "ws_close", ce.code);
+      // Peer-provided close text and exception messages can contain request data or credentials.
+      socket.disconnect("ws_close", (ev as CloseEvent).code);
     });
   }
 
@@ -637,16 +678,16 @@ export class GatewayMuxClient {
     this.#state = "reconnecting";
     this.#reconnectTimer = setTimeout(() => {
       this.#reconnectTimer = null;
-      void this.#dial().catch((e) => {
+      void this.#dial().catch(() => {
         this.#dialing = false;
         if (this.#stopped) return;
         const socket = this.#socket;
-        if (socket) socket.disconnect(`dial_error: ${e instanceof Error ? e.message : String(e)}`);
+        if (socket) socket.disconnect("dial_error");
         else this.#scheduleReconnect("dial_error");
       });
     }, delay);
     this.#reconnectTimer.unref?.();
-    this.#record("reconnect_scheduled", { reason: `${reason} in ${delay}ms` });
+    this.#record("reconnect_scheduled", { reason, delayMs: delay });
   }
 
   #clearSocketTimers(): void {
@@ -678,10 +719,9 @@ export class GatewayMuxClient {
     let payload: Uint8Array;
     try {
       ({ ctrl, payload } = decodeEnvelope<GatewayInboundCtrl>(bytes));
-    } catch (e) {
-      const reason = e instanceof Error ? e.message : String(e);
-      this.#record("decode_error", { reason });
-      socket.disconnect(`decode_error: ${reason}`);
+    } catch {
+      this.#record("decode_error");
+      socket.disconnect("decode_error");
       return;
     }
 
@@ -692,15 +732,25 @@ export class GatewayMuxClient {
       }
       case "attach_ok": {
         if (this.#attached) return;
+        if (!Number.isSafeInteger(ctrl.generation)) {
+          socket.disconnect("invalid_attach_generation");
+          return;
+        }
         this.#generation = ctrl.generation;
+        this.#serverBootId = typeof ctrl.server_boot_id === "string" ? ctrl.server_boot_id : undefined;
         this.#attached = true;
+        socket.attachedAt = performance.now();
         this.#state = "attached";
         this.#attempt = 0;
         this.#authRefreshTried = false;
         if (ctrl.limits?.max_frame_bytes) {
           this.#chunkBytes = Math.min(this.#chunkBytes, Math.max(1024, ctrl.limits.max_frame_bytes - 1024));
         }
-        this.#record("attach_ok", { endpoint: targetLabel(this.#entries[this.#entryIdx]!) });
+        const bootId = this.#serverBootId;
+        this.#record("attach_ok", {
+          endpoint: targetLabel(this.#entries[this.#entryIdx]!),
+          ...(bootId && isDiagnosticId(bootId) ? { serverBootIdPrefix: bootId.slice(0, 8) } : {}),
+        });
         this.#startPingLoop(socket);
 
         // The active requests own cancellation intent; discard any unsent copies from the previous socket.
@@ -718,15 +768,22 @@ export class GatewayMuxClient {
       case "accepted": {
         const req = this.#requests.get(ctrl.request_id);
         if (!req || req.state === "done") return;
+        const state = ctrl.state === "uploading" ? "uploading" : "running";
+        req.serverAccepted = true;
+        this.#record("accepted", { requestId: req.requestId, reason: state });
         if (!req.cancelRequested) {
-          req.state = ctrl.state === "uploading" ? "accepted_uploading" : "running";
+          req.state = state === "uploading" ? "accepted_uploading" : "running";
         }
         return;
       }
       case "stream_state": {
         const req = this.#requests.get(ctrl.request_id);
         if (!req || req.state === "done") return;
-        if (ctrl.state === "uploading") {
+        const state = ctrl.state;
+        if (state !== "uploading" && state !== "pending" && state !== "gap" && state !== "unknown") return;
+        req.serverAccepted ||= state !== "unknown";
+        this.#record("stream_state", { requestId: req.requestId, reason: state });
+        if (state === "uploading") {
           req.awaitingResume = false;
           req.state = "accepted_uploading";
           req.nextUploadSeq = (ctrl.req_ack_seq ?? 0) + 1;
@@ -737,31 +794,49 @@ export class GatewayMuxClient {
           this.#scheduleFlush();
           return;
         }
-        if (ctrl.state === "pending") {
+        if (state === "pending") {
           if (!req.cancelRequested) req.state = "running";
           this.#record("req_resume_pending", { requestId: req.requestId, ...(ctrl.latest_seq !== undefined ? { seq: ctrl.latest_seq } : {}) });
           return;
         }
-        if (ctrl.state === "gap") {
+        if (state === "gap") {
           this.#record("req_gap", { requestId: req.requestId, ...(ctrl.latest_seq !== undefined ? { seq: ctrl.latest_seq } : {}) });
           this.#finishWithError(req, new GatewayError("gateway_replay_gap", "Server replay buffer overflowed while disconnected"));
           return;
         }
-        if (ctrl.state === "unknown") {
-          this.#record("req_unknown", { requestId: req.requestId });
-          if (req.cancelRequested) {
-            this.#finish(req);
-            this.#notifyCancelAck(req, "unknown");
-          } else {
-            this.#finishWithError(req, new GatewayError("gateway_stream_unknown", "Request is unknown to gateway on reconnect"));
-          }
-          return;
+        if (req.cancelRequested) {
+          this.#record("req_unknown", { requestId: req.requestId, reason: "cancelled" });
+          this.#finish(req);
+          this.#notifyCancelAck(req, "unknown");
+        } else if (
+          !req.serverAccepted &&
+          req.sentOverWs &&
+          req.sentServerBootId &&
+          req.sentServerBootId === this.#serverBootId &&
+          req.firstSentAt !== undefined &&
+          Date.now() - req.firstSentAt < UNCONFIRMED_REPLAY_WINDOW_MS
+        ) {
+          req.sentOverWs = false;
+          req.awaitingResume = false;
+          req.nextUploadSeq = 0;
+          req.lastRecvSeq = 0;
+          req.unackedFrames = 0;
+          req.unackedBytes = 0;
+          req.state = "queued";
+          this.#removeUpload(req.requestId);
+          this.#uploadRing.unshift(req.requestId);
+          this.#record("req_unknown", { requestId: req.requestId, reason: "requeued_unconfirmed" });
+          this.#scheduleFlush();
+        } else {
+          this.#record("req_unknown", { requestId: req.requestId, reason: "rejected" });
+          this.#finishWithError(req, new GatewayError("gateway_stream_unknown", "Request is unknown to gateway on reconnect"));
         }
         return;
       }
       case "resp_head": {
         const req = this.#requests.get(ctrl.request_id);
         if (!req || req.state === "done") return;
+        req.serverAccepted = true;
         if (req.cancelRequested) return;
         if (ctrl.seq <= req.lastRecvSeq || req.headDelivered) return;
         req.lastRecvSeq = ctrl.seq;
@@ -769,12 +844,13 @@ export class GatewayMuxClient {
         req.state = "streaming";
         req.unackedFrames++;
         this.#maybeAck(req, false);
-        try { req.sink.onHead(ctrl.status, ctrl.headers); } catch (e) { this.#sinkError(req.requestId, e); }
+        try { req.sink.onHead(ctrl.status, ctrl.headers); } catch { this.#sinkError(req.requestId); }
         return;
       }
       case "resp_body": {
         const req = this.#requests.get(ctrl.request_id);
         if (!req || req.state === "done") return;
+        req.serverAccepted = true;
         if (req.cancelRequested) return;
         if (ctrl.seq <= req.lastRecvSeq) return;
         if (ctrl.seq !== req.lastRecvSeq + 1) {
@@ -786,7 +862,7 @@ export class GatewayMuxClient {
         req.unackedBytes += payload.byteLength;
         this.#maybeAck(req, ctrl.eof);
         if (ctrl.eof) this.#finish(req);
-        try { req.sink.onBody(payload, ctrl.eof); } catch (e) { this.#sinkError(req.requestId, e); }
+        try { req.sink.onBody(payload, ctrl.eof); } catch { this.#sinkError(req.requestId); }
         return;
       }
       case "stream_error": {
@@ -803,13 +879,14 @@ export class GatewayMuxClient {
       case "cancel_ack": {
         const req = this.#requests.get(ctrl.request_id);
         if (!req?.cancelRequested) return;
+        if (ctrl.state !== "cancelled" && ctrl.state !== "already_finished" && ctrl.state !== "unknown") return;
         this.#record("cancel_ack", { requestId: req.requestId, reason: ctrl.state });
         this.#finish(req);
         this.#notifyCancelAck(req, ctrl.state);
         return;
       }
       default:
-        this.#record("protocol_error", { reason: `unknown control type ${(ctrl as { type?: unknown }).type ?? "unknown"}` });
+        this.#record("protocol_error", { reason: "unknown_control" });
         socket.disconnect("unknown_control");
         return;
     }
@@ -835,16 +912,16 @@ export class GatewayMuxClient {
     this.#removeUpload(req.requestId);
   }
 
-  #sinkError(requestId: string, error: unknown): void {
-    this.#record("sink_error", { requestId, reason: error instanceof Error ? error.message : String(error) });
+  #sinkError(requestId: string): void {
+    this.#record("sink_error", { requestId });
   }
 
   #notifyError(requestId: string, sink: GatewayStreamSink, error: Error): void {
-    try { sink.onError(error); } catch (e) { this.#sinkError(requestId, e); }
+    try { sink.onError(error); } catch { this.#sinkError(requestId); }
   }
 
   #notifyCancelAck(req: TrackedRequest, state: Extract<GatewayInboundCtrl, { type: "cancel_ack" }>["state"]): void {
-    try { req.sink.onCancelAck?.(state); } catch (e) { this.#sinkError(req.requestId, e); }
+    try { req.sink.onCancelAck?.(state); } catch { this.#sinkError(req.requestId); }
   }
 
   #finishWithError(req: TrackedRequest, err: Error): void {
@@ -916,10 +993,13 @@ export class GatewayMuxClient {
           return;
         }
         req.sentOverWs = true;
+        req.firstSentAt ??= Date.now();
+        req.sentServerBootId = this.#serverBootId;
         req.nextUploadSeq = 1;
         req.state = eof ? "running" : "accepted_uploading";
         sent++;
         if (!eof) this.#uploadRing.push(id);
+        this.#record("req_sent", { requestId: req.requestId });
       } else {
         const seq = req.nextUploadSeq;
         const start = seq * chunkSize;
@@ -963,8 +1043,8 @@ export class GatewayMuxClient {
         return true;
       }
       socket.disconnect("ws_send_closed");
-    } catch (e) {
-      socket.disconnect(`ws_send_error: ${e instanceof Error ? e.message : String(e)}`);
+    } catch {
+      socket.disconnect("ws_send_error");
     }
     return false;
   }

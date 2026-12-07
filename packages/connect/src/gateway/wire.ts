@@ -27,7 +27,7 @@ export type GatewayOutboundCtrl =
   | { type: "cancel"; request_id: string; reason?: string };
 
 export type GatewayInboundCtrl =
-  | { type: "attach_ok"; connection_id: string; generation: number; limits: AttachLimits }
+  | { type: "attach_ok"; connection_id: string; generation: number; limits: AttachLimits; server_boot_id?: string }
   | { type: "pong"; ts?: number }
   | { type: "accepted"; request_id: string; state: "uploading" | "running" }
   | { type: "resp_head"; request_id: string; seq: number; status: number; headers: HeaderPair[] }
