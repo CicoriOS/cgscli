@@ -858,3 +858,469 @@ test("cancelling Response.body ignores late frames without sending CANCEL, while
   await muxAcked.promise;
   expect(muxCancels).toHaveLength(2);
 });
+
+test("high jitter and packet loss: inbound COT stream clears pong timer and replays across drops", async () => {
+  const bootId = "jitter-boot-id";
+  const totalChunks = 24;
+  const logs: string[] = [];
+  let attachCount = 0;
+  let activeWs: { send(data: Uint8Array): void; close(code?: number, reason?: string): void } | null = null;
+  const serverBuffered = new Map<string, Array<{ seq: number; bytes: Uint8Array; eof: boolean }>>();
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  cleanups.push(() => {
+    for (const timer of timers) clearTimeout(timer);
+  });
+
+  // Simulate high jitter (slow open/attach + dropped pongs while resp_body arrives) and 3 mid-stream drops.
+  const srv = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(req, server) {
+      if (server.upgrade(req)) return;
+      return new Response("upgrade failed", { status: 400 });
+    },
+    websocket: {
+      message(ws, raw) {
+        const { ctrl } = decodeEnvelope<GatewayOutboundCtrl>(raw as Uint8Array);
+        if (ctrl.type === "attach") {
+          attachCount++;
+          const gen = attachCount;
+          timers.push(setTimeout(() => {
+            ws.send(encodeEnvelope({
+              type: "attach_ok",
+              connection_id: ctrl.connection_id,
+              generation: gen,
+              server_boot_id: bootId,
+              limits: { max_frame_bytes: 65536, max_body_bytes: 1024 * 1024, replay_buffer_bytes: 1024 * 1024 },
+            }));
+            for (const cursor of ctrl.streams ?? []) {
+              const frames = serverBuffered.get(cursor.request_id) ?? [];
+              for (const frame of frames) {
+                if (frame.seq > cursor.resp_seq) {
+                  ws.send(encodeEnvelope({ type: "resp_body", request_id: cursor.request_id, seq: frame.seq, eof: frame.eof }, frame.bytes));
+                }
+              }
+            }
+            activeWs = ws;
+          }, gen === 1 ? 12 : 6));
+          return;
+        }
+        if (ctrl.type === "ping") {
+          // Intentionally drop pong during streaming so liveness relies on active inbound frames.
+          return;
+        }
+        if (ctrl.type === "req_head") {
+          const id = ctrl.request_id;
+          ws.send(encodeEnvelope({ type: "accepted", request_id: id, state: "running" }));
+          const frames: Array<{ seq: number; bytes: Uint8Array; eof: boolean }> = [];
+          serverBuffered.set(id, frames);
+          ws.send(encodeEnvelope({ type: "resp_head", request_id: id, seq: 1, status: 200, headers: [["content-type", "text/event-stream"]] }));
+          let idx = 0;
+          const pushNext = () => {
+            if (idx >= totalChunks) return;
+            idx++;
+            const seq = idx + 1;
+            const eof = idx === totalChunks;
+            const text = idx <= 16
+              ? `data: {"choices":[{"delta":{"reasoning_content":"think-${idx} "}}]}\n\n`
+              : `data: {"choices":[{"delta":{"content":"ans-${idx} "}}]}\n\n`;
+            const bytes = new TextEncoder().encode(text);
+            frames.push({ seq, bytes, eof });
+            // Inject 3 mid-stream packet-loss drops (chunks 6, 13, 19) while server keeps generating.
+            if (idx === 6 || idx === 13 || idx === 19) {
+              try { activeWs?.close(1006, "packet loss"); } catch {}
+              activeWs = null;
+            } else if (activeWs) {
+              try {
+                activeWs.send(encodeEnvelope({ type: "resp_body", request_id: id, seq, eof }, bytes));
+              } catch {}
+            }
+            if (!eof) {
+              // Jitter between 5ms and 16ms across slow COT deltas.
+              timers.push(setTimeout(pushNext, idx % 3 === 0 ? 16 : 5));
+            }
+          };
+          timers.push(setTimeout(pushNext, 6));
+        }
+      },
+    },
+  });
+  cleanups.push(() => srv.stop(true));
+
+  class JitterSocket extends EventTarget {
+    readonly #inner: WebSocket;
+    constructor(url: string, init: SocketInit) {
+      super();
+      this.#inner = new WebSocket(url, init as unknown as string[]);
+      this.#inner.binaryType = "arraybuffer";
+      this.#inner.addEventListener("open", () => {
+        timers.push(setTimeout(() => this.dispatchEvent(new Event("open")), 22));
+      });
+      this.#inner.addEventListener("message", (ev) => {
+        this.dispatchEvent(new MessageEvent("message", { data: (ev as MessageEvent).data }));
+      });
+      this.#inner.addEventListener("close", (ev) => {
+        const ce = ev as CloseEvent;
+        this.dispatchEvent(new CloseEvent("close", { code: ce.code, reason: ce.reason }));
+      });
+      this.#inner.addEventListener("error", () => {
+        this.dispatchEvent(new Event("error"));
+      });
+    }
+    get readyState() { return this.#inner.readyState; }
+    send(data: string | ArrayBuffer | Uint8Array) { this.#inner.send(data as string | BufferSource); }
+    close(code?: number, reason?: string) { this.#inner.close(code, reason); }
+  }
+
+  // Deliberately uses real timers to test real socket ping/pong/open/attach timers under jitter.
+  const mux = new GatewayMuxClient({
+    upstream: "https://jitter.example",
+    accessToken: "cgc_jitter",
+    pingIntervalMs: 12,
+    pongTimeoutMs: 32,
+    openTimeoutMs: 80,
+    attachTimeoutMs: 80,
+    reconnectBaseMs: 4,
+    log: (line) => logs.push(line),
+    webSocket: (_url, init) => new JitterSocket(`ws://127.0.0.1:${srv.port}/cgi/gateway/ws`, init) as unknown as WebSocket,
+  });
+  cleanups.push(() => mux.stop());
+
+  const response = await mux.fetch(new Request("https://local/v1/chat/completions", { method: "POST", body: '{"model":"kimi-k3.1-pro"}' }));
+  expect(response.status).toBe(200);
+  const body = await response.text();
+  for (let i = 1; i <= 16; i++) expect(body).toContain(`"think-${i} "`);
+  for (let i = 17; i <= totalChunks; i++) expect(body).toContain(`"ans-${i} "`);
+  expect(attachCount).toBeGreaterThanOrEqual(4);
+  // Active inbound SSE frames kept pongTimer from firing ping_timeout despite dropped pongs.
+  expect(mux.status().timeline.some((e) => e.event === "ping_timeout")).toBe(false);
+});
+
+test("TCP RST switching: skips RST origins immediately without backoff and resumes active stream on healthy route", async () => {
+  const logs: string[] = [];
+  const dialedHosts: string[] = [];
+  const rstAttempts: number[] = [];
+  const deliveredChunks: Array<{ seq: number; text: string }> = [];
+  let healthyAttachCount = 0;
+
+  const srv = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(req, server) {
+      if (server.upgrade(req)) return;
+      return new Response("upgrade failed", { status: 400 });
+    },
+    websocket: {
+      message(ws, raw) {
+        const { ctrl } = decodeEnvelope<GatewayOutboundCtrl>(raw as Uint8Array);
+        if (ctrl.type === "attach") {
+          healthyAttachCount++;
+          ws.send(encodeEnvelope({
+            type: "attach_ok",
+            connection_id: ctrl.connection_id,
+            generation: healthyAttachCount,
+            server_boot_id: "single-backend-boot",
+            limits: { max_frame_bytes: 65536, max_body_bytes: 65536, replay_buffer_bytes: 65536 },
+          }));
+          if (healthyAttachCount === 2 && ctrl.streams?.length) {
+            const id = ctrl.streams[0]!.request_id;
+            ws.send(encodeEnvelope({ type: "resp_body", request_id: id, seq: 3, eof: true }, new TextEncoder().encode("after-rst-switch")));
+          }
+          return;
+        }
+        if (ctrl.type === "req_head") {
+          ws.send(encodeEnvelope({ type: "accepted", request_id: ctrl.request_id, state: "running" }));
+          ws.send(encodeEnvelope({ type: "resp_head", request_id: ctrl.request_id, seq: 1, status: 200, headers: [] }));
+          ws.send(encodeEnvelope({ type: "resp_body", request_id: ctrl.request_id, seq: 2, eof: false }, new TextEncoder().encode("before-drop-")));
+          queueMicrotask(() => ws.close(1006, "edge drop"));
+        }
+      },
+    },
+  });
+  cleanups.push(() => srv.stop(true));
+
+  class RstSocket extends EventTarget {
+    readyState: number = WebSocket.CONNECTING;
+    constructor(readonly url: string) {
+      super();
+      rstAttempts.push(Date.now());
+      queueMicrotask(() => {
+        this.readyState = WebSocket.CLOSED;
+        const ev = new Event("error") as Event & { message?: string };
+        ev.message = "ECONNRESET";
+        this.dispatchEvent(ev);
+        this.dispatchEvent(new CloseEvent("close", { code: 1006 }));
+      });
+    }
+    send() {}
+    close() { this.readyState = WebSocket.CLOSED; }
+  }
+
+  const mux = new GatewayMuxClient({
+    upstream: ["https://healthy-a.example", "https://rst-b.example", "https://rst-c.example"],
+    cloudflare: { enabled: false },
+    accessToken: "cgc_rst",
+    reconnectBaseMs: 500,
+    reconnectMaxMs: 5000,
+    log: (line) => logs.push(line),
+    webSocket: (url, init) => {
+      dialedHosts.push(new URL(url).hostname);
+      if (url.includes("rst-")) return new RstSocket(url) as unknown as WebSocket;
+      return new WebSocket(`ws://127.0.0.1:${srv.port}/cgi/gateway/ws`, init as unknown as string[]);
+    },
+  });
+  cleanups.push(() => mux.stop());
+
+  const started = Date.now();
+  const res = await mux.fetch(new Request("https://local/v1/chat/completions", { method: "POST", body: "{}" }));
+  const elapsed = Date.now() - started;
+  expect(await res.text()).toBe("before-drop-after-rst-switch");
+  expect(dialedHosts).toEqual(["healthy-a.example", "rst-b.example", "rst-c.example", "healthy-a.example"]);
+  // Two dead RST entries and one active drop must complete well under the 500ms backoff floor.
+  expect(elapsed).toBeLessThan(250);
+  expect(logs.some((line) => line.includes("ws_error_ECONNRESET"))).toBe(true);
+  expect(mux.status().timeline).toContainEqual(expect.objectContaining({ event: "ws_error", reason: "ECONNRESET" }));
+  expect(deliveredChunks).toEqual([]);
+});
+
+test("shortened TTLs: enforces unconfirmed replay deadline, rejects post-completion swept stream, and handles 4401 token expiry", async () => {
+  const bootId = "short-ttl-boot";
+  const agentDir = tmpDir("gw-short-ttl-");
+  const seenAuth: string[] = [];
+  let refreshCalls = 0;
+  let serverGeneration = 0;
+  const sweptRequests = new Set<string>();
+
+  const authSrv = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(req) {
+      if (new URL(req.url).pathname === "/cgi/client/auth/token") {
+        refreshCalls++;
+        return Response.json({
+          access_token: `cgc_fresh_${refreshCalls}`,
+          refresh_token: `cgr_fresh_${refreshCalls}`,
+          expires_in: 3600,
+        });
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+  cleanups.push(() => authSrv.stop(true));
+
+  writeAccount(agentDir, {
+    baseUrl: `http://127.0.0.1:${authSrv.port}`,
+    accessToken: "cgc_short_1",
+    refreshToken: "cgr_short_1",
+    expiresAt: Date.now() + 300_000,
+    userId: 1,
+    deviceId: 11,
+    models: [],
+    pricing: {},
+  });
+  const tokenManager = createTokenManager({ agentDir, via: (r) => fetch(r) });
+  let simNow = Date.now();
+  const clock = spyOn(Date, "now");
+  cleanups.push(() => clock.mockRestore());
+  clock.mockImplementation(() => simNow);
+
+  const wsSrv = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(req, server) {
+      const auth = req.headers.get("authorization") ?? "";
+      seenAuth.push(auth);
+      if (server.upgrade(req)) return;
+      return new Response("bad", { status: 400 });
+    },
+    websocket: {
+      message(ws, raw) {
+        const { ctrl } = decodeEnvelope<GatewayOutboundCtrl>(raw as Uint8Array);
+        if (ctrl.type === "attach") {
+          serverGeneration++;
+          if (ctrl.streams?.some((cursor) => sweptRequests.has(cursor.request_id))) {
+            simNow += 25;
+          }
+          ws.send(encodeEnvelope({
+            type: "attach_ok",
+            connection_id: ctrl.connection_id,
+            generation: serverGeneration,
+            server_boot_id: bootId,
+            limits: { max_frame_bytes: 65536, max_body_bytes: 65536, replay_buffer_bytes: 65536 },
+          }));
+          for (const cursor of ctrl.streams ?? []) {
+            if (sweptRequests.has(cursor.request_id)) {
+              ws.send(encodeEnvelope({ type: "stream_state", request_id: cursor.request_id, state: "unknown" }));
+            } else {
+              ws.send(encodeEnvelope({ type: "resp_body", request_id: cursor.request_id, seq: cursor.resp_seq + 1, eof: true }, new TextEncoder().encode("resumed-after-4401")));
+            }
+          }
+          return;
+        }
+        if (ctrl.type === "req_head") {
+          if (ctrl.path === "/v1/unconfirmed-expired") {
+            // Never accepted; simulate server dropping before registering.
+            sweptRequests.add(ctrl.request_id);
+            ws.close(1006, "drop-before-accept");
+            return;
+          }
+          if (ctrl.path === "/v1/swept-after-accept") {
+            ws.send(encodeEnvelope({ type: "accepted", request_id: ctrl.request_id, state: "running" }));
+            ws.send(encodeEnvelope({ type: "resp_head", request_id: ctrl.request_id, seq: 1, status: 200, headers: [] }));
+            ws.send(encodeEnvelope({ type: "resp_body", request_id: ctrl.request_id, seq: 2, eof: false }, new TextEncoder().encode("partial-")));
+            sweptRequests.add(ctrl.request_id);
+            ws.close(1006, "swept-while-offline");
+            return;
+          }
+          ws.send(encodeEnvelope({ type: "accepted", request_id: ctrl.request_id, state: "running" }));
+          ws.send(encodeEnvelope({ type: "resp_head", request_id: ctrl.request_id, seq: 1, status: 200, headers: [] }));
+          ws.send(encodeEnvelope({ type: "resp_body", request_id: ctrl.request_id, seq: 2, eof: false }, new TextEncoder().encode("part1-")));
+          ws.close(4401, "short token ttl expired");
+        }
+      },
+    },
+  });
+  cleanups.push(() => wsSrv.stop(true));
+
+  // 1. Shortened unconfirmedReplayWindowMs (20ms) rejects unconfirmed unknown once simulated elapsed exceeds TTL.
+  const unconfirmedMux = new GatewayMuxClient({
+    upstream: "https://short-ttl.example",
+    accessToken: "cgc_short",
+    unconfirmedReplayWindowMs: 20,
+    reconnectBaseMs: 5,
+    webSocket: (_url, init) => new WebSocket(`ws://127.0.0.1:${wsSrv.port}/cgi/gateway/ws`, init as unknown as string[]),
+  });
+  cleanups.push(() => unconfirmedMux.stop());
+  await expect(
+    unconfirmedMux.fetch(new Request("https://local/v1/unconfirmed-expired", { method: "POST", body: "{}" })),
+  ).rejects.toMatchObject({ code: "gateway_stream_unknown" });
+  expect(unconfirmedMux.activeRequestCount()).toBe(0);
+  clock.mockRestore();
+  unconfirmedMux.stop();
+  // 2. Shortened server completed_ttl sweeps accepted stream while disconnected -> client rejects without replay,
+  // then short token TTL triggers 4401 -> refresh -> same connection_id resumes cleanly.
+  const tokenMux = new GatewayMuxClient({
+    upstream: "https://short-ttl.example",
+    tokenManager,
+    reconnectBaseMs: 5,
+    webSocket: (_url, init) => new WebSocket(`ws://127.0.0.1:${wsSrv.port}/cgi/gateway/ws`, init as unknown as string[]),
+  });
+  cleanups.push(() => tokenMux.stop());
+  const sweptRes = await tokenMux.fetch(new Request("https://local/v1/swept-after-accept", { method: "POST", body: "{}" }));
+  await expect(sweptRes.text()).rejects.toMatchObject({ code: "gateway_stream_unknown" });
+  expect(tokenMux.activeRequestCount()).toBe(0);
+
+  const tokenRes = await tokenMux.fetch(new Request("https://local/v1/chat/completions", { method: "POST", body: "{}" }));
+  expect(await tokenRes.text()).toBe("part1-resumed-after-4401");
+  expect(refreshCalls).toBe(1);
+  expect(seenAuth).toContain("Bearer cgc_fresh_1");
+});
+
+test("ADR 0092: RemoteUnit replaces stopped GatewayMuxClient on existing and new infer IPC channels without restarting daemon", async () => {
+  const dir = tmpDir("gw-replace-");
+  const agentDir = path.join(dir, "agent");
+  fs.mkdirSync(agentDir, { recursive: true });
+  writeAccount(agentDir, {
+    baseUrl: "https://replace.example",
+    accessToken: "cgc_initial",
+    refreshToken: "cgr_initial",
+    expiresAt: Date.now() + 3600_000,
+    userId: 1,
+    deviceId: 12,
+    models: [],
+    pricing: {},
+  });
+  const verifier = await createPasswordVerifier("pw-12345678");
+  const logs: string[] = [];
+  const seenAttachIds: string[] = [];
+  let reject4403 = true;
+
+  const wsSrv = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(req, server) {
+      if (server.upgrade(req)) return;
+      return new Response("bad", { status: 400 });
+    },
+    websocket: {
+      open(ws) {
+        if (reject4403) ws.close(4403, "temporarily forbidden");
+      },
+      message(ws, raw) {
+        const { ctrl } = decodeEnvelope<GatewayOutboundCtrl>(raw as Uint8Array);
+        if (ctrl.type === "attach") {
+          seenAttachIds.push(ctrl.connection_id);
+          ws.send(encodeEnvelope({
+            type: "attach_ok",
+            connection_id: ctrl.connection_id,
+            generation: 1,
+            limits: { max_frame_bytes: 65536, max_body_bytes: 65536, replay_buffer_bytes: 65536 },
+          }));
+          return;
+        }
+        if (ctrl.type === "req_head") {
+          ws.send(encodeEnvelope({ type: "accepted", request_id: ctrl.request_id, state: "running" }));
+          ws.send(encodeEnvelope({ type: "resp_head", request_id: ctrl.request_id, seq: 1, status: 200, headers: [] }));
+          ws.send(encodeEnvelope({ type: "resp_body", request_id: ctrl.request_id, seq: 2, eof: true }, new TextEncoder().encode("recovered-via-replacement")));
+        }
+      },
+    },
+  });
+  cleanups.push(() => wsSrv.stop(true));
+
+  const unit = new RemoteUnit({
+    file: path.join(dir, "remote.json"),
+    createHost: () => { throw new Error("not used"); },
+    createLink: () => { throw new Error("not used"); },
+    api: async () => ({ allowed: false, enabled: false }),
+    createVerifier: async () => verifier,
+    now: Date.now,
+    warn: (msg) => logs.push(msg),
+    gatewayWebSocket: (_url, init) => new WebSocket(`ws://127.0.0.1:${wsSrv.port}/cgi/gateway/ws`, init as unknown as string[]),
+  });
+  await unit.init();
+  cleanups.push(() => unit.stop());
+
+  const existingCli = createDaemonGatewayTransport({
+    agentDir,
+    dataDir: path.join(dir, "connect"),
+    upstream: ["https://replace.example"],
+    openTunnel: async () => {
+      const pair = makeTunnelPair();
+      unit.attach(pair.daemon as never, `${INFER_CHANNEL_PREFIX}existing`);
+      return pair.client;
+    },
+  });
+  cleanups.push(() => existingCli.close());
+
+  // First request hits 4403 and stops the first GatewayMuxClient instance.
+  await expect(existingCli.fetch(new Request("https://local/v1/messages", { method: "POST", body: "{}" }))).rejects.toMatchObject({
+    code: "gateway_auth_forbidden",
+  });
+  const firstConnId = unit.gatewayStatus().connections[0]!.connectionId;
+  expect(unit.gatewayStatus().connections[0]!.state).toBe("stopped");
+
+  // Once permissions recover, BOTH the existing IPC channel AND a new IPC channel transparently replace the stopped instance.
+  reject4403 = false;
+  const res1 = await existingCli.fetch(new Request("https://local/v1/messages", { method: "POST", body: "{}" }));
+  expect(await res1.text()).toBe("recovered-via-replacement");
+
+  const newCli = createDaemonGatewayTransport({
+    agentDir,
+    dataDir: path.join(dir, "connect"),
+    upstream: ["https://replace.example"],
+    openTunnel: async () => {
+      const pair = makeTunnelPair();
+      unit.attach(pair.daemon as never, `${INFER_CHANNEL_PREFIX}new`);
+      return pair.client;
+    },
+  });
+  cleanups.push(() => newCli.close());
+  const res2 = await newCli.fetch(new Request("https://local/v1/messages", { method: "POST", body: "{}" }));
+  expect(await res2.text()).toBe("recovered-via-replacement");
+
+  expect(seenAttachIds).toHaveLength(1);
+  expect(seenAttachIds[0]).not.toBe(firstConnId);
+  expect(logs.some((line) => line.includes("gateway replacement_started"))).toBe(true);
+  expect(logs.some((line) => line.includes("gateway replacement_ready"))).toBe(true);
+});

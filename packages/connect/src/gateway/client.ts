@@ -102,13 +102,15 @@ export interface GatewayMuxOptions {
   cloudflareHooks?: { probe?: typeof probeIp; loadRanges?: typeof loadRanges };
   pingIntervalMs?: number;
   pongTimeoutMs?: number;
+  openTimeoutMs?: number;
+  attachTimeoutMs?: number;
+  unconfirmedReplayWindowMs?: number;
   reconnectBaseMs?: number;
   reconnectMaxMs?: number;
   chunkBytes?: number;
   maxTimelineEvents?: number;
   log?: (msg: string) => void;
 }
-
 interface TrackedRequest {
   requestId: string;
   method: string;
@@ -159,6 +161,9 @@ export class GatewayMuxClient {
   readonly #cfHooks: { probe?: typeof probeIp; loadRanges?: typeof loadRanges };
   readonly #pingIntervalMs: number;
   readonly #pongTimeoutMs: number;
+  readonly #openTimeoutMs: number;
+  readonly #attachTimeoutMs: number;
+  readonly #unconfirmedReplayWindowMs: number;
   readonly #reconnectBaseMs: number;
   readonly #reconnectMaxMs: number;
   #chunkBytes: number;
@@ -175,15 +180,16 @@ export class GatewayMuxClient {
   #socket: GatewaySocket | null = null;
   #attached = false;
   #attempt = 0;
-  #authRefreshTried = false;
+  #roundFailures = 0;
+  #authRefreshCount = 0;
   #attachTimer: ReturnType<typeof setTimeout> | null = null;
   #pingTimer: ReturnType<typeof setInterval> | null = null;
   #pongTimer: ReturnType<typeof setTimeout> | null = null;
   #reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   #dialing = false;
   #stopped = false;
+  #stopError?: Error;
   #flushScheduled = false;
-
   readonly #requests = new Map<string, TrackedRequest>();
   readonly #ctrlQueue: GatewayOutboundCtrl[] = [];
   #uploadRing: string[] = [];
@@ -209,6 +215,9 @@ export class GatewayMuxClient {
     this.#cfHooks = o.cloudflareHooks ?? {};
     this.#pingIntervalMs = o.pingIntervalMs ?? 15_000;
     this.#pongTimeoutMs = o.pongTimeoutMs ?? 10_000;
+    this.#openTimeoutMs = o.openTimeoutMs ?? o.pongTimeoutMs ?? 15_000;
+    this.#attachTimeoutMs = o.attachTimeoutMs ?? o.pongTimeoutMs ?? 15_000;
+    this.#unconfirmedReplayWindowMs = o.unconfirmedReplayWindowMs ?? UNCONFIRMED_REPLAY_WINDOW_MS;
     this.#reconnectBaseMs = o.reconnectBaseMs ?? 500;
     this.#reconnectMaxMs = o.reconnectMaxMs ?? 15_000;
     this.#chunkBytes = o.chunkBytes ?? DEFAULT_CHUNK_BYTES;
@@ -220,6 +229,9 @@ export class GatewayMuxClient {
     return this.#connectionId;
   }
 
+  stopError(): Error | undefined {
+    return this.#stopError;
+  }
   status(): GatewayStatus {
     const current = this.#entries[this.#entryIdx];
     return {
@@ -238,7 +250,7 @@ export class GatewayMuxClient {
 
   submit(spec: GatewayRequestSpec, sink: GatewayStreamSink): { requestId: string; cancel: (reason?: string) => void } {
     if (this.#stopped) {
-      const err = new GatewayError("gateway_stopped", "GatewayMuxClient is stopped");
+      const err = this.#stopError ?? new GatewayError("gateway_stopped", "GatewayMuxClient is stopped");
       queueMicrotask(() => this.#notifyError(spec.requestId ?? "", sink, err));
       return { requestId: spec.requestId ?? "", cancel: () => {} };
     }
@@ -356,8 +368,8 @@ export class GatewayMuxClient {
   #stop(error: Error): void {
     if (this.#stopped) return;
     this.#stopped = true;
+    this.#stopError = error;
     this.#state = "stopped";
-    this.#clearTimers();
     const socket = this.#socket;
     this.#socket = null;
     this.#attached = false;
@@ -545,22 +557,29 @@ export class GatewayMuxClient {
         });
 
         if (this.#stopped) return;
-        if (code === 4401 && this.#tokenManager && !this.#authRefreshTried) {
-          this.#authRefreshTried = true;
-          this.#dialing = true;
-          void this.#refreshAndReconnect(ep);
+        if (code === 4401) {
+          if (this.#tokenManager && this.#authRefreshCount < 2) {
+            this.#authRefreshCount++;
+            this.#dialing = true;
+            void this.#refreshAndReconnect(ep);
+            return;
+          }
+          this.#stop(new GatewayError("gateway_auth_forbidden", "Gateway closed with 4401"));
           return;
         }
         if (code === 4403 || code === 4409) {
           this.#stop(new GatewayError("gateway_auth_forbidden", `Gateway closed with ${code}`));
           return;
         }
+        if (!wasAttached) this.#roundFailures++;
+        else this.#roundFailures = 0;
         if (!wasAttached || code !== 4009) this.#rotateEntry(reason);
-        this.#scheduleReconnect(reason, immediate || (!wasAttached && this.#entries.length > 1 && this.#attempt === 0));
+        const fastPreAttachRotate = !wasAttached && this.#entries.length > 1 && this.#roundFailures < this.#entries.length;
+        this.#scheduleReconnect(reason, Boolean(immediate || fastPreAttachRotate));
       },
     };
     this.#socket = socket;
-    this.#attachTimer = setTimeout(() => socket.disconnect("ws_open_timeout"), this.#pongTimeoutMs);
+    this.#attachTimer = setTimeout(() => socket.disconnect("ws_open_timeout"), this.#openTimeoutMs);
     this.#attachTimer.unref?.();
 
     ws.addEventListener("open", () => {
@@ -575,7 +594,7 @@ export class GatewayMuxClient {
       }
       // Heartbeats start after attach_ok, so an open socket must not wait for it indefinitely.
       if (this.#attachTimer) { clearTimeout(this.#attachTimer); this.#attachTimer = null; }
-      this.#attachTimer = setTimeout(() => socket.disconnect("attach_timeout"), this.#pongTimeoutMs);
+      this.#attachTimer = setTimeout(() => socket.disconnect("attach_timeout"), this.#attachTimeoutMs);
       this.#attachTimer.unref?.();
       this.#record("attach", {
         endpoint: ep,
@@ -617,8 +636,9 @@ export class GatewayMuxClient {
       if (this.#socket !== socket) return;
       const msg = (ev as ErrorEvent)?.message ?? "";
       const code = !opened && /401|unauthorized/i.test(msg) ? 4401 : undefined;
-      this.#record("ws_error", { endpoint: ep, ...(code !== undefined ? { code } : {}) });
-      socket.disconnect("ws_error", code);
+      const netCode = /\b(ECONNRESET|ETIMEDOUT|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|EPIPE)\b/i.exec(msg)?.[1]?.toUpperCase();
+      this.#record("ws_error", { endpoint: ep, ...(code !== undefined ? { code } : {}), ...(netCode ? { reason: netCode } : {}) });
+      socket.disconnect(netCode ? `ws_error_${netCode}` : "ws_error", code);
     });
 
     ws.addEventListener("close", (ev) => {
@@ -636,6 +656,7 @@ export class GatewayMuxClient {
         this.#stop(new GatewayError("not_logged_in", "Session expired"));
         return;
       }
+      this.#dialing = false;
       this.#scheduleReconnect("auth_refreshed", true);
     } catch (e) {
       if (this.#stopped) return;
@@ -643,6 +664,7 @@ export class GatewayMuxClient {
         this.#stop(new GatewayError("token_revoked", "Device token revoked"));
         return;
       }
+      this.#dialing = false;
       this.#scheduleReconnect("auth_refresh_failed");
     } finally {
       this.#dialing = false;
@@ -672,6 +694,7 @@ export class GatewayMuxClient {
       this.#state = "idle";
       return;
     }
+    if (!immediate) this.#roundFailures = 0;
     const delay = immediate
       ? 0
       : Math.min(this.#reconnectMaxMs, this.#reconnectBaseMs * 2 ** Math.min(this.#attempt++, 8));
@@ -724,10 +747,11 @@ export class GatewayMuxClient {
       socket.disconnect("decode_error");
       return;
     }
+    // Any valid inbound frame proves the peer -> client link is alive under high-jitter/burst traffic.
+    if (this.#pongTimer) { clearTimeout(this.#pongTimer); this.#pongTimer = null; }
 
     switch (ctrl.type) {
       case "pong": {
-        if (this.#pongTimer) { clearTimeout(this.#pongTimer); this.#pongTimer = null; }
         return;
       }
       case "attach_ok": {
@@ -742,7 +766,8 @@ export class GatewayMuxClient {
         socket.attachedAt = performance.now();
         this.#state = "attached";
         this.#attempt = 0;
-        this.#authRefreshTried = false;
+        this.#roundFailures = 0;
+        this.#authRefreshCount = 0;
         if (ctrl.limits?.max_frame_bytes) {
           this.#chunkBytes = Math.min(this.#chunkBytes, Math.max(1024, ctrl.limits.max_frame_bytes - 1024));
         }
@@ -814,7 +839,7 @@ export class GatewayMuxClient {
           req.sentServerBootId &&
           req.sentServerBootId === this.#serverBootId &&
           req.firstSentAt !== undefined &&
-          Date.now() - req.firstSentAt < UNCONFIRMED_REPLAY_WINDOW_MS
+          Date.now() - req.firstSentAt < this.#unconfirmedReplayWindowMs
         ) {
           req.sentOverWs = false;
           req.awaitingResume = false;

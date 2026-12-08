@@ -306,8 +306,8 @@ export class DaemonInferChannel {
   readonly #uploads = new Map<string, { method: string; path: string; headers: HeaderPair[]; chunks: Uint8Array[]; nextSeq: number }>();
   readonly #attachedRequests = new Map<string, { cancel: ReturnType<GatewayMuxClient["submit"]>["cancel"]; nextSeq: number }>();
   #client: GatewayMuxClient | null = null;
+  #hello: Extract<IpcGatewayCtrl, { type: "ipc_hello" }> | null = null;
   #ended = false;
-
   constructor(
     tunnel: DaemonTunnelLike,
     resolveClient: (hello: Extract<IpcGatewayCtrl, { type: "ipc_hello" }>) => GatewayMuxClient,
@@ -350,6 +350,7 @@ export class DaemonInferChannel {
     this.#uploads.clear();
     this.#attachedRequests.clear();
     this.#client = null;
+    this.#hello = null;
     try { this.#onClose(); } catch { /* owner teardown must not escape the tunnel callback */ }
   }
 
@@ -367,6 +368,7 @@ export class DaemonInferChannel {
     if (this.#ended) return;
     const { ctrl, payload } = decodeEnvelope<IpcGatewayCtrl>(packet);
     if (ctrl.type === "ipc_hello") {
+      this.#hello = ctrl;
       this.#client = this.#resolveClient(ctrl);
       this.#send({ type: "ipc_hello_ok", connection_id: this.#client.connectionId() });
       return;
@@ -437,6 +439,9 @@ export class DaemonInferChannel {
   }
 
   #submitToGateway(spec: GatewayRequestSpec): void {
+    if (this.#client?.status().state === "stopped" && this.#hello) {
+      this.#client = this.#resolveClient(this.#hello);
+    }
     const client = this.#client;
     if (!client || !spec.requestId) return;
     const id = spec.requestId;

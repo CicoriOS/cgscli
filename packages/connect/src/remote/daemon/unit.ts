@@ -687,7 +687,13 @@ export class RemoteUnit {
   #gatewayFor(hello: Extract<IpcGatewayCtrl, { type: "ipc_hello" }>): GatewayMuxClient {
     const key = JSON.stringify({ agentDir: hello.agentDir, upstream: hello.upstream });
     const existing = this.#gateways.get(key);
-    if (existing) return existing.client;
+    if (existing && existing.client.status().state !== "stopped") return existing.client;
+    if (existing) {
+      const reason = existing.client.stopError()?.message ?? "gateway_stopped";
+      this.#deps.warn?.(`gateway replacement_started conn=${existing.client.connectionId().slice(0, 8)} (${reason})`);
+      existing.router.stop();
+      this.#gateways.delete(key);
+    }
     const env = { ...process.env, ...(hello.env ?? {}) };
     const router = createRouter({
       upstream: hello.upstream,
@@ -710,6 +716,9 @@ export class RemoteUnit {
       ...(this.#deps.gatewayWebSocket ? { webSocket: this.#deps.gatewayWebSocket } : {}),
     });
     this.#gateways.set(key, { client, router });
+    if (existing) {
+      this.#deps.warn?.(`gateway replacement_ready conn=${client.connectionId().slice(0, 8)}`);
+    }
     return client;
   }
 
