@@ -2,8 +2,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
+  CliProviderCommands,
   PROVIDER_PRESETS,
   ProviderError,
   ProviderService,
@@ -124,6 +125,25 @@ class FakeCommands implements ProviderCommandPort {
 function service(commands: FakeCommands, now = () => 1_000): ProviderService {
   return new ProviderService({ agentDir: agentDir(), commands, now });
 }
+
+test("the provider CLI hides both status and login children, preserving their respective stdin modes", async () => {
+  const base = [process.execPath, "-e", "void 0", "--"];
+  const commands = new CliProviderCommands(base, { cwd: import.meta.dir });
+  const spawn = spyOn(Bun, "spawn");
+  try {
+    const result = commands.run(["usage", "accounts"]);
+    const login = commands.login(["auth-broker", "login"]);
+    const loginExit = new Promise<number>((resolve) => login.onExit(resolve));
+    expect(await result).toEqual({ code: 0, stdout: "", stderr: "" });
+    expect(await loginExit).toBe(0);
+    expect(spawn.mock.calls).toEqual([
+      [[...base, "usage", "accounts"], expect.objectContaining({ stdin: "ignore", windowsHide: true })],
+      [[...base, "auth-broker", "login"], expect.objectContaining({ stdin: "pipe", windowsHide: true })],
+    ]);
+  } finally {
+    spawn.mockRestore();
+  }
+});
 
 describe("omp payload projection", () => {
   test("the OAuth catalog drops CGS and keeps a stable order", () => {

@@ -616,6 +616,7 @@ export class CliProviderCommands implements ProviderCommandPort {
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
+      windowsHide: true,
     });
     let timer: ReturnType<typeof setTimeout> | undefined;
     if (options.timeoutMs) timer = setTimeout(() => proc.kill(), options.timeoutMs);
@@ -634,6 +635,7 @@ export class CliProviderCommands implements ProviderCommandPort {
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
+      windowsHide: true,
     });
     const data: Array<(chunk: string) => void> = [];
     const exits: Array<(code: number, stderr: string) => void> = [];
