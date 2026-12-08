@@ -1,9 +1,12 @@
 import { expect, test } from "bun:test";
 import { DEFAULT_CANDIDATES, candidatesFrom, logicalOrigin } from "../defaults.ts";
 
-test("default compiled seed is https://ai.cicori.com", () => {
-  expect(candidatesFrom({})).toEqual(["https://ai.cicori.com"]);
-  expect(DEFAULT_CANDIDATES.some((c) => c.includes("tmp.cnklp"))).toBe(false);
+test("compiled seeds are the server-declared exact hosts, not a single entry", () => {
+  expect(DEFAULT_CANDIDATES.length).toBeGreaterThan(1);
+  for (const seed of DEFAULT_CANDIDATES) {
+    expect(seed.startsWith("https://")).toBe(true);
+    expect(seed.includes("*")).toBe(false);
+  }
 });
 
 test("CGS_BASE_URL replaces the candidate list entirely", () => {
