@@ -29,7 +29,7 @@ jobs:
       - name: Pack
         run: |
           tag="$GITHUB_REF_NAME"
-          bun scripts/pack-release.ts "${tag##*-cgs.}" --out-dir "$RUNNER_TEMP/release"
+          bun scripts/pack-release.ts "${tag##*-cgs.}" --omp-dir /tmp/omp-build --out-dir "$RUNNER_TEMP/release"
           test -f "$RUNNER_TEMP/release/cicori-cgs-${tag#v}.tgz"
           mkdir release && cp "$RUNNER_TEMP/release/cicori-cgs-${tag#v}.tgz" release/
       - name: Smoke test the tarball
