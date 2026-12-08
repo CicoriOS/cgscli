@@ -187,7 +187,7 @@ export async function selectDashboardOrigin(
       if (proxy) init.proxy = proxy;
       const res = await f(new URL(HEALTH_PATH, origin).toString(), init);
       await res.arrayBuffer().catch(() => {});
-      if (res.status < 400) return origin;
+      if (res.status === 200 || res.status === 204 || res.status === 301 || res.status === 302) return origin;
     } catch {
       if (options.signal?.aborted) break;
     }

@@ -185,7 +185,7 @@ export function createHandlers(ctx: SidecarContext, deps: LoginDeps = {}): CallH
       const domains = await fetchSiteDomains(f, trafficBase, signal);
       const loginBase = await selectDashboardOrigin(trafficBase, domains, candidatesFrom(env), {
         allowServerListed: !env.CGS_BASE_URL?.trim(),
-        fetch: f,
+        ...(deps.fetch ? { fetch: deps.fetch } : {}),
         env,
         signal,
       });

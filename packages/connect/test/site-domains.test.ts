@@ -42,7 +42,7 @@ test("selectDashboardOrigin prefers the first dashboard domain and falls back se
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       seen.push({ url, proxy: (init as RequestInit & { proxy?: string })?.proxy });
       if (url.startsWith("https://first.example")) throw new Error("timeout");
-      return new Response(null, { status: 204 });
+      return new Response(null, { status: 200 });
     },
   });
   expect(picked).toBe("https://second.example");
