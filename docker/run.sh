@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run the patched omp (installed as `cgs`) in a throwaway container: nothing from the host home is mounted, and state lives in a tmpfs
 # (gone on exit). Usage: docker/run.sh [cgs args...]    e.g. docker/run.sh        (opens the TUI)
-# Env: CGS_BIN (default /tmp/omp-build/packages/coding-agent/dist/cgs, built by docker/build.sh), CGS_BASE_URL (passed through),
+# Env: CGS_BIN (default ../oh-my-pi/packages/coding-agent/dist/cgs, built by docker/build.sh), CGS_BASE_URL (passed through),
 #      STATE=<volume> keeps ~/.cgs across runs.
 #
 # cgs keeps its state in ~/.cgs (PI_CONFIG_DIR) and never touches ~/.omp.
@@ -10,7 +10,7 @@
 # not recognised at all, and a bare `-e TERM` container looks like an unknown one, so links are forced on by default
 # (PI_FORCE_HYPERLINKS=1); a terminal without OSC 8 support ignores the sequence. PI_NO_HYPERLINKS=1 on the host wins.
 set -e
-CGS_BIN=${CGS_BIN:-/tmp/omp-build/packages/coding-agent/dist/cgs}
+CGS_BIN=${CGS_BIN:-../oh-my-pi/packages/coding-agent/dist/cgs}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 HOME_MOUNT=${STATE:+-v $STATE:/home/t}
 [ -z "$HOME_MOUNT" ] && HOME_MOUNT="--tmpfs /home/t:exec,mode=1777"

@@ -158,7 +158,7 @@ async function main() {
   });
   const n = positionals[0] ?? process.env.CGS_RELEASE_N ?? "1";
   if (positionals.length > 1 || !/^[1-9]\d*(\.[1-9]\d*)?$/.test(n)) throw new Error("Expected one release number, N or N.M, e.g. 6 or 5.2 (or CGS_RELEASE_N)");
-  const omp = path.resolve(values["omp-dir"] ?? "/tmp/omp-build");
+  const omp = path.resolve(values["omp-dir"] ?? "../oh-my-pi");
   const out = path.resolve(values["out-dir"] ?? ".");
   const agent = path.join(omp, "packages/coding-agent");
   const manifest: Manifest = await Bun.file(path.join(agent, "package.json")).json();
