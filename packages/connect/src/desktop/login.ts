@@ -16,7 +16,7 @@ import {
 } from "../account.ts";
 import { applyDefaultLayout } from "../agent-config.ts";
 import { candidatesFrom, logicalOrigin } from "../defaults.ts";
-import { selectDashboardOrigin } from "../site-domains.ts";
+import { fetchSiteDomains, selectDashboardOrigin } from "../site-domains.ts";
 import {
   LoginError,
   oauthLogin,
@@ -177,7 +177,11 @@ export function createHandlers(ctx: SidecarContext, deps: LoginDeps = {}): CallH
     const signal = controller.signal;
     try {
       emit({ phase: "creating" });
-      const trafficBase = await trafficOrigin();
+      // No candidate reachable is a network failure, not an internal one: the Router rejects `ready()` with a plain
+      // Error (ADR 0093 §6), and the page must say "cannot reach the server" instead.
+      const trafficBase = await trafficOrigin().catch((error: unknown) => {
+        throw new LoginError("network", error instanceof Error ? error.message : String(error));
+      });
       const domains = await fetchSiteDomains(f, trafficBase, signal);
       const loginBase = await selectDashboardOrigin(trafficBase, domains, candidatesFrom(env), {
         allowServerListed: !env.CGS_BASE_URL?.trim(),
