@@ -29,7 +29,7 @@ import {
   createConnect,
   createDaemonGatewayTransport,
   fetchSiteDomains,
-  loginOrigin,
+  selectDashboardOrigin,
   resolveAgentDir,
   type LayoutResult,
   type ModelManifest,
@@ -115,11 +115,16 @@ export function cgsLoginProvider(
     async login(cb: LoginCallbacks): Promise<CgsCredentials> {
       await route.ready();
       const trafficBase = route.upstream();
-      const loginBase = loginOrigin(
+      const loginBase = await selectDashboardOrigin(
         trafficBase,
         await fetchSiteDomains(via, trafficBase, cb.signal),
         candidatesFrom(env),
-        { allowServerListed: !env.CGS_BASE_URL?.trim() },
+        {
+          allowServerListed: !env.CGS_BASE_URL?.trim(),
+          fetch: via,
+          env,
+          signal: cb.signal,
+        },
       );
       const tokens = await oauthLogin({
         baseUrl: loginBase,
@@ -500,7 +505,7 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
   const gateway = sharedGatewayLifetime().acquire(async () => {
     let probe = await openDaemonInferTunnel(remoteStateFile(agentDir), `infer:${randomUUID()}`).catch(() => null);
     if (!probe) {
-      const mux = new GatewayMuxClient({ upstream, cloudflare, dataDir: connectDir, env: process.env, tokenManager });
+      const mux = new GatewayMuxClient({ upstream, cloudflare, dataDir: connectDir, env: process.env, tokenManager, log: (msg) => pi.logger.warn(msg) });
       return { fetch: (req: Request) => mux.fetch(req), close: () => mux.stop() };
     }
     const bridge = createDaemonGatewayTransport({

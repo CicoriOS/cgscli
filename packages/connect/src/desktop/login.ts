@@ -16,7 +16,7 @@ import {
 } from "../account.ts";
 import { applyDefaultLayout } from "../agent-config.ts";
 import { candidatesFrom, logicalOrigin } from "../defaults.ts";
-import { fetchSiteDomains, loginOrigin } from "../site-domains.ts";
+import { selectDashboardOrigin } from "../site-domains.ts";
 import {
   LoginError,
   oauthLogin,
@@ -179,8 +179,11 @@ export function createHandlers(ctx: SidecarContext, deps: LoginDeps = {}): CallH
       emit({ phase: "creating" });
       const trafficBase = await trafficOrigin();
       const domains = await fetchSiteDomains(f, trafficBase, signal);
-      const loginBase = loginOrigin(trafficBase, domains, candidatesFrom(env), {
+      const loginBase = await selectDashboardOrigin(trafficBase, domains, candidatesFrom(env), {
         allowServerListed: !env.CGS_BASE_URL?.trim(),
+        fetch: f,
+        env,
+        signal,
       });
       const tokens = await oauthLogin({
         baseUrl: loginBase,

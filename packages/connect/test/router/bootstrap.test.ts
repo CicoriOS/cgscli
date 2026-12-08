@@ -89,3 +89,108 @@ test("a non-idempotent request is never replayed on another candidate after the 
   expect(hits).toBe(1);
   r.stop();
 });
+
+test("discoverDomains prioritizes Cloudflare-fronted API domains (by header or IP range) and falls back to non-CF API domains", async () => {
+  const directFetch = async (req: Request) => {
+    const u = new URL(req.url);
+    if (u.origin === "https://dash.example" && u.pathname === "/cgi/domains") {
+      return Response.json({
+        dashboard: ["dash.example"],
+        api: ["direct-api.example", "cf-header.example", "cf-ip.example"],
+      });
+    }
+    if (u.pathname === "/cgi/tunnel/health") {
+      if (u.origin === "https://cf-header.example") {
+        return new Response(null, { status: 204, headers: { "x-cgs-origin": "1", "cf-ray": "12345-LAX" } });
+      }
+      if (u.origin === "https://cf-ip.example") {
+        return new Response(null, { status: 204, headers: { "x-cgs-origin": "1" } });
+      }
+      if (u.origin === "https://direct-api.example") {
+        return new Response(null, { status: 204, headers: { "x-cgs-origin": "1" } });
+      }
+    }
+    return new Response(null, { status: 204, headers: { "x-cgs-origin": "1" } });
+  };
+
+  // When cf-header.example is reachable with cf-ray header, it beats direct-api.example even though direct-api is listed first.
+  const r1 = createRouter({
+    upstream: "https://dash.example",
+    discoverDomains: true,
+    directFetch,
+    cloudflareHooks: { resolve: async () => ["1.2.3.4"] },
+  });
+  await r1.ready();
+  expect(r1.upstream()).toBe("https://cf-header.example");
+  r1.stop();
+
+  // When cf-header.example is down, cf-ip.example (whose resolved IP 104.16.0.1 hits BUILTIN_RANGES) still beats direct-api.example.
+  const r2 = createRouter({
+    upstream: "https://dash.example",
+    discoverDomains: true,
+    directFetch: async (req) => {
+      if (new URL(req.url).origin === "https://cf-header.example") throw new Error("down");
+      return directFetch(req);
+    },
+    cloudflareHooks: { resolve: async (h) => (h === "cf-ip.example" ? ["104.16.0.1"] : ["1.2.3.4"]) },
+  });
+  await r2.ready();
+  expect(r2.upstream()).toBe("https://cf-ip.example");
+  r2.stop();
+
+  // When all Cloudflare API domains fail, it falls back to the remaining non-Cloudflare API domain.
+  const r3 = createRouter({
+    upstream: "https://dash.example",
+    discoverDomains: true,
+    directFetch: async (req) => {
+      const o = new URL(req.url).origin;
+      if (o === "https://cf-header.example" || o === "https://cf-ip.example") throw new Error("down");
+      return directFetch(req);
+    },
+    cloudflareHooks: { resolve: async (h) => (h === "cf-ip.example" ? ["104.16.0.1"] : ["1.2.3.4"]) },
+  });
+  await r3.ready();
+  expect(r3.upstream()).toBe("https://direct-api.example");
+  r3.stop();
+});
+
+test("discoverDomains always uses Cloudflare preferred IP for non-.cn API domains with CF headers or failed non-CF DNS", async () => {
+  const probedHosts: string[] = [];
+  const r = createRouter({
+    upstream: "https://dash.example",
+    discoverDomains: true,
+    cloudflare: { enabled: true, ips: ["104.16.0.1"], sample: 0 },
+    directFetch: async (req) => {
+      const u = new URL(req.url);
+      if (u.origin === "https://dash.example" && u.pathname === "/cgi/domains") {
+        return Response.json({
+          dashboard: ["dash.example"],
+          api: ["api.example.cn", "cf-api.example", "poisoned-api.example"],
+        });
+      }
+      if (u.origin === "https://cf-api.example" && u.pathname === "/cgi/tunnel/health") {
+        return new Response(null, { status: 204, headers: { "x-cgs-origin": "1", "cf-ray": "999-LAX" } });
+      }
+      if (u.origin === "https://poisoned-api.example" && u.pathname === "/cgi/tunnel/health") {
+        throw new Error("connection reset");
+      }
+      return new Response(null, { status: 204, headers: { "x-cgs-origin": "1" } });
+    },
+    cloudflareHooks: {
+      resolve: async () => ["1.2.3.4"],
+      probe: async (host) => {
+        probedHosts.push(host);
+        return host === "cf-api.example" ? 15 : 30;
+      },
+      pinned: (host, ip) => async () => new Response(`pinned:${host}:${ip}`, { status: 200 }),
+    },
+  });
+  await r.ready();
+  expect(probedHosts).toContain("cf-api.example");
+  expect(probedHosts).toContain("poisoned-api.example");
+  expect(probedHosts).not.toContain("api.example.cn");
+  expect(r.upstream()).toBe("https://cf-api.example");
+  const res = await r.fetch(new Request("https://dash.example/v1/models"));
+  expect(await res.text()).toBe("pinned:cf-api.example:104.16.0.1");
+  r.stop();
+});

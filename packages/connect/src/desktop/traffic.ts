@@ -25,7 +25,14 @@ export function connectDir(env: NodeJS.ProcessEnv = process.env): string {
 export function createTraffic(env: NodeJS.ProcessEnv = process.env, options: Partial<RouterOptions> = {}): Traffic {
   let router: RouterImpl | null = null;
   const get = (): RouterImpl =>
-    (router ??= createRouter({ upstream: candidatesFrom(env), cloudflare: cloudflareFrom(env), dataDir: connectDir(env), env, ...options }));
+    (router ??= createRouter({
+      upstream: candidatesFrom(env),
+      cloudflare: cloudflareFrom(env),
+      dataDir: connectDir(env),
+      discoverDomains: !env.CGS_BASE_URL?.trim(),
+      env,
+      ...options,
+    }));
   return {
     router: get,
     fetch: (request) => get().fetch(request),

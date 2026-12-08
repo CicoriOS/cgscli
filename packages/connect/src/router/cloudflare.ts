@@ -53,6 +53,50 @@ export function validCidr(s: string): boolean {
   return net.isIPv6(m[1]!) && bits >= 16 && bits <= 128;
 }
 
+/** True when `ip` falls inside any CIDR block in `cidrs` (defaults to `BUILTIN_RANGES`). */
+export function isIpInRanges(ip: string, cidrs: readonly string[] = BUILTIN_RANGES): boolean {
+  const v4 = net.isIPv4(ip);
+  const v6 = !v4 && net.isIPv6(ip);
+  if (!v4 && !v6) return false;
+  const addr = v4 ? V4(ip) : parseV6(ip);
+  for (const cidr of cidrs) {
+    if (!validCidr(cidr)) continue;
+    const [base, bits] = cidr.trim().split("/");
+    if (base!.includes(":") !== v6) continue;
+    const width = BigInt(v6 ? 128 : 32) - BigInt(bits!);
+    const start = (v6 ? parseV6(base!) : V4(base!)) >> width;
+    if (addr >> width === start) return true;
+  }
+  return false;
+}
+
+/** True when HTTP response headers indicate Cloudflare (`cf-ray`, `cf-cache-status`, or `server: cloudflare`). */
+export function isCloudflareHeaders(headers: Headers): boolean {
+  if (headers.has("cf-ray") || headers.has("cf-cache-status")) return true;
+  const server = headers.get("server");
+  return server ? server.toLowerCase().includes("cloudflare") : false;
+}
+
+/** True when the health response headers or the host's resolved IP match Cloudflare. */
+export async function isCloudflareHost(
+  origin: URL,
+  headers: Headers,
+  resolve?: (host: string) => Promise<string[]>,
+  cidrs: readonly string[] = BUILTIN_RANGES,
+): Promise<boolean> {
+  if (isCloudflareHeaders(headers)) return true;
+  const host = origin.hostname;
+  if (net.isIP(host)) return isIpInRanges(host, cidrs);
+  try {
+    const ips = resolve
+      ? await resolve(host)
+      : (await dns.lookup(host, { all: true })).map((entry) => entry.address);
+    return ips.some((ip) => isIpInRanges(ip, cidrs));
+  } catch {
+    return false;
+  }
+}
+
 /** `count` distinct addresses drawn at random from the CIDR blocks of one family (network and broadcast addresses skipped). */
 export function sampleIps(cidrs: readonly string[], count: number, rand: () => number = Math.random): string[] {
   const blocks = cidrs.filter(validCidr).map((c) => {

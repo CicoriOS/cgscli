@@ -1,4 +1,5 @@
 // Direct-first API routing with relay tunnel fallback (port of new-api tunnelkit/agent: route.go, agent.go).
+import dns from "node:dns/promises";
 import http2 from "node:http2";
 import fs from "node:fs";
 import path from "node:path";
@@ -6,8 +7,9 @@ import type { Router, RouterStatus } from "../contracts.ts";
 import { PRODUCTION_ROOT_KEYS, rootsFromHex, verifyBundle, type Roots, type TunnelConfig } from "./bundle.ts";
 import { defaultCarrierUrl, dialTunnel, HEALTH_PATH, makeWsCarrier, ORIGIN_HEADER, targetKey, type Carrier, type Target } from "./tunnel.ts";
 import { bootstrap } from "./bootstrap.ts";
-import { http2Response, loadRanges, pinnedFetch, preferIps, probeIp, type CloudflarePreset, type PreferOptions } from "./cloudflare.ts";
+import { BUILTIN_RANGES, http2Response, isCloudflareHeaders, isCloudflareHost, isIpInRanges, loadRanges, pinnedFetch, preferIps, probeIp, type CloudflarePreset, type PreferOptions } from "./cloudflare.ts";
 import { proxyFor } from "./proxy.ts";
+import { fetchSiteDomains, selectDashboardOrigin } from "../site-domains.ts";
 
 export const CONTROL_PREFIX = "/_cgs-agent/";
 const MAX_REQUEST_BODY = 64 << 20;
@@ -43,6 +45,8 @@ export interface RouterOptions {
   patienceMs?: number;
   /** Test seam: how a WebSocket is opened (default `new WebSocket`). */
   webSocket?: (url: string, init: SocketInit) => WebSocket;
+  /** Fetch `/cgi/domains` on startup, prefer a healthy dashboard origin, and prioritize Cloudflare-fronted API-only domains. */
+  discoverDomains?: boolean;
 }
 
 /** The options Bun's WebSocket takes that the Router sets: headers, an http(s) proxy, or the name to verify when it connects to a pinned IP. */
@@ -81,7 +85,7 @@ function targetsOf(cfg: TunnelConfig): Target[] {
 }
 
 export function createRouter(o: RouterOptions): RouterImpl {
-  const candidates = (Array.isArray(o.upstream) ? o.upstream : [o.upstream]).map((s) => new URL(s));
+  let candidates = (Array.isArray(o.upstream) ? o.upstream : [o.upstream]).map((s) => new URL(s));
   if (candidates.length === 0) throw new Error("no upstream given");
   for (const c of candidates) if ((c.protocol !== "https:" && c.protocol !== "http:") || !c.host) throw new Error("upstream must be an http(s) URL with a host");
   let up = candidates[0]!;
@@ -386,8 +390,11 @@ export function createRouter(o: RouterOptions): RouterImpl {
   const cf = o.cloudflare?.enabled && !proxied ? o.cloudflare : null;
 
   /** No candidate answers on the plain route: pin the fastest Cloudflare IP across the https candidates. */
-  async function cloudflareSelect(): Promise<URL | null> {
-    const hosts = [...new Set(candidates.filter((c) => c.protocol === "https:").map((c) => c.hostname))];
+  async function cloudflareSelect(targetHosts?: readonly string[]): Promise<URL | null> {
+    const hosts = targetHosts
+      ? [...new Set(targetHosts)]
+      : [...new Set(candidates.filter((c) => c.protocol === "https:" && !c.hostname.endsWith(".cn")).map((c) => c.hostname))];
+    if (hosts.length === 0) return null;
     const { cidrs, source } = await loadRanges({ dir: o.dataDir, fetch: plainDirect, log });
     log(`cloudflare ranges: ${cidrs.length} (${source})`);
     const { probe, resolve } = o.cloudflareHooks ?? {};
@@ -399,10 +406,101 @@ export function createRouter(o: RouterOptions): RouterImpl {
     return candidates.find((c) => c.hostname === win.h)!;
   }
 
+  const plainFetch = (input: string | URL | Request, init?: RequestInit) => plainDirect(new Request(input, init));
+
+  async function discoverAndPrioritize(): Promise<URL | null> {
+    const seedStr = await selectDashboardOrigin(
+      candidates[0]!.origin,
+      null,
+      candidates.map((c) => c.origin),
+      { fetch: plainFetch, env, timeoutMs: probeTimeout },
+    );
+    const seed = new URL(seedStr);
+    const domains = await fetchSiteDomains(plainFetch, seed.origin);
+    if (!domains) return null;
+
+    const dashSet = new Set(domains.dashboard);
+    const toUrl = (pattern: string) => {
+      try { return new URL(`${seed.protocol}//${pattern}`); } catch { return null; }
+    };
+    const dedupeUrls = (list: URL[]) => {
+      const seen = new Set<string>();
+      return list.filter((u) => (seen.has(u.origin) ? false : (seen.add(u.origin), true)));
+    };
+
+    const apiUrls = dedupeUrls(
+      domains.api.filter((p) => !p.startsWith("*.") && !dashSet.has(p)).map(toUrl).filter((u): u is URL => u !== null),
+    );
+    const preferredDash = await selectDashboardOrigin(
+      seed.origin,
+      domains,
+      candidates.map((c) => c.origin),
+      { fetch: plainFetch, env, timeoutMs: probeTimeout },
+    );
+    const dashUrls = dedupeUrls([
+      new URL(preferredDash),
+      ...domains.dashboard.filter((p) => !p.startsWith("*.")).map(toUrl).filter((u): u is URL => u !== null),
+      ...candidates,
+    ]);
+
+    if (apiUrls.length === 0) {
+      candidates = dashUrls;
+      return null;
+    }
+
+    const cfApi: URL[] = [];
+    const otherApi: URL[] = [];
+    const cfEligibleHosts: string[] = [];
+    const resolveHost = o.cloudflareHooks?.resolve ?? (async (h: string) => (await dns.lookup(h, { all: true })).map((e) => e.address));
+    const probes = await Promise.all(
+      apiUrls.map(async (u) => {
+        const nonCnHttps = u.protocol === "https:" && !u.hostname.endsWith(".cn");
+        try {
+          const r = await direct(new Request(new URL(HEALTH_PATH, u), { signal: AbortSignal.timeout(probeTimeout) }));
+          await r.arrayBuffer().catch(() => {});
+          if (r.status >= 300 || !r.headers.get(ORIGIN_HEADER)) {
+            if (nonCnHttps) {
+              const ips = await resolveHost(u.hostname).catch(() => [] as string[]);
+              if (!ips.some((ip) => isIpInRanges(ip, BUILTIN_RANGES))) cfEligibleHosts.push(u.hostname);
+            }
+            return { u, ok: false as const, cf: false };
+          }
+          const cfHeader = isCloudflareHeaders(r.headers);
+          if (nonCnHttps && cfHeader) cfEligibleHosts.push(u.hostname);
+          const isCf = cfHeader || await isCloudflareHost(u, r.headers, o.cloudflareHooks?.resolve, BUILTIN_RANGES);
+          return { u, ok: true as const, cf: isCf };
+        } catch {
+          if (nonCnHttps) {
+            const ips = await resolveHost(u.hostname).catch(() => [] as string[]);
+            if (!ips.some((ip) => isIpInRanges(ip, BUILTIN_RANGES))) cfEligibleHosts.push(u.hostname);
+          }
+          return { u, ok: false as const, cf: false };
+        }
+      }),
+    );
+    for (const p of probes) {
+      if (!p.ok) continue;
+      if (p.cf) cfApi.push(p.u);
+      else otherApi.push(p.u);
+    }
+
+    candidates = dedupeUrls([...cfApi, ...otherApi, ...apiUrls, ...dashUrls]);
+    if (cf && cfEligibleHosts.length > 0) {
+      try {
+        const pinned = await cloudflareSelect(cfEligibleHosts);
+        if (pinned) return pinned;
+      } catch (error) {
+        log(`cloudflare selection failed: ${error instanceof Error ? error.message : error}`);
+      }
+    }
+    return cfApi[0] ?? otherApi[0] ?? null;
+  }
+
   function rebootstrap(): Promise<void> {
-    if (candidates.length < 2 && !cf) return Promise.resolve();
+    if (!o.discoverDomains && candidates.length < 2 && !cf) return Promise.resolve();
     booting ??= (async () => {
-      let won = await bootstrap(candidates, { direct, log, patienceMs: o.patienceMs });
+      let won = o.discoverDomains ? await discoverAndPrioritize().catch(() => null) : null;
+      if (!won) won = await bootstrap(candidates, { direct, log, patienceMs: o.patienceMs });
       if (!won && cf) {
         try { won = await cloudflareSelect(); }
         catch (error) { log(`cloudflare selection failed: ${error instanceof Error ? error.message : error}`); }

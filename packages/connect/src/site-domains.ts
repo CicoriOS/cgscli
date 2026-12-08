@@ -1,3 +1,6 @@
+import { proxyFor } from "./router/proxy.ts";
+import { HEALTH_PATH } from "./router/tunnel.ts";
+
 // Server-declared host roles (cgsapi ADR 0027). Dashboard hosts serve the SPA and the API; API-only hosts serve the API
 // but no login page. Login links therefore use a dashboard host even when Bootstrap picked an API-only mirror for traffic.
 export interface SiteDomains {
@@ -104,4 +107,91 @@ export function loginOrigin(
     if (exact) return `${new URL(base).protocol}//${exact}`;
   }
   return base;
+}
+
+export interface SelectDashboardOriginOptions extends LoginOriginOptions {
+  fetch?: FetchFn;
+  env?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+const PROBE_TIMEOUT_MS = 3_000;
+
+/**
+ * Ordered dashboard origin candidates: server-configured exact dashboard hosts first (preserving order),
+ * then matching candidate origins, then `trafficBase` if it matches.
+ */
+function dashboardCandidates(
+  trafficBase: string,
+  domains: SiteDomains | null | undefined,
+  candidates: readonly string[],
+  options: LoginOriginOptions,
+): string[] {
+  const base = trafficBase.replace(/\/+$/, "");
+  const dashboard = domains?.dashboard ?? [];
+  if (dashboard.length === 0) return [base];
+
+  const protocol = new URL(base).protocol;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (origin: string) => {
+    if (!seen.has(origin)) {
+      seen.add(origin);
+      out.push(origin);
+    }
+  };
+
+  if (options.allowServerListed !== false) {
+    for (const pattern of dashboard) {
+      if (!pattern.startsWith("*.")) push(`${protocol}//${pattern}`);
+    }
+  }
+  for (const candidate of candidates) {
+    const host = hostnameOf(candidate);
+    if (host && dashboard.some((pattern) => matches(pattern, host))) {
+      push(new URL(candidate).origin);
+    }
+  }
+  const trafficHost = hostnameOf(base);
+  if (trafficHost && dashboard.some((pattern) => matches(pattern, trafficHost))) {
+    push(base);
+  }
+
+  return out.length > 0 ? out : [loginOrigin(trafficBase, domains, candidates, options)];
+}
+
+/**
+ * Pick the first reachable dashboard origin in server-configured order, probing each through
+ * the local environment's proxy (`proxyFor`) and falling back to the next on failure.
+ */
+export async function selectDashboardOrigin(
+  trafficBase: string,
+  domains: SiteDomains | null | undefined,
+  candidates: readonly string[] = [],
+  options: SelectDashboardOriginOptions = {},
+): Promise<string> {
+  const ordered = dashboardCandidates(trafficBase, domains, candidates, options);
+  if (ordered.length <= 1) return ordered[0]!;
+
+  const f = options.fetch ?? fetch;
+  const env = options.env ?? process.env;
+  const timeoutMs = options.timeoutMs ?? PROBE_TIMEOUT_MS;
+
+  for (const origin of ordered) {
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+    const proxy = proxyFor(new URL(origin), env);
+    try {
+      const init: RequestInit & { proxy?: string } = { signal };
+      if (proxy) init.proxy = proxy;
+      const res = await f(new URL(HEALTH_PATH, origin).toString(), init);
+      await res.arrayBuffer().catch(() => {});
+      if (res.status < 400) return origin;
+    } catch {
+      if (options.signal?.aborted) break;
+    }
+  }
+
+  return ordered[0]!;
 }

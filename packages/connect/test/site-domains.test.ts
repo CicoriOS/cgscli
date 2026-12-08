@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { fetchSiteDomains, loginOrigin } from "../src/site-domains.ts";
+import { fetchSiteDomains, loginOrigin, selectDashboardOrigin } from "../src/site-domains.ts";
 
 const candidates = ["https://apib.example", "https://aiapi.example", "https://dash.example"];
 
@@ -31,4 +31,23 @@ test("a CGS_BASE_URL override never adopts a server-declared production host", (
   expect(loginOrigin("http://127.0.0.1:8787", domains, ["http://127.0.0.1:8787"], { allowServerListed: false })).toBe(
     "http://127.0.0.1:8787",
   );
+});
+
+test("selectDashboardOrigin prefers the first dashboard domain and falls back sequentially on failure, using env proxy", async () => {
+  const domains = { dashboard: ["first.example", "second.example", "third.example"], api: ["apib.example"] };
+  const seen: { url: string; proxy?: string }[] = [];
+  const picked = await selectDashboardOrigin("https://apib.example", domains, candidates, {
+    env: { HTTPS_PROXY: "http://127.0.0.1:7890" },
+    fetch: async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      seen.push({ url, proxy: (init as RequestInit & { proxy?: string })?.proxy });
+      if (url.startsWith("https://first.example")) throw new Error("timeout");
+      return new Response(null, { status: 204 });
+    },
+  });
+  expect(picked).toBe("https://second.example");
+  expect(seen).toEqual([
+    { url: "https://first.example/cgi/tunnel/health", proxy: "http://127.0.0.1:7890" },
+    { url: "https://second.example/cgi/tunnel/health", proxy: "http://127.0.0.1:7890" },
+  ]);
 });
