@@ -5,7 +5,8 @@
   "workspaces": ["packages/*", "plugin/*"],
   "scripts": {
     "test": "bun test",
-    "typecheck": "bunx tsc -p tsconfig.json --noEmit"
+    "typecheck": "bunx tsc -p tsconfig.json --noEmit",
+    "typecheck:connect": "bun x tsc -p tsconfig.connect.json --noEmit"
   },
   "dependencies": {
     "@noble/ciphers": "^2.4.0",

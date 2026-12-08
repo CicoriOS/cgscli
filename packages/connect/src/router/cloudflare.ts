@@ -129,7 +129,8 @@ const family = (cidrs: readonly string[], v6: boolean) => cidrs.filter((c) => va
 export interface RangesOptions {
   /** Where the downloaded lists are kept between runs (not secret). */
   dir?: string;
-  fetch?: typeof fetch;
+  /** A plain GET for the two list URLs; callers pass their proxied fetch, tests a stub. */
+  fetch?: (input: string, init?: RequestInit) => Promise<Response>;
   now?: () => number;
   /** A cached list older than this is fetched again. Default 24 h. */
   maxAgeMs?: number;

@@ -269,7 +269,7 @@ export function createRouter(o: RouterOptions): RouterImpl {
   }
 
   const sendDirect = (req: Request, body: Uint8Array | undefined) =>
-    direct(new Request(new URL(new URL(req.url).pathname + new URL(req.url).search, up), { method: req.method, headers: cleanHeaders(req.headers), body, signal: req.signal }));
+    direct(new Request(new URL(new URL(req.url).pathname + new URL(req.url).search, up), { method: req.method, headers: cleanHeaders(req.headers), body: body as unknown as BodyInit | undefined, signal: req.signal }));
 
   async function sendRelay(req: Request, body: Uint8Array | undefined): Promise<Response> {
     let last: unknown;
@@ -370,7 +370,7 @@ export function createRouter(o: RouterOptions): RouterImpl {
         const gate = Promise.withResolvers<void>();
         waiters.push(gate.resolve);
         const t = setTimeout(gate.resolve, 25_000);
-        req.signal.addEventListener("abort", gate.resolve, { once: true });
+        req.signal.addEventListener("abort", () => gate.resolve(), { once: true });
         await gate.promise;
         clearTimeout(t);
       }
@@ -395,7 +395,7 @@ export function createRouter(o: RouterOptions): RouterImpl {
       ? [...new Set(targetHosts)]
       : [...new Set(candidates.filter((c) => c.protocol === "https:" && !c.hostname.endsWith(".cn")).map((c) => c.hostname))];
     if (hosts.length === 0) return null;
-    const { cidrs, source } = await loadRanges({ dir: o.dataDir, fetch: plainDirect, log });
+    const { cidrs, source } = await loadRanges({ dir: o.dataDir, fetch: (u, init) => plainDirect(new Request(u, init)), log });
     log(`cloudflare ranges: ${cidrs.length} (${source})`);
     const { probe, resolve } = o.cloudflareHooks ?? {};
     const per = await Promise.all(hosts.map(async (h) => ({ h, best: (await preferIps(h, cf!, { probe, resolve, ranges: cidrs, log }))[0] })));

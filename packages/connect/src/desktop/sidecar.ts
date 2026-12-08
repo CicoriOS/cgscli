@@ -174,6 +174,7 @@ class Sidecar {
           ...(account.layout !== undefined ? { layout: account.layout } : {}),
           fetch: trafficFor(env).fetch,
         }));
+    this.#retryDelay = host.retryDelayMs ?? ((attempt) => Math.min(15_000, 500 * 2 ** Math.min(attempt, 5)));
     this.#state = { phase: "starting", protocol: SIDECAR_PROTOCOL, cli: cliVersion() };
   }
 
