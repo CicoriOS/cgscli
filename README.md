@@ -31,6 +31,8 @@ CGS Connect 或账号后台同步故障会在 TUI 内提示，不会直接写到
 
 Use `/report` to report an issue with the current session. A Safeguard keyword match shows a reminder in the TUI or an **Open report** button on desktop. Nothing is uploaded until you confirm the diagnostic file list.
 
+Safeguard 模型审核总计最多 28 秒。网络故障最多重试三次；模型审核失败或重试耗尽后转人工确认，无明确批准则不执行。
+
 ## 这个仓库里有什么
 
 | 路径 | 内容 |

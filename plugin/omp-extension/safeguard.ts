@@ -1,7 +1,6 @@
-// CGS Safeguard extension logic (ADR 0059):
+// CGS Safeguard extension logic (ADR 0059, 0099):
 // 1. Pre-execution semantic audit for bash/eval (and subagents) via the configured model + affinity_profile,
-//    with a single forced tool `output_result`, up to 3 retries along X-CGS-Upstream rotation, and fail-closed
-//    15-second authoritative human confirmation.
+//    with a single forced tool `output_result`, bounded transport retries, and fail-closed human confirmation.
 // 2. Two-stage outbound redaction & mandatory <system-reminder> on input, tool_result, and context hooks.
 // 3. 10-slot in-memory secret vault (`sensitive_input` tool + `CGS_SLOT_1..10` execution env).
 
@@ -14,7 +13,6 @@ import {
   readApprovalMode,
   type ApprovalMode,
   type Channel,
-  type ProviderHubImpl,
   type SafeguardAffinityProfile,
   type SafeguardConfig,
   type VendorFamily,
@@ -51,7 +49,9 @@ import type { ReportCommandContext } from "./report.ts";
 
 export const HUMAN_CONFIRM_TIMEOUT_MS = 15_000;
 export const AUDIT_MAX_RETRIES = 3;
-export const AUDIT_ATTEMPT_TIMEOUT_MS = 10_000;
+export const AUDIT_ATTEMPT_TIMEOUT_MS = 7_000;
+// Leave time before the host's default 30s tool_call watchdog to open confirmation.
+const AUDIT_TOTAL_TIMEOUT_MS = AUDIT_ATTEMPT_TIMEOUT_MS * (1 + AUDIT_MAX_RETRIES);
 export const AUDIT_MAX_TOOL_TURNS = 4;
 const ANTIGRAVITY_PROJECT = "cgs";
 const ROOT_UI_KEY = Symbol.for("cgscli.safeguardRootUi");
@@ -116,6 +116,7 @@ export interface AssistantContentBlockLike {
 export interface AssistantMessageLike {
   stopReason?: unknown;
   errorMessage?: unknown;
+  errorStatus?: number;
   content?: AssistantContentBlockLike[];
 }
 
@@ -153,7 +154,6 @@ export interface SafeguardExtensionApi {
 
 export interface RegisterSafeguardOptions {
   agentDir: string;
-  hub: Pick<ProviderHubImpl, "rotateChannel" | "origin">;
   readAccount?: () => Account | null;
   getSafeguardConfig?: () => SafeguardConfig | null;
   getSafeguardRules?: () => SafeguardRulesConfig | null;
@@ -428,6 +428,30 @@ function readSafeguardLanguage(options: RegisterSafeguardOptions): string | null
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
+const RETRYABLE_AUDIT_STATUS = new Set([408, 429, 502, 503, 504, 529]);
+const TRANSPORT_ERROR_PATTERN =
+  /\b(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|ETIMEOUT|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|EPIPE|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|FailedToOpenSocket|fetch failed|network error|network timeout|network request failed|no internet connection|unable to connect|connection (?:error|refused|reset|timed out|timeout)|request timed out|socket hang up|socket connection (?:was )?closed unexpectedly|stream stall(?:ed)?)\b/i;
+
+function isRetryableAuditFailure(error: unknown, status?: number): boolean {
+  // Prefer structured HTTP status. An error body can quote arbitrary status codes or transport messages.
+  if (status !== undefined) return RETRYABLE_AUDIT_STATUS.has(status);
+  for (let depth = 0; depth < 4 && error != null; depth++) {
+    const info = typeof error === "object"
+      ? (error as { status?: unknown; statusCode?: unknown; code?: unknown; name?: unknown; message?: unknown; cause?: unknown })
+      : undefined;
+    const httpStatus = info?.status ?? info?.statusCode;
+    if (typeof httpStatus === "number") return RETRYABLE_AUDIT_STATUS.has(httpStatus);
+    const message = typeof error === "string" ? error : typeof info?.message === "string" ? info.message : "";
+    const statusText = /^(?:HTTP(?: error)?[ :]+)?([45]\d\d)(?=[ :]|$)/i.exec(message);
+    if (statusText) return RETRYABLE_AUDIT_STATUS.has(Number(statusText[1]));
+    if (info?.name === "TimeoutError" || info?.name === "NetworkError" ||
+        (typeof info?.code === "string" && TRANSPORT_ERROR_PATTERN.test(info.code)) ||
+        TRANSPORT_ERROR_PATTERN.test(message)) return true;
+    error = info?.cause;
+  }
+  return false;
+}
+
 async function confirmWithAuthoritativeDeadline(
   ui: SafeguardUi,
   title: string,
@@ -547,8 +571,8 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
   installExecutionEnvHook(vault);
 
   const confirmTimeoutMs = options.confirmTimeoutMs ?? HUMAN_CONFIRM_TIMEOUT_MS;
-  const attemptTimeoutMs = options.attemptTimeoutMs ?? AUDIT_ATTEMPT_TIMEOUT_MS;
-  const maxRetries = options.maxRetries ?? AUDIT_MAX_RETRIES;
+  const attemptTimeoutMs = Math.min(options.attemptTimeoutMs ?? AUDIT_ATTEMPT_TIMEOUT_MS, AUDIT_ATTEMPT_TIMEOUT_MS);
+  const maxRetries = Math.min(options.maxRetries ?? AUDIT_MAX_RETRIES, AUDIT_MAX_RETRIES);
 
   const getAccount = () => (options.readAccount ? options.readAccount() : readAccount(options.agentDir));
   const getConfig = (): SafeguardConfig | null => {
@@ -746,16 +770,16 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
 
     let finalDecision: AuditOutputResult | null = null;
     let lastFailure = "Safeguard reviewer did not return output_result";
-    let retryExhausted = false;
+    let retries = 0;
     let auditedModelRef: string | undefined;
     const ui = resolveLiveUi(ctx ?? {});
+    const outerSignal = ctx?.signal as AbortSignal | undefined;
+    if (outerSignal?.aborted) return { block: true, reason: "Safeguard cancelled by user/session abort" };
 
     if (!acct?.accessToken) {
       lastFailure = "Missing active CGS credentials for safeguard review";
-      retryExhausted = true;
     } else if (!completeFn) {
       lastFailure = "Model completion helper unavailable for safeguard review";
-      retryExhausted = true;
     } else {
       const { channel, modelId } = resolveAuditTarget(cfg, acct);
       auditedModelRef = `${channel}/${modelId}`;
@@ -794,26 +818,39 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
             ? { reasoning: thinking }
             : {};
 
-      const outerSignal = ctx?.signal as AbortSignal | undefined;
       const auditSessionId = randomUUID();
       const providerSessionState = new Map<string, unknown>();
       const auditTools = buildAuditTools(channel);
 
       ui?.setWorkingMessage?.(zh ? `Safeguard 正在审核 ${toolName}…` : `Safeguard is reviewing ${toolName}…`);
+      const auditDeadline = performance.now() + AUDIT_TOTAL_TIMEOUT_MS;
       try {
         for (let attempt = 0; attempt <= maxRetries; attempt++) {
-          if (outerSignal?.aborted) {
-            return { block: true, reason: "Safeguard cancelled by user/session abort" };
+          if (outerSignal?.aborted) break;
+          const now = performance.now();
+          if (now >= auditDeadline) {
+            lastFailure = "Audit model review exceeded its time limit";
+            break;
           }
+          retries = attempt;
+          const attemptDeadline = Math.min(auditDeadline, now + attemptTimeoutMs);
+          const timeout = new AbortController();
+          const timeoutError = new DOMException("Audit model request timed out", "TimeoutError");
+          const timer = setTimeout(() => timeout.abort(timeoutError), attemptDeadline - now);
           const attemptSignal = outerSignal
-            ? AbortSignal.any([outerSignal, AbortSignal.timeout(attemptTimeoutMs)])
-            : AbortSignal.timeout(attemptTimeoutMs);
+            ? AbortSignal.any([outerSignal, timeout.signal])
+            : timeout.signal;
+          const { promise: interrupted, reject } = Promise.withResolvers<never>();
+          const interrupt = () => reject(attemptSignal.reason);
+          attemptSignal.addEventListener("abort", interrupt, { once: true });
           const conversationMessages: Record<string, unknown>[] = [
             { role: "user", content: userPrompt, timestamp: Date.now() },
           ];
+          let retryable = false;
+          lastFailure = "Audit model response did not invoke output_result with a valid verdict";
           try {
             for (let turn = 0; turn < AUDIT_MAX_TOOL_TURNS; turn++) {
-              const response = await completeFn(
+              const request = completeFn(
                 auditModel,
                 {
                   systemPrompt: SAFEGUARD_SYSTEM_PROMPT,
@@ -824,6 +861,7 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
                   apiKey: apiKeyForChannel(channel, acct.accessToken),
                   sessionId: auditSessionId,
                   providerSessionState,
+                  maxHttpAttempts: 1,
                   ...(channel === "cgs-claude" ? { isOAuth: true } : {}),
                   toolChoice: { type: "tool", name: "output_result" },
                   hideThinkingSummary: true,
@@ -831,18 +869,26 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
                   signal: attemptSignal,
                 },
               );
+              const response = await Promise.race([interrupted, request]);
 
-              const parsed = extractOutputResult(response);
-              if (parsed) {
-                finalDecision = parsed;
-                break;
+              attemptSignal.throwIfAborted();
+              if (performance.now() >= attemptDeadline) {
+                timeout.abort(timeoutError);
+                throw timeoutError;
               }
 
-              if (response?.stopReason === "error") {
+              if (response?.stopReason === "error" || response?.stopReason === "aborted") {
                 lastFailure =
                   typeof response.errorMessage === "string" && response.errorMessage.trim()
                     ? response.errorMessage.trim()
                     : "Audit model request returned an error";
+                retryable = isRetryableAuditFailure(lastFailure, response.errorStatus);
+                break;
+              }
+
+              const parsed = extractOutputResult(response);
+              if (parsed) {
+                finalDecision = parsed;
                 break;
               }
 
@@ -887,24 +933,24 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
                 continue;
               }
 
-              lastFailure = "Audit model response did not invoke output_result with a valid verdict";
               break;
             }
-
-            if (finalDecision) break;
           } catch (err) {
             lastFailure = err instanceof Error ? err.message : String(err);
+            retryable = isRetryableAuditFailure(err);
+          } finally {
+            clearTimeout(timer);
+            attemptSignal.removeEventListener("abort", interrupt);
           }
 
-          if (attempt < maxRetries) {
-            options.hub.rotateChannel?.(channel, "safeguard_audit_retry");
-          }
+          if (finalDecision || !retryable) break;
         }
       } finally {
         ui?.setWorkingMessage?.();
       }
     }
 
+    if (outerSignal?.aborted) return { block: true, reason: "Safeguard cancelled by user/session abort" };
     const commandPreview = truncateText(redactedPayload, 260);
     if (finalDecision?.verdict === "approve") {
       return undefined;
@@ -914,8 +960,8 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
     const visibleReason = finalDecision
       ? finalDecision.reason
       : zh
-        ? `审核服务异常（已重试 ${maxRetries} 次）：${lastFailure}`
-        : `Review service error (retried ${maxRetries} times): ${lastFailure}`;
+        ? `审核服务异常${retries > 0 ? `（已重试 ${retries} 次）` : ""}：${lastFailure}`
+        : `Review service error${retries > 0 ? ` (retried ${retries} times)` : ""}: ${lastFailure}`;
     const preview = truncateText(redactedPayload, 400);
     const confirmTitle = zh
       ? "Safeguard 安全拦截 · 需要人工确认（离开后 15 秒自动拒绝）"
@@ -953,7 +999,7 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
           confirmTitle,
           confirmBody,
           confirmTimeoutMs,
-          ctx?.signal as AbortSignal | undefined,
+          outerSignal,
         ),
       ),
     );
@@ -978,9 +1024,7 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
     );
     return {
       block: true,
-      reason: retryExhausted
-        ? `Safeguard blocked ${toolName} (${visibleReason}; 15s confirmation denied or timed out)`
-        : `Safeguard blocked ${toolName}: ${visibleReason}`,
+      reason: `Safeguard blocked ${toolName}: ${visibleReason}`,
     };
   });
 }

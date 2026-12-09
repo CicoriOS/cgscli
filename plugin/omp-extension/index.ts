@@ -611,7 +611,7 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
   registerUnknownToolGuidance();
   registerClaudeTools(pi);
   registerCodexTaskReminder();
-  registerSafeguard(pi, { agentDir, hub: connect.hub, reportHandler: reportCommand.handler });
+  registerSafeguard(pi, { agentDir, reportHandler: reportCommand.handler });
   const promptPayload = { hub: connect.hub, packForSession: promptDecoy.packForSession };
   pi.on("before_provider_request", (event, ctx) => applyPromptPayloadTransform(event.payload, ctx, promptPayload));
   const account = readAccount(agentDir);

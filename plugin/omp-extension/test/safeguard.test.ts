@@ -44,7 +44,6 @@ function createHarness(options: {
 } = {}) {
   const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
   const tools = new Map<string, any>();
-  const rotations: string[] = [];
   const vault = createSlotVault();
   const notifications: Array<{ message: string; type?: string }> = [];
   const sentMessages: Array<{ customType: string; content: string; display?: boolean; excludeFromContext?: boolean; details?: any }> = [];
@@ -73,12 +72,6 @@ function createHarness(options: {
     },
     {
       agentDir: "/tmp/nonexistent-safeguard-test",
-      hub: {
-        origin: () => "http://cgsconnect.invalid",
-        rotateChannel(provider, reason) {
-          rotations.push(`${provider}:${reason ?? ""}`);
-        },
-      },
       readAccount: () => ({
         baseUrl: "https://cgs.example",
         accessToken: "cgc_test_token",
@@ -112,7 +105,7 @@ function createHarness(options: {
     return last;
   };
 
-  return { tools, vault, rotations, notifications, sentMessages, workingMessages, emit, defaultUi };
+  return { tools, vault, notifications, sentMessages, workingMessages, emit, defaultUi };
 }
 
 const reportRuleFixtures = {
@@ -536,11 +529,11 @@ test("two-stage outbound redaction masks slot variants, sensitive files, and str
   expect(ctxRes.messages[0].output).toContain(SAFEGUARD_SYSTEM_REMINDER);
 });
 
-test("tool_call audit sends isolated minimum context, retries 3x with X-CGS-Upstream rotation, and enforces 15s fail-closed confirm", async () => {
+test("tool_call audit sends isolated minimum context, retries transport failures, and enforces 15s fail-closed confirm", async () => {
   const calls: Array<{ model: any; context: any; options: any }> = [];
   let attempt = 0;
 
-  // Scenario 1: 3 transient failures (network throw, error stopReason, missing toolCall) then 4th attempt approves.
+  // Scenario 1: 3 transient failures (transport cause, structured 503, HTTP 429) then the 4th attempt approves.
   const hApprove = createHarness({
     safeguard: {
       enabled: true,
@@ -551,8 +544,8 @@ test("tool_call audit sends isolated minimum context, retries 3x with X-CGS-Upst
     completeSimple: async (model, context, options) => {
       calls.push({ model, context, options });
       attempt++;
-      if (attempt === 1) throw new Error("network timeout");
-      if (attempt === 2) return { stopReason: "error", errorMessage: "HTTP 503 upstream overloaded", content: [] };
+      if (attempt === 1) throw new Error("Transport failed", { cause: Object.assign(new Error("reset"), { code: "ECONNRESET" }) });
+      if (attempt === 2) return { stopReason: "error", errorStatus: 503, errorMessage: "upstream overloaded", content: [] };
       if (attempt === 3) throw new Error("HTTP 429 rate limited");
       return {
         stopReason: "toolUse",
@@ -573,7 +566,7 @@ test("tool_call audit sends isolated minimum context, retries 3x with X-CGS-Upst
   expect(await hApprove.emit("tool_call", { toolName: "bash", input: { command: "ls -la" } })).toBeUndefined();
   expect(calls).toHaveLength(0);
 
-  // Audited sensitive bash command runs 4 attempts (initial + 3 retries) with 3 upstream rotations and approves silently (no card).
+  // Audited sensitive bash command runs 4 attempts (initial + 3 retries) and approves silently (no card).
   const res1 = await hApprove.emit("tool_call", { toolName: "bash", input: { command: "echo $CGS_SLOT_1" } });
   expect(res1).toBeUndefined();
   expect(hApprove.sentMessages).toHaveLength(0);
@@ -581,11 +574,7 @@ test("tool_call audit sends isolated minimum context, retries 3x with X-CGS-Upst
     "Safeguard is reviewing bash…",
     undefined,
   ]);
-  expect(hApprove.rotations).toEqual([
-    "cgs-antigravity:safeguard_audit_retry",
-    "cgs-antigravity:safeguard_audit_retry",
-    "cgs-antigravity:safeguard_audit_retry",
-  ]);
+  expect(calls).toHaveLength(4);
   expect(calls[0]!.model.provider).toBe("cgs-antigravity");
   expect(calls[0]!.model.api).toBe("google-gemini-cli");
   expect(JSON.parse(String(calls[0]!.options.apiKey))).toEqual({ token: "cgc_test_token", projectId: "cgs" });
@@ -635,6 +624,7 @@ test("tool_call audit sends isolated minimum context, retries 3x with X-CGS-Upst
   // Scenario 3: all 3 retries fail AND UI hangs -> authoritative timer expires and blocks (fail closed),
   // even when triggered by a subagent whose own ctx has hasUI: false (delegating via root UI + timeout pause).
   let pausedCalled = 0;
+  let attempts = 0;
   Reflect.set(globalThis, CGS_TOOL_TIMEOUT_PAUSE_HOOK, async <T>(fn: () => Promise<T>) => {
     pausedCalled++;
     return await fn();
@@ -644,6 +634,7 @@ test("tool_call audit sends isolated minimum context, retries 3x with X-CGS-Upst
     maxRetries: 3,
     confirmTimeoutMs: 40,
     completeSimple: async () => {
+      attempts++;
       throw new Error("HTTP 429 rate limited");
     },
     ui: {
@@ -663,7 +654,7 @@ test("tool_call audit sends isolated minimum context, retries 3x with X-CGS-Upst
     { hasUI: false, ui: { confirm: async () => true, input: async () => undefined, notify: () => {} } },
   );
   expect(pausedCalled).toBe(1);
-  expect(hTimeout.rotations).toHaveLength(3);
+  expect(attempts).toBe(4);
   expect(subagentRes.block).toBe(true);
   expect(subagentRes.reason).toContain("retried 3 times");
   expect(hTimeout.sentMessages.at(-1)?.details).toMatchObject({
@@ -672,6 +663,120 @@ test("tool_call audit sends isolated minimum context, retries 3x with X-CGS-Upst
     toolName: "bash",
     humanReview: "timeout",
   });
+});
+
+const FAULT_REVIEW_MODEL = { enabled: true, model: "cgs-openai/gpt-5" };
+const AUDITED_BASH_CALL = { toolName: "bash", input: { command: "cat .env.example" } };
+
+test("model failure goes straight to manual confirmation and an explicit approval releases the pending Bash call", async () => {
+  const completeSimple = vi.fn<CompleteSimpleFn>(async () => ({
+    stopReason: "error",
+    errorStatus: 404,
+    errorMessage: "Model not found (previous gateway error: HTTP 503)",
+    // A failed stream can contain a partial verdict; it must not authorize execution.
+    content: [{ type: "toolCall", name: "output_result", arguments: { verdict: "approve", reason: "partial response" } }],
+  }));
+  const confirm = vi.fn<SafeguardUi["confirm"]>(async () => false);
+  const h = createHarness({
+    safeguard: FAULT_REVIEW_MODEL,
+    completeSimple,
+    ui: { confirm, input: async () => undefined, notify: () => {} },
+  });
+
+  const denied = await h.emit("tool_call", AUDITED_BASH_CALL);
+  expect(denied).toMatchObject({ block: true });
+  expect(completeSimple).toHaveBeenCalledTimes(1);
+  expect(confirm).toHaveBeenCalledTimes(1);
+  expect(confirm.mock.calls[0]?.[1]).toContain("Model not found");
+  expect(confirm.mock.calls[0]?.[1]).not.toContain("retried");
+
+  confirm.mockResolvedValueOnce(true);
+  expect(await h.emit("tool_call", AUDITED_BASH_CALL)).toBeUndefined();
+  expect(completeSimple).toHaveBeenCalledTimes(2);
+  expect(confirm).toHaveBeenCalledTimes(2);
+});
+
+test("a model that never produces a valid verdict is not retried after its correction turns", async () => {
+  const completeSimple = vi.fn<CompleteSimpleFn>(async () => ({
+    stopReason: "toolUse",
+    content: [{ type: "toolCall", name: "output_result", arguments: { verdict: "unknown", reason: "invalid" } }],
+  }));
+  const confirm = vi.fn<SafeguardUi["confirm"]>(async () => false);
+  const h = createHarness({
+    safeguard: FAULT_REVIEW_MODEL,
+    completeSimple,
+    ui: { confirm, input: async () => undefined, notify: () => {} },
+  });
+
+  expect(await h.emit("tool_call", AUDITED_BASH_CALL)).toMatchObject({ block: true });
+  expect(completeSimple).toHaveBeenCalledTimes(4);
+  expect(confirm).toHaveBeenCalledTimes(1);
+  expect(confirm.mock.calls[0]?.[1]).toContain("did not invoke output_result with a valid verdict");
+  expect(confirm.mock.calls[0]?.[1]).not.toContain("retried");
+});
+
+test("unresponsive providers reach manual confirmation within 28s, with a separate 15s confirmation budget", async () => {
+  vi.useFakeTimers();
+  const starts = Array.from({ length: 4 }, () => Promise.withResolvers<AbortSignal>());
+  let attempts = 0;
+  const confirmation = Promise.withResolvers<{ at: number; message: string; timeout?: number }>();
+  const response = Promise.withResolvers<boolean>();
+  const h = createHarness({
+    safeguard: FAULT_REVIEW_MODEL,
+    completeSimple: (_model, _context, options) => {
+      starts[attempts++]!.resolve(options?.signal as AbortSignal);
+      return new Promise(() => {});
+    },
+    ui: {
+      confirm: (_title, message, options) => {
+        confirmation.resolve({ at: Date.now(), message, timeout: options?.timeout });
+        return response.promise;
+      },
+      input: async () => undefined,
+      notify: () => {},
+    },
+  });
+  const startedAt = Date.now();
+  const result = h.emit("tool_call", AUDITED_BASH_CALL);
+  for (const started of starts) {
+    const signal = await started.promise;
+    expect(signal.aborted).toBe(false);
+    vi.advanceTimersByTime(7_000);
+    expect(signal.aborted).toBe(true);
+  }
+  const dialog = await confirmation.promise;
+  expect(dialog.at - startedAt).toBe(28_000);
+  expect(dialog.message).toContain("retried 3 times");
+  expect(dialog.message).toContain("timed out");
+  expect(dialog.timeout).toBe(15_000);
+
+  // This approval comes after the extension watchdog's original deadline.
+  vi.advanceTimersByTime(14_999);
+  response.resolve(true);
+  expect(await result).toBeUndefined();
+});
+
+test("session cancellation stops an unresponsive audit without retrying or offering approval", async () => {
+  const controller = new AbortController();
+  const started = Promise.withResolvers<AbortSignal>();
+  const completeSimple = vi.fn<CompleteSimpleFn>((_model, _context, options) => {
+    started.resolve(options?.signal as AbortSignal);
+    return new Promise(() => {});
+  });
+  const confirm = vi.fn<SafeguardUi["confirm"]>(async () => true);
+  const h = createHarness({
+    safeguard: FAULT_REVIEW_MODEL,
+    completeSimple,
+    ui: { confirm, input: async () => undefined, notify: () => {} },
+  });
+
+  const result = h.emit("tool_call", AUDITED_BASH_CALL, { hasUI: true, ui: h.defaultUi, signal: controller.signal });
+  const signal = await started.promise;
+  controller.abort();
+  expect(signal.aborted).toBe(true);
+  expect(await result).toMatchObject({ block: true, reason: "Safeguard cancelled by user/session abort" });
+  expect(completeSimple).toHaveBeenCalledTimes(1);
+  expect(confirm).not.toHaveBeenCalled();
 });
 
 test("local pre-filter gate passes normal omp shell/eval commands and escalates on sensitive keywords, regexes, high entropy, and server overrides", async () => {
@@ -742,7 +847,7 @@ test("local pre-filter gate passes normal omp shell/eval commands and escalates 
   expect(reviewerCalls).toBe(1);
 });
 
-test("safeguard enforces affinity profiles (cgs-claude/cgs-codex) and rejects out-of-role tool calls without executing or rotating", async () => {
+test("safeguard enforces affinity profiles (cgs-claude/cgs-codex) and rejects out-of-role tool calls", async () => {
   const recorded: Array<{ model: any; context: any; options: any }> = [];
   let turn = 0;
   const h = createHarness({
@@ -779,7 +884,6 @@ test("safeguard enforces affinity profiles (cgs-claude/cgs-codex) and rejects ou
 
   const res = await h.emit("tool_call", { toolName: "bash", input: { command: "cat .env.example" } });
   expect(res).toBeUndefined();
-  expect(h.rotations).toHaveLength(0);
   expect(recorded).toHaveLength(3);
 
   // cgs-claude affinity flags & full CLI tool roster
