@@ -8,7 +8,7 @@ Remove-when: omp exposes a terminal usage hook to extensions and the provider ad
 diff --git a/packages/ai/src/utils/event-stream.ts b/packages/ai/src/utils/event-stream.ts
 --- a/packages/ai/src/utils/event-stream.ts
 +++ b/packages/ai/src/utils/event-stream.ts
-@@ -215,6 +215,21 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
+@@ -215,6 +215,20 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
  	}
  }
  
@@ -29,7 +29,7 @@ diff --git a/packages/ai/src/utils/event-stream.ts b/packages/ai/src/utils/event
  export class AssistantMessageEventStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
  	constructor() {
  		super(
-@@ -222,8 +237,10 @@ export class AssistantMessageEventStream extends EventStream<AssistantMessageEvent
+@@ -222,8 +236,10 @@ export class AssistantMessageEventStream extends EventStream<AssistantMessageEvent
  			event => event.type === "done" || event.type === "error",
  			event => {
  				if (event.type === "done") {
@@ -40,7 +40,7 @@ diff --git a/packages/ai/src/utils/event-stream.ts b/packages/ai/src/utils/event
  					return event.error;
  				}
  				throw new AIError.ProviderResponseError("Unexpected event type for final result", { kind: "envelope" });
-@@ -254,6 +271,7 @@ export class AssistantMessageEventStream extends EventStream<AssistantMessageEvent
+@@ -254,6 +270,7 @@ export class AssistantMessageEventStream extends EventStream<AssistantMessageEvent
  			if (result.stopReason === "error") {
  				AIError.classifyMessage(result);
  			}
