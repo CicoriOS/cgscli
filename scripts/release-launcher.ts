@@ -35,13 +35,17 @@ function shouldHideWindowsConsole(): boolean {
 }
 
 const root = path.resolve(import.meta.dir, "..");
+const cliArgs = process.argv.slice(2);
 process.env.PI_CONFIG_DIR ||= CONFIG_DIR_NAME;
-// A desktop-managed install updates with CGS Desktop (ADR 0046 §3): replacing it from here would leave the desktop bound
-// to a CLI it did not install. Checked before the daemon and the agent dir are touched.
-const updateNotice = process.argv[2] === "update" ? desktopManagedNotice(readDesktopMarker()) : undefined;
-if (updateNotice) {
-  console.error(updateNotice);
-  process.exit(1);
+// Desktop manages updates by default. Only an explicit force option opts out (ADR 0098).
+if (cliArgs[0] === "update") {
+  const separator = cliArgs.indexOf("--");
+  const force = cliArgs.some((arg, index) => (separator < 0 || index < separator) && (arg === "--force" || arg === "-f"));
+  const notice = force ? undefined : desktopManagedNotice(readDesktopMarker());
+  if (notice) {
+    console.error(notice);
+    process.exit(1);
+  }
 }
 // cgs's daemon lives in cgs's own directory under its own names (P18); an omp daemon on the same machine is never met.
 process.env.CGS_DAEMON_DIR ||= daemonDir();
@@ -49,7 +53,7 @@ seedDistributionDefaults(resolveAgentDir(), path.join(root, "plugin/omp-extensio
 
 // omp's executable entry installs process handlers and is also its own worker host.
 // Keep it the main module, without interposing a process on Unix (tty, signals, exit status).
-const args = [process.execPath, path.join(root, "dist/cli.js"), ...process.argv.slice(2)];
+const args = [process.execPath, path.join(root, "dist/cli.js"), ...cliArgs];
 const execve = (process as typeof process & { execve?: (file: string, args: string[], env: NodeJS.ProcessEnv) => never }).execve;
 if (process.platform !== "win32" && execve) execve(args[0]!, args, process.env);
 // Windows: Bun.spawn does not pass on the env assigned above unless it is given explicitly (checked with Bun 1.4.4).

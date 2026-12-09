@@ -44,3 +44,42 @@ for (const { name, pipe, desktop, tty, windowsHide } of cases) {
     }
   });
 }
+
+test("a desktop-managed install requires an explicit force flag before the argument separator", () => {
+  const home = mkdtempSync(path.join(os.tmpdir(), "cgs-update-"));
+  const config = path.join(home, ".cgs");
+  try {
+    mkdirSync(config);
+    writeFileSync(path.join(config, "desktop.json"), JSON.stringify({ desktop: process.execPath }));
+    for (const { args, forced } of [
+      { args: ["update"], forced: false },
+      { args: ["update", "--", "--force"], forced: false },
+      { args: ["update", "--force", "--check"], forced: true },
+      { args: ["update", "-f"], forced: true },
+    ]) {
+      const result = Bun.spawnSync([process.execPath, "-e", `
+        Object.defineProperty(process, "platform", { value: "win32" });
+        process.argv = [process.execPath, "cgs", ...${JSON.stringify(args)}];
+        Bun.spawn = (argv) => {
+          console.log(JSON.stringify(argv.slice(2)));
+          return { exited: Promise.resolve(23) };
+        };
+        await import(${JSON.stringify(launcher)});
+      `], {
+        env: { ...process.env, HOME: home, USERPROFILE: home, PI_CONFIG_DIR: ".cgs", PI_CODING_AGENT_DIR: path.join(config, "agent") },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      if (forced) {
+        expect(result.exitCode).toBe(23);
+        expect(JSON.parse(result.stdout.toString())).toEqual(args);
+      } else {
+        expect(result.exitCode).toBe(1);
+        expect(result.stdout.toString()).toBe("");
+        expect(result.stderr.toString()).toContain("cgs update --force");
+      }
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

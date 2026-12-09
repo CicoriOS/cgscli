@@ -21,6 +21,10 @@ cgs
 
 桌面版会自动安装并管理这份核心,通常不需要手动安装。
 
+桌面托管的 CLI 默认随桌面更新。需要单独强制更新时，建议先退出桌面，再运行 `cgs update --force`。
+
+Desktop-managed installs normally update through CGS Desktop. To force a CLI-only update, quit CGS Desktop and run `cgs update --force`.
+
 CGS Connect 或账号后台同步故障会在 TUI 内提示，不会直接写到终端。远程访问可先用 `/connect status` 检查；进一步诊断查看 CGS 配置根目录下的 OMP `logs/` 轮转日志。
 
 `/report` 可提交当前会话的问题。Safeguard 命中关键词规则后，TUI 会提示该命令，桌面端可点「打开报告」。填写说明并确认诊断文件清单后才上传。

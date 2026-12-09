@@ -1,5 +1,5 @@
 // The marker CGS Desktop leaves when it installs or upgrades this CLI (ADR 0046 §3). While the marker's desktop
-// executable still exists, `cgs update` must not replace the supervised install: the desktop updates the CLI with itself.
+// executable still exists, ordinary `cgs update` is deferred to the desktop; `--force` opts out (ADR 0098).
 // The file lives in the cgs config root, next to the login state the desktop and the terminal share.
 import fs from "node:fs";
 import os from "node:os";
@@ -47,5 +47,5 @@ export function readDesktopMarker(options: ReadMarkerOptions = {}): DesktopMarke
 export function desktopManagedNotice(marker: DesktopMarker | undefined, exists: (file: string) => boolean = fs.existsSync): string | undefined {
 	if (!marker) return undefined;
 	if (!exists(marker.desktop)) return undefined;
-	return "This CLI is installed and updated by CGS Desktop. Please update CGS Desktop instead; it updates the CLI together with itself.";
+	return "This CLI is managed by CGS Desktop. Please update CGS Desktop, or quit it and run `cgs update --force` to update the CLI directly.";
 }
