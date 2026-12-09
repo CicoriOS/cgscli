@@ -108,6 +108,10 @@ export async function open(stateDir: string, key: string, params: unknown, warn?
           return unit.unlock();
         case "account":
           return unit.account();
+        case "reports.accessToken": {
+          const failedAccessToken = typeof args === "object" && args !== null ? Reflect.get(args, "failedAccessToken") : undefined;
+          return unit.reportsAccessToken(typeof failedAccessToken === "string" && failedAccessToken.length ? { failedAccessToken } : undefined);
+        }
         case "unconfigure":
           return unit.unconfigure();
         case "gatewayStatus":

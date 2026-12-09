@@ -23,6 +23,10 @@ cgs
 
 CGS Connect 或账号后台同步故障会在 TUI 内提示，不会直接写到终端。远程访问可先用 `/connect status` 检查；进一步诊断查看 CGS 配置根目录下的 OMP `logs/` 轮转日志。
 
+`/report` 可提交当前会话的问题。Safeguard 命中关键词规则后，TUI 会提示该命令，桌面端可点「打开报告」。填写说明并确认诊断文件清单后才上传。
+
+Use `/report` to report an issue with the current session. A Safeguard keyword match shows a reminder in the TUI or an **Open report** button on desktop. Nothing is uploaded until you confirm the diagnostic file list.
+
 ## 这个仓库里有什么
 
 | 路径 | 内容 |

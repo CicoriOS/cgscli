@@ -46,6 +46,8 @@ import {
   type SlotVault,
 } from "./safeguard-slots.ts";
 import { evaluateSafeguardTrigger } from "./safeguard-trigger.ts";
+import { createReportSuggestion, withSafeguardApprovalPriority } from "./report-suggestion.ts";
+import type { ReportCommandContext } from "./report.ts";
 
 export const HUMAN_CONFIRM_TIMEOUT_MS = 15_000;
 export const AUDIT_MAX_RETRIES = 3;
@@ -158,6 +160,8 @@ export interface RegisterSafeguardOptions {
   getApprovalMode?: () => ApprovalMode;
   /** Optional process-level language selector (desktop RPC sets via `set_safeguard_language`; CLI/TUI leaves unset/English). */
   getSafeguardLanguage?: () => string | null;
+  /** The same command handler registered for /report; used only after an RPC user chooses to open a report. */
+  reportHandler?: (args: string, ctx: ReportCommandContext) => Promise<void>;
   completeSimple?: CompleteSimpleFn;
   vault?: SlotVault;
   confirmTimeoutMs?: number;
@@ -559,6 +563,7 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
   let recentUserIntent = "";
   let pendingUserReminder = false;
   let pendingInputRedaction: { labels: string[]; redactedCount: number } | null = null;
+  const reportSuggestion = createReportSuggestion(options.reportHandler, () => isChineseLanguage(readSafeguardLanguage(options)));
 
   if (pi.registerTool) {
     pi.registerTool(
@@ -575,10 +580,18 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
 
   pi.on("session_start", (_event, ctx) => {
     captureRootUi(ctx);
+    reportSuggestion.bind(ctx);
   });
+
+  pi.on("session_before_switch", () => reportSuggestion.reset());
+  pi.on("session_before_branch", () => reportSuggestion.reset());
+  pi.on("session_before_shutdown", () => reportSuggestion.reset());
+  pi.on("session_clear", () => reportSuggestion.reset());
+  pi.on("session_branch", (_event, ctx) => reportSuggestion.bind(ctx));
 
   pi.on("session_switch", (_event, ctx) => {
     captureRootUi(ctx);
+    reportSuggestion.bind(ctx);
     if (ctx?.agent?.kind !== "subagent") {
       vault.clear();
       recentUserIntent = "";
@@ -588,6 +601,7 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
   });
 
   pi.on("session_shutdown", (_event, ctx) => {
+    reportSuggestion.unbind();
     if (ctx?.agent?.kind !== "subagent") {
       vault.clear();
       recentUserIntent = "";
@@ -598,6 +612,7 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
 
   pi.on("input", (event, ctx) => {
     captureRootUi(ctx);
+    reportSuggestion.cancel();
     const rawText = typeof event?.text === "string" ? event.text : "";
     const redacted = redactText(rawText, vault.activeSecrets());
     if (redacted.text.trim()) {
@@ -637,6 +652,15 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
           : undefined,
       },
     };
+  });
+
+  pi.on("agent_start", () => reportSuggestion.cancel());
+  pi.on("agent_end", (event, ctx) => {
+    try {
+      reportSuggestion.flush(ctx, event?.willContinue === true);
+    } catch {
+      // A lost or failing UI must not affect the agent.
+    }
   });
 
   pi.on("tool_result", (event, _ctx) => {
@@ -713,6 +737,7 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
     const secrets = vault.activeSecrets();
     const trigger = evaluateSafeguardTrigger(rawPayload, secrets, getRules(acct));
     if (!trigger.triggered) return undefined;
+    if (trigger.reasons.some((reason) => reason.startsWith("keyword:"))) reportSuggestion.keywordHit();
 
     const completeFn = options.completeSimple ?? pi.pi?.completeSimple;
     const redactedPayload = redactText(rawPayload, secrets).text;
@@ -921,13 +946,15 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
       };
     }
 
-    const review = await withToolTimeoutPause(() =>
-      confirmWithAuthoritativeDeadline(
-        ui,
-        confirmTitle,
-        confirmBody,
-        confirmTimeoutMs,
-        ctx?.signal as AbortSignal | undefined,
+    const review = await withSafeguardApprovalPriority(ui, () =>
+      withToolTimeoutPause(() =>
+        confirmWithAuthoritativeDeadline(
+          ui,
+          confirmTitle,
+          confirmBody,
+          confirmTimeoutMs,
+          ctx?.signal as AbortSignal | undefined,
+        ),
       ),
     );
     if (review === "approved") {

@@ -4,7 +4,7 @@
 import fs from "node:fs";
 import { createHost, type ChildStatus, type Host, type HostOptions, type HostResponse, type SocketHandlers, type Who } from "../host/index.ts";
 import { createDesktopPluginAdaptor, type DesktopPluginAdaptor } from "../../desktop-plugin-adaptor/index.ts";
-import { createTokenManager, readAccount, type TokenManager } from "../../account.ts";
+import { createTokenManager, readAccount, TokenRevokedError, type TokenManager } from "../../account.ts";
 import { DeviceRelay, remoteApi, type RelayAccount, type RelayCallbacks } from "./relay.ts";
 import { Sessions, type SessionsStatus } from "./sessions.ts";
 import type { RtcPeerConfig } from "./rtc-peer.ts";
@@ -168,6 +168,7 @@ export class RemoteUnit {
   readonly #deps: UnitDeps;
   readonly #file: RemoteStateFile;
   #cfg: Configure | null = null;
+  #reportsRequireStoredAccount = false;
   #providerCfg: ProviderConfigure | null = null;
   #link: Link | null = null;
   #host: Host | null = null;
@@ -234,6 +235,7 @@ export class RemoteUnit {
       (cfg.deviceId !== undefined && this.#cfg.deviceId !== undefined
         ? cfg.deviceId === this.#cfg.deviceId
         : this.#cfg.accessToken === cfg.accessToken);
+    this.#reportsRequireStoredAccount = (sameIdentity && this.#reportsRequireStoredAccount) || readAccount(cfg.agentDir) !== null;
     this.#cfg = cfg;
     this.#bench.setDeviceKind(cfg.deviceKind ?? this.#deps.deviceKind);
     this.#providerCfg = { agentDir: cfg.agentDir, command: cfg.command, env: cfg.env };
@@ -373,6 +375,29 @@ export class RemoteUnit {
   /** The account the desktop shows; null when signed out and no third-party quota exists (local-channel.md section 7). */
   account(): AccountSnapshot | null {
     return withProviderQuotas(this.#accountPoller?.snapshot() ?? null, this.#providerQuotas);
+  }
+
+  /** Only exposed through the local daemon module, not the host or remote relay. */
+  async reportsAccessToken(args?: { failedAccessToken?: string }): Promise<{ baseUrl: string; accessToken: string } | null> {
+    const cfg = this.#cfg;
+    if (!cfg) return null;
+    const manager = this.#tokenManager();
+    if (!manager) {
+      return this.#reportsRequireStoredAccount || args?.failedAccessToken === cfg.accessToken || !cfg.accessToken.startsWith("cgc_")
+        ? null
+        : { baseUrl: cfg.baseUrl, accessToken: cfg.accessToken };
+    }
+    this.#reportsRequireStoredAccount = true;
+    try {
+      const account = args?.failedAccessToken
+        ? await manager.refreshAfter401(args.failedAccessToken)
+        : await manager.getAccount();
+      if (this.#cfg !== cfg || !account?.accessToken.startsWith("cgc_")) return null;
+      return { baseUrl: cfg.baseUrl, accessToken: account.accessToken };
+    } catch (error) {
+      if (error instanceof TokenRevokedError) return null;
+      throw error;
+    }
   }
 
   // ---- third-party providers (ADR 0073): all work stays in this process's local CLI, never on the CGS gateway ----

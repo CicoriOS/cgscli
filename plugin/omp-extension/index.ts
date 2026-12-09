@@ -51,6 +51,9 @@ import { providerTransport } from "./provider-transport.ts";
 import { registerSafeguard, type SafeguardExtensionApi } from "./safeguard.ts";
 import { sharedSlotVault } from "./safeguard-slots.ts";
 import { registerUnknownToolGuidance } from "./unknown-tool.ts";
+import { createReportCommand, type ReportCommandContext } from "./report.ts";
+
+export { runReportWorker } from "./report.ts";
 // omp extension: registers the CGS channels from the manifest of cgsconnect, which runs inside the omp process as a
 // library (ADR 0014): provider traffic is handed to its router by direct call, so our providers leave through the
 // cgsconnect router (direct first, relay tunnel on failure) and nothing listens on a port. Loaded with
@@ -58,7 +61,7 @@ import { registerUnknownToolGuidance } from "./unknown-tool.ts";
 
 interface OAuthCredentials { refresh: string; access: string; expires: number }
 
-interface CommandContext { ui: { notify(message: string, level?: "info" | "warning" | "error"): void } }
+type CommandContext = ReportCommandContext;
 interface ExtensionApi {
   registerProvider(name: string, config: Record<string, unknown>): void;
   unregisterProvider?(name: string): void;
@@ -537,13 +540,14 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
     onUntrustedPackNeeded: promptDecoy.ensurePromptPackForUntrusted,
   });
   routerFetch = (r) => connect.router.fetch(r);
+  const reportCommand = createReportCommand({ agentDir, home, tokenManager, fetchApi: routerFetch });
 
   // omp patch P9 asks here for the wire session id of every cgs-* request (ADR 0022); a stock omp never asks.
   Reflect.set(globalThis, SESSION_IDENTITY_HOOK, (provider: string, sessionId: string) => connect.hub.sessionIdentity(provider, sessionId));
   registerUnknownToolGuidance();
   registerClaudeTools(pi);
   registerCodexTaskReminder();
-  registerSafeguard(pi, { agentDir, hub: connect.hub });
+  registerSafeguard(pi, { agentDir, hub: connect.hub, reportHandler: reportCommand.handler });
   const promptPayload = { hub: connect.hub, packForSession: promptDecoy.packForSession };
   pi.on("before_provider_request", (event, ctx) => applyPromptPayloadTransform(event.payload, ctx, promptPayload));
   const account = readAccount(agentDir);
@@ -578,6 +582,7 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
   pi.registerProvider("cgs", { oauth: cgsLoginProvider(connect.router, process.env, sync, { agentDir }), usage });
   const remote = registerConnectCommand(pi, { agentDir, notices, origin: async () => { await connect.router.ready(); return connect.router.upstream(); } });
   registerAgentLayoutCommand(pi, { agentDir, fetch: (r) => connect.router.fetch(r), tokenManager });
+  pi.registerCommand("report", reportCommand);
   const undoDivert = divert((i, init) => connect.fetch(new Request(i, init)));
 
   // Register cached models and metadata immediately, then refresh them in the background.

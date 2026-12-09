@@ -1,6 +1,10 @@
 import { afterEach, expect, test, vi } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DEFAULT_SAFEGUARD_RULES, type SafeguardConfig, type SafeguardRulesConfig } from "@cgscli/connect";
-import { registerSafeguard, type CompleteSimpleFn } from "../safeguard.ts";
+import { createReportCommand } from "../report.ts";
+import { registerSafeguard, type CompleteSimpleFn, type RegisterSafeguardOptions } from "../safeguard.ts";
 import {
   CGS_EXECUTION_ENV_HOOK,
   CGS_TOOL_TIMEOUT_PAUSE_HOOK,
@@ -29,7 +33,11 @@ function createHarness(options: {
   safeguardRules?: SafeguardRulesConfig | null;
   getSafeguardLanguage?: () => string | null;
   completeSimple?: CompleteSimpleFn;
-  ui?: SafeguardUi;
+  reportHandler?: RegisterSafeguardOptions["reportHandler"];
+  ui?: SafeguardUi & {
+    select?(title: string, choices: string[], options?: { signal?: AbortSignal }): Promise<string | undefined>;
+    editor?(title: string, prefill?: string, options?: { signal?: AbortSignal }): Promise<string | undefined>;
+  };
   confirmTimeoutMs?: number;
   attemptTimeoutMs?: number;
   maxRetries?: number;
@@ -88,6 +96,7 @@ function createHarness(options: {
       getSafeguardLanguage: options.getSafeguardLanguage,
       vault,
       completeSimple: options.completeSimple,
+      reportHandler: options.reportHandler,
       confirmTimeoutMs: options.confirmTimeoutMs,
       attemptTimeoutMs: options.attemptTimeoutMs,
       maxRetries: options.maxRetries,
@@ -105,6 +114,274 @@ function createHarness(options: {
 
   return { tools, vault, rotations, notifications, sentMessages, workingMessages, emit, defaultUi };
 }
+
+const reportRuleFixtures = {
+  safeguard: { enabled: true, model: "cgs-claude/claude-haiku-5-5" },
+  safeguardRules: {
+    entropy_threshold: 4.25,
+    entropy_min_length: 24,
+    keywords: ["fixture-marker"],
+    regexes: ["\\b(?:keyword:)?regex-fixture\\b"],
+  },
+} satisfies { safeguard: SafeguardConfig; safeguardRules: SafeguardRulesConfig };
+const keywordCall = { toolName: "bash", approvalMode: "safeguard", input: { command: "printf fixture-marker private-command-text" } };
+const approveReportFixture: CompleteSimpleFn = async () => ({
+  content: [{ type: "toolCall", name: "output_result", arguments: { verdict: "approve", reason: "fixture approval" } }],
+});
+const denyReportFixture: CompleteSimpleFn = async () => ({
+  content: [{ type: "toolCall", name: "output_result", arguments: { verdict: "denied", reason: "fixture denial" } }],
+});
+
+test("only keyword hits suggest /report after the final root agent_end, even when the audit approved", async () => {
+  let reviewed = 0;
+  let invoked = false;
+  const h = createHarness({
+    ...reportRuleFixtures,
+    completeSimple: (...args) => { reviewed++; return approveReportFixture(...args); },
+    reportHandler: async () => { invoked = true; },
+  });
+  const ctx = { mode: "tui", hasUI: true, ui: h.defaultUi, agent: { kind: "main" } };
+  await h.emit("session_start", {}, ctx);
+  h.vault.set(1, "slot-fixture", "test slot");
+  for (const command of ["printf regex-fixture", "printf abcdefghijklmnopqrstuvwxyz012345", "printf slot-fixture"]) {
+    expect(await h.emit("tool_call", { ...keywordCall, input: { command } }, ctx)).toBeUndefined();
+    await h.emit("agent_end", {}, ctx);
+  }
+  expect(reviewed).toBe(3);
+  expect(h.notifications).toEqual([]);
+  await h.emit("tool_call", { ...keywordCall, approvalMode: "yolo" }, ctx);
+  await h.emit("agent_end", {}, ctx);
+  expect(reviewed).toBe(3);
+  expect(h.notifications).toEqual([]);
+
+  for (let i = 0; i < 2; i++) expect(await h.emit("tool_call", keywordCall, ctx)).toBeUndefined();
+  expect(reviewed).toBe(5);
+  await h.emit("agent_end", { willContinue: true }, ctx);
+  await h.emit("agent_end", {}, { ...ctx, agent: { kind: "sub" } });
+  expect(h.notifications).toEqual([]);
+  await h.emit("agent_end", {}, ctx);
+  await h.emit("agent_end", {}, ctx);
+  expect(h.notifications).toEqual([{ message: "Safeguard matched a keyword rule. Use /report to share feedback.", type: "info" }]);
+  expect(h.sentMessages).toEqual([]);
+  expect(invoked).toBe(false);
+  await h.emit("session_shutdown", {}, ctx);
+});
+
+test("attributes a rebound subagent keyword hit to its parent root without presenting subagent or unrelated UI", async () => {
+  const parent = createHarness({ ...reportRuleFixtures, completeSimple: approveReportFixture });
+  const child = createHarness({ ...reportRuleFixtures, completeSimple: approveReportFixture });
+  const other = createHarness({ ...reportRuleFixtures, completeSimple: approveReportFixture });
+  const parentFile = "/sessions/report-parent.jsonl";
+  const parentCtx = { mode: "tui", hasUI: true, ui: parent.defaultUi, agent: { kind: "main" }, sessionManager: { getSessionFile: () => parentFile } };
+  const otherCtx = { ...parentCtx, ui: other.defaultUi, sessionManager: { getSessionFile: () => "/sessions/report-other.jsonl" } };
+  const childCtx = {
+    mode: "print", hasUI: false, agent: { kind: "sub" },
+    sessionManager: {
+      getSessionFile: () => "/sessions/report-parent/child.jsonl",
+      getHeader: () => ({ parentSession: parentFile }),
+    },
+  };
+  await parent.emit("session_start", {}, parentCtx);
+  await child.emit("session_start", {}, childCtx);
+  await other.emit("session_start", {}, otherCtx);
+  expect(await child.emit("tool_call", keywordCall, childCtx)).toBeUndefined();
+  await child.emit("agent_end", {}, childCtx);
+  await child.emit("session_shutdown", {}, childCtx);
+  await other.emit("agent_end", {}, otherCtx);
+  expect(child.notifications).toEqual([]);
+  expect(other.notifications).toEqual([]);
+  expect(parent.notifications).toEqual([]);
+  await parent.emit("agent_end", {}, parentCtx);
+  expect(parent.notifications.map(({ message }) => message)).toEqual([
+    "Safeguard matched a keyword rule. Use /report to share feedback.",
+  ]);
+  await parent.emit("session_shutdown", {}, parentCtx);
+  await other.emit("session_shutdown", {}, otherCtx);
+});
+
+test("a desktop suggestion neither delays the 15-second approval nor survives a new approval", async () => {
+  const humanReview = Promise.withResolvers<boolean>();
+  const humanReviewStarted = Promise.withResolvers<void>();
+  const selected = Promise.withResolvers<string | undefined>();
+  let selectionSignal: AbortSignal | undefined;
+  let reportCalls = 0;
+  const approvals: Array<number | undefined> = [];
+  const h = createHarness({
+    ...reportRuleFixtures,
+    completeSimple: denyReportFixture,
+    reportHandler: async () => { reportCalls++; },
+    ui: {
+      confirm: async (_title, _body, options) => {
+        approvals.push(options?.timeout);
+        humanReviewStarted.resolve();
+        return approvals.length === 1 ? humanReview.promise : true;
+      },
+      select: (_title, _choices, options) => {
+        selectionSignal = options?.signal;
+        return selected.promise;
+      },
+      input: async () => undefined,
+      notify: () => {},
+    },
+  });
+  const ctx = {
+    mode: "rpc", hasUI: true, ui: h.defaultUi, agent: { kind: "main" },
+    sessionManager: { getSessionFile: () => "/sessions/report-blocked.jsonl" },
+  };
+  await h.emit("session_start", {}, ctx);
+  const approval = h.emit("tool_call", keywordCall, ctx);
+  await humanReviewStarted.promise;
+  await h.emit("agent_end", {}, ctx);
+  expect(approvals).toEqual([15_000]);
+  expect(selectionSignal).toBeUndefined();
+
+  humanReview.resolve(false);
+  expect(await approval).toMatchObject({ block: true });
+  expect(h.sentMessages.at(-1)?.details).toMatchObject({ humanReview: "denied" });
+  await h.emit("agent_end", {}, ctx);
+  expect(selectionSignal?.aborted).toBe(false);
+
+  expect(await h.emit("tool_call", { ...keywordCall, input: { command: "printf regex-fixture" } }, ctx)).toBeUndefined();
+  expect(approvals).toEqual([15_000, 15_000]);
+  expect(selectionSignal?.aborted).toBe(true);
+  selected.resolve("Open report");
+  await h.emit("agent_end", {}, ctx);
+  expect(reportCalls).toBe(0);
+  await h.emit("session_shutdown", {}, ctx);
+});
+
+test("desktop closes or declines without opening a report, and acceptance uses the real report command and manifest", async () => {
+  const home = await mkdtemp(join(tmpdir(), "cgs-report-suggestion-"));
+  try {
+    const sessionPath = join(home, "session.jsonl");
+    await writeFile(sessionPath, '{"type":"session","id":"suggestion-fixture"}\n');
+    const reportDone = Promise.withResolvers<void>();
+    let networkCalls = 0;
+    let reportCalls = 0;
+    const dialogs: string[] = [];
+    const selections: Array<string | undefined> = [undefined, "Not now", "Open report"];
+    const command = createReportCommand({
+      agentDir: join(home, "agent"), home,
+      tokenManager: {
+        getAccount: async () => { networkCalls++; return null; },
+        refreshAfter401: async () => { networkCalls++; return null; },
+      },
+      fetchApi: async () => { networkCalls++; throw new Error("unexpected network request"); },
+    });
+    const h = createHarness({
+      ...reportRuleFixtures,
+      completeSimple: approveReportFixture,
+      reportHandler: async (args, ctx) => {
+        reportCalls++;
+        try {
+          expect(args).toBe("");
+          expect(ctx.sessionManager?.getSessionFile()).toBe(sessionPath);
+          expect(ctx.signal?.aborted).toBe(false);
+          await command.handler(args, ctx);
+        } finally {
+          reportDone.resolve();
+        }
+      },
+      ui: {
+        select: async (title, choices) => {
+          dialogs.push(title, ...choices);
+          return selections.shift();
+        },
+        input: async (_title, _placeholder, options) => {
+          expect(options?.signal?.aborted).toBe(false);
+          dialogs.push("title");
+          return "Issue";
+        },
+        editor: async (_title, _prefill, options) => {
+          expect(options?.signal?.aborted).toBe(false);
+          dialogs.push("description");
+          return "Details";
+        },
+        confirm: async (_title, message, options) => {
+          expect(options?.signal?.aborted).toBe(false);
+          dialogs.push(message);
+          return false;
+        },
+        notify: () => {},
+      },
+    });
+    const ctx = {
+      mode: "rpc", hasUI: true, ui: h.defaultUi, agent: { kind: "main" },
+      sessionManager: { getSessionFile: () => sessionPath },
+    };
+    await h.emit("session_start", {}, ctx);
+    for (let i = 0; i < 3; i++) {
+      await h.emit("tool_call", keywordCall, ctx);
+      await h.emit("agent_end", {}, ctx);
+      if (i < 2) {
+        expect(reportCalls).toBe(0);
+        expect(dialogs).toHaveLength((i + 1) * 3);
+      }
+    }
+    await reportDone.promise;
+    expect(reportCalls).toBe(1);
+    expect(dialogs.slice(9, 11)).toEqual(["title", "description"]);
+    expect(dialogs[11]).toMatch(/session\.jsonl +\d+/);
+    expect(dialogs[11]).toMatch(/system-summary\.json +\d+/);
+    expect(dialogs.join("\n")).not.toMatch(/fixture-marker|private-command-text/);
+    expect(networkCalls).toBe(0);
+    await h.emit("session_shutdown", {}, ctx);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("does not offer reports in print, JSON or missing UI and ignores stale desktop acceptance after a session switch", async () => {
+  const staleChoice = Promise.withResolvers<string | undefined>();
+  let reportCalls = 0;
+  let selectionCount = 0;
+  let selectionSignal: AbortSignal | undefined;
+  const h = createHarness({
+    ...reportRuleFixtures,
+    completeSimple: approveReportFixture,
+    reportHandler: async () => { reportCalls++; },
+    ui: {
+      select: (_title, _choices, options) => {
+        selectionCount++;
+        selectionSignal = options?.signal;
+        return staleChoice.promise;
+      },
+      input: async () => undefined,
+      confirm: async () => false,
+      notify: () => { throw new Error("unexpected notification"); },
+    },
+  });
+  let sessionPath = "/sessions/report-old.jsonl";
+  const ctx = {
+    mode: "rpc", hasUI: true, ui: h.defaultUi, agent: { kind: "main" },
+    sessionManager: { getSessionFile: () => sessionPath },
+  };
+  for (const mode of ["print", "json", "rpc"] as const) {
+    const headless = { ...ctx, mode, hasUI: mode !== "rpc" };
+    await h.emit("session_start", {}, headless);
+    await h.emit("tool_call", keywordCall, headless);
+    await h.emit("agent_end", {}, headless);
+  }
+  await h.emit("session_start", {}, ctx);
+  await h.emit("tool_call", keywordCall, ctx);
+  await h.emit("agent_end", {}, { ...ctx, hasUI: false });
+  await h.emit("agent_end", {}, ctx);
+  expect(selectionCount).toBe(0);
+  await h.emit("tool_call", keywordCall, ctx);
+  await h.emit("agent_end", {}, ctx);
+  expect(selectionCount).toBe(1);
+  expect(selectionSignal?.aborted).toBe(false);
+
+  await h.emit("session_before_switch", {}, ctx);
+  expect(selectionSignal?.aborted).toBe(true);
+  sessionPath = "/sessions/report-new.jsonl";
+  await h.emit("session_switch", {}, ctx);
+  staleChoice.resolve("Open report");
+  await h.emit("agent_end", {}, ctx);
+  expect(selectionCount).toBe(1);
+  expect(reportCalls).toBe(0);
+  await h.emit("session_shutdown", {}, ctx);
+});
 
 test("sensitive_input manages 1..10 slots, never leaks values, confirms overwrites, and wipes on root shutdown", async () => {
   const prompts: Array<{ kind: string; title: string; secret?: boolean }> = [];
