@@ -26,6 +26,9 @@ import {
   CHANNELS,
   GatewayMuxClient,
   applyDefaultLayout,
+  buildManifest,
+  channelForModel,
+  channelOfPath,
   createConnect,
   createDaemonGatewayTransport,
   fetchSiteDomains,
@@ -493,6 +496,67 @@ const SESSION_IDENTITY_HOOK = Symbol.for("cgscli.sessionIdentity");
 
 export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionApi & SafeguardExtensionApi & ClaudeToolsExtensionApi & { logger: { warn: DiagnosticSink } }): Promise<void> {
   const home = process.env.CGSCLI_HOME?.trim() || path.join(os.homedir(), ".cgs");
+  const benchSock = process.env.CGS_BENCH_PROXY_SOCK?.trim();
+  if (benchSock) {
+    const benchModel = process.env.CGS_BENCH_MODEL?.trim();
+    if (!benchModel) throw new Error("CGS_BENCH_MODEL is required when CGS_BENCH_PROXY_SOCK is set");
+    const rawFamily = process.env.CGS_BENCH_FAMILY?.trim();
+    const benchFamily: VendorFamily | undefined =
+      rawFamily === "anthropic" || rawFamily === "openai" || rawFamily === "google" || rawFamily === "other"
+        ? rawFamily
+        : undefined;
+    const benchChannel = channelForModel(benchModel, benchFamily) ?? "cgs-openai";
+    process.env[benchChannel === "cgs-antigravity" ? ANTIGRAVITY_KEY_ENV : SECRET_ENV] = "bench-proxy";
+    const manifest = buildManifest(
+      CGSCONNECT_ORIGIN,
+      [benchModel],
+      {},
+      {},
+      benchFamily ? { [benchModel]: benchFamily } : {},
+    );
+    const baseFetch = globalThis.fetch;
+    const benchVia: FetchFn = async (input, init) => {
+      const req = new Request(input, init);
+      const url = URL.parse(req.url);
+      if (!url || url.origin !== CGSCONNECT_ORIGIN) {
+        return new Response("Bench sandbox blocks external network access", { status: 403 });
+      }
+      if (url.pathname === "/_cgsconnect/manifest") {
+        return Response.json(manifest);
+      }
+      const route = channelOfPath(url.pathname);
+      if (!route) {
+        return new Response("Unknown bench channel route", { status: 404 });
+      }
+      const headers = new Headers(req.headers);
+      headers.delete("authorization");
+      headers.delete("x-api-key");
+      headers.delete("host");
+      const targetUrl = `http://bench-proxy.invalid${route.rest}${url.search}`;
+      return baseFetch(targetUrl, {
+        method: req.method,
+        headers,
+        body: req.body,
+        signal: req.signal,
+        unix: benchSock,
+      } as RequestInit);
+    };
+    registerUnknownToolGuidance();
+    registerClaudeTools(pi);
+    registerCodexTaskReminder();
+    const undoBenchDivert = divert(benchVia);
+    await registerChannels(pi, benchVia);
+    let benchDisposed = false;
+    const cleanupBench = () => {
+      if (benchDisposed) return;
+      benchDisposed = true;
+      process.off("exit", cleanupBench);
+      undoBenchDivert();
+    };
+    pi.on("session_shutdown", () => cleanupBench());
+    process.once("exit", cleanupBench);
+    return;
+  }
   const agentDir = resolveAgentDir();
   const notices = createBackgroundNotices(pi.logger.warn);
   let routerFetch: (r: Request) => Promise<Response> = () => {
