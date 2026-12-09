@@ -176,6 +176,7 @@ export interface BaseOAuthOptions {
   baseUrl: string;
   appVersion?: string;
   deviceName?: string;
+  deviceKind?: "cli" | "desktop";
   platform?: string;
   scope?: string;
   signal?: AbortSignal;
@@ -258,6 +259,7 @@ export async function pkceLogin(o: PkceLoginOptions): Promise<OAuthTokenResult> 
   authUrl.searchParams.set("code_challenge_method", "S256");
   authUrl.searchParams.set("state", expectedState);
   authUrl.searchParams.set("device_name", meta.deviceName);
+  if (o.deviceKind) authUrl.searchParams.set("device_kind", o.deviceKind);
   authUrl.searchParams.set("platform", meta.platform);
   authUrl.searchParams.set("app_version", meta.appVersion);
   authUrl.searchParams.set("scope", scope);
@@ -320,6 +322,7 @@ export async function deviceCodeLogin(o: DeviceCodeLoginOptions): Promise<OAuthT
     "/cgi/client/auth/device-codes",
     {
       device_name: meta.deviceName,
+      ...(o.deviceKind ? { device_kind: o.deviceKind } : {}),
       platform: meta.platform,
       app_version: meta.appVersion,
       scope,

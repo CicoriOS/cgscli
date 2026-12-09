@@ -191,6 +191,7 @@ export function createHandlers(ctx: SidecarContext, deps: LoginDeps = {}): CallH
       });
       const tokens = await oauthLogin({
         baseUrl: loginBase,
+        deviceKind: "desktop",
         fetch: f,
         signal,
         now,

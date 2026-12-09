@@ -84,7 +84,7 @@ type TokenStep =
   | { status: number; body: Record<string, unknown> }
   | { __network: true };
 
-function fakeServer(o: { tokenSteps?: TokenStep[]; bootstrap?: Response } = {}) {
+function fakeServer(o: { tokenSteps?: TokenStep[]; bootstrap?: Response; onDeviceCode?: (body: Record<string, unknown>) => void } = {}) {
   const seen: string[] = [];
   const tokenSteps = [...(o.tokenSteps ?? [])];
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -95,6 +95,7 @@ function fakeServer(o: { tokenSteps?: TokenStep[]; bootstrap?: Response } = {}) 
       return new Response("ok", { status: 200, headers: { "x-cgs-origin": "1" } });
     }
     if (u.pathname === "/cgi/client/auth/device-codes") {
+      o.onDeviceCode?.((await req.json()) as Record<string, unknown>);
       return Response.json({
         device_code: "dev_code_1",
         user_code: "ABCD-EFGH",
@@ -213,6 +214,7 @@ test("PKCE loopback login receives browser callback code, exchanges /cgi/client/
   const redirectUri = authUrl.searchParams.get("redirect_uri")!;
   const state = authUrl.searchParams.get("state")!;
   expect(authUrl.searchParams.get("code_challenge_method")).toBe("S256");
+  expect(authUrl.searchParams.get("device_kind")).toBe("desktop");
 
   // Simulate user approving in browser and browser redirecting to loopback callback.
   const cbRes = await fetch(`${redirectUri}?code=auth_code_123&state=${encodeURIComponent(state)}`);
@@ -240,7 +242,9 @@ test("PKCE loopback login receives browser callback code, exchanges /cgi/client/
 });
 
 test("device code login: authorization_pending -> 503 retry -> success writes account file", async () => {
+  let deviceCodeBody: Record<string, unknown> | null = null;
   const server = fakeServer({
+    onDeviceCode: (body) => { deviceCodeBody = body; },
     tokenSteps: [
       { status: 400, body: { error: { code: "authorization_pending" } } },
       { status: 503, body: {} },
@@ -252,6 +256,7 @@ test("device code login: authorization_pending -> 503 retry -> success writes ac
   await call("login.start");
   const done = await rec.next((e) => e.phase === "done");
   expect(done).toEqual({ phase: "done", displayName: "Alice" });
+  expect(deviceCodeBody).toMatchObject({ device_kind: "desktop" });
   expect(rec.login.find((e) => e.phase === "waiting")).toMatchObject({
     phase: "waiting",
     mode: "device_code",
