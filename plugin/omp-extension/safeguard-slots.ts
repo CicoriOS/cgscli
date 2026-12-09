@@ -164,7 +164,7 @@ export interface SensitiveInputToolOptions {
     Type: {
       Object(props: Record<string, unknown>, opts?: Record<string, unknown>): unknown;
       Optional(schema: unknown): unknown;
-      Union(schemas: unknown[]): unknown;
+      Union(schemas: unknown[], opts?: Record<string, unknown>): unknown;
       Literal(value: string): unknown;
       Integer(opts?: Record<string, unknown>): unknown;
       String(opts?: Record<string, unknown>): unknown;

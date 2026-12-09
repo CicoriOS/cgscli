@@ -183,7 +183,7 @@ describe("routes", () => {
   });
 
   test("pinned workspaces come first, the most recently pinned on top, and every client sees the order read-only", async () => {
-    const [a, b, c] = ["pa", "pb", "pc"].map((n) => sb.workspace(n));
+    const [a, b, c] = [sb.workspace("pa"), sb.workspace("pb"), sb.workspace("pc")];
     sb.session("a-dir", "a.jsonl", [header("s-a", a!), titleLine("A")], 3000);
     sb.session("b-dir", "b.jsonl", [header("s-b", b!), titleLine("B")], 2000);
     sb.session("c-dir", "c.jsonl", [header("s-c", c!), titleLine("C")], 1000);

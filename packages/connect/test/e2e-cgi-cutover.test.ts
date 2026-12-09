@@ -250,7 +250,7 @@ test("full /cgi/* stack: PKCE login, bootstrap ETag 304, single-use cgr_ rotatio
     { baseUrl, accessToken: "cgc_tok_2", tokenManager },
     { open() {}, data() {}, close() {}, disconnected() {} },
     async (wsPath, headers) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${srv.port}${wsPath}`, { headers });
+      const ws = new WebSocket(`ws://127.0.0.1:${srv.port}${wsPath}`, { headers } as unknown as string[]);
       const idx = ++openIdx;
       ws.addEventListener("open", () => queueMicrotask(() => (idx === 1 ? firstOpen : secondOpen).resolve()), { once: true });
       return ws;

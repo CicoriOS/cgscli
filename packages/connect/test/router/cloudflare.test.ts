@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import type { ClientHttp2Stream } from "node:http2";
+import { isIPv6 } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { createRouter } from "../../src/router/index.ts";
@@ -24,7 +25,7 @@ test("sampled IPv6 addresses are valid, distinct and lie inside Cloudflare's IPv
   const ips = sampleIps(v6, 30);
   expect(new Set(ips).size).toBe(30);
   for (const ip of ips) {
-    expect(Bun.isIPv6?.(ip) ?? ip.includes(":")).toBe(true);
+    expect(isIPv6(ip)).toBe(true);
     const inside = prefixes.some((p) => ip.startsWith(p)) || (hi16(ip) === 0x2a06 && Number.parseInt(ip.split(":")[1]!, 16) >= 0x98c0 && Number.parseInt(ip.split(":")[1]!, 16) < 0x98c8);
     expect(inside).toBe(true);
   }

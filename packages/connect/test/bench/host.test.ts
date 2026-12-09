@@ -3,9 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { BenchHostController } from "../../src/bench/host.ts";
-import { RemoteUnit, defaultDeps } from "../../src/remote/daemon/unit.ts";
+import { RemoteUnit, defaultDeps, type UnitDeps } from "../../src/remote/daemon/unit.ts";
 
-function makeUnit(overrides: Partial<Parameters<typeof RemoteUnit.prototype.init>> & Record<string, unknown> = {}) {
+function makeUnit(overrides: Partial<UnitDeps> = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cgs-bench-unit-"));
   const stateFile = path.join(dir, "state.json");
   const unit = new RemoteUnit({

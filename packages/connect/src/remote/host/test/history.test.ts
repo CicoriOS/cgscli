@@ -106,7 +106,7 @@ describe("pageOf", () => {
     const late = turns(2, compaction);
     const all = chain(early, compaction, late);
     const pages = walk(all, all.at(-1)!.id, { turns: 2 });
-    expect(pages.map((p) => p.entries.map((e) => e.type === "compaction" ? "C" : e.message!.role![0]).join(""))).toEqual(["uatuat", "C", "uat"]);
+    expect(pages.map((p) => p.entries.map((e) => e.type === "compaction" ? "C" : String(e.message?.role)[0]).join(""))).toEqual(["uatuat", "C", "uat"]);
     expect(pages[1]!.boundary).toBe("compaction");
     expect([...pages].reverse().flatMap((p) => p.entries)).toEqual(all);
   });

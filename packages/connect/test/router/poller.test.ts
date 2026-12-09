@@ -130,7 +130,7 @@ test("a failed account refresh keeps the last value and marks it stale", async (
   const normalized = normalizeAccountUsage(
     {
       user: { id: 1, displayName: "U", email: "u@example.com", avatarUrl: "/cgi/avatars/01", role: "user" },
-      device: { id: 9, name: "Box", remoteEnabled: true },
+      device: { id: 9, name: "Box", platform: "Linux", appVersion: "1.0.0", remoteEnabled: true },
       wallet: {
         balanceNano: 2 * NANO_PER_UNIT,
         reservedNano: 0,

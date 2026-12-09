@@ -60,7 +60,7 @@ async function decodeAll(records: Uint8Array[]): Promise<WireMessage | null> {
   return result;
 }
 
-async function deflateRaw(input: Uint8Array): Promise<Uint8Array> {
+async function deflateRaw(input: Uint8Array<ArrayBuffer>): Promise<Uint8Array> {
   const stream = new CompressionStream("deflate-raw");
   const writer = stream.writable.getWriter();
   const written = writer.write(input).then(() => writer.close());

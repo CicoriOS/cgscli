@@ -6,7 +6,7 @@ import { type CtlBody, type Envelope, parseEnvelope } from "../../../src/remote/
 
 /** The Router stands between the relay and the server in production; these tests talk to a local server, so the "route" is the plain request. */
 const send = (request: Request): Promise<Response> => fetch(request);
-const direct = (baseUrl: string): Connect => async (path, headers) => new WebSocket(`${baseUrl.replace(/^http/, "ws")}${path}`, { headers });
+const direct = (baseUrl: string): Connect => async (path, headers) => new WebSocket(`${baseUrl.replace(/^http/, "ws")}${path}`, { headers } as unknown as string[]);
 
 const cleanups: Array<{ stop(): void }> = [];
 afterEach(() => {

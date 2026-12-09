@@ -17,7 +17,7 @@ const home = await mkdtemp(path.join(os.tmpdir(), "cgs-smoke-"));
 const bunInstall = path.join(home, "bun");
 const agentDir = path.join(home, ".cgs/agent");
 const log: string[] = [];
-let child: Bun.Subprocess | undefined;
+let child: Bun.Subprocess<"pipe", "pipe", "pipe"> | undefined;
 const server = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",

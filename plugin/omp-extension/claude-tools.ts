@@ -323,7 +323,7 @@ export function registerClaudeTools(pi: ClaudeToolsExtensionApi): void {
         const tokens = query.split(/\s+/).filter(Boolean);
         const matches = selection
           ? available.filter(tool => {
-              const requested = selection[1].split(/[\s,]+/).filter(Boolean).map(name => name.toLowerCase());
+              const requested = (selection[1] ?? "").split(/[\s,]+/).filter(Boolean).map(name => name.toLowerCase());
               return requested.includes(tool.name.toLowerCase());
             })
           : tokens.length === 0

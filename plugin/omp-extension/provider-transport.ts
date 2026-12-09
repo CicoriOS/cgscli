@@ -68,7 +68,8 @@ function toolNormalizer(request: unknown): ToolNormalizer | undefined {
       if (event.type !== "content_block_delta") return { changed: false };
       const index = typeof event.index === "number" ? event.index : undefined;
       const delta = object(event.delta);
-      const target = index === undefined ? undefined : targets.get(index);
+      if (index === undefined) return { changed: false };
+      const target = targets.get(index);
       if (target === undefined || delta?.type !== "input_json_delta" || typeof delta.partial_json !== "string") return { changed: false };
       const partial = (partials.get(index) ?? "") + delta.partial_json;
       partials.set(index, partial);
@@ -106,9 +107,10 @@ function normalizedEvent(lines: string[], normalize: ToolNormalizer): string {
   changed ||= delta.changed;
   if (delta.suppress) return "";
   if (!changed) return lines.join("");
-  const first = lines[fields[0]]!;
+  const firstField = fields[0]!;
+  const first = lines[firstField]!;
   const eol = first.match(/(?:\r\n|\r|\n)$/)?.[0] ?? "";
-  lines[fields[0]!] = `${first.startsWith("\uFEFF") ? "\uFEFF" : ""}data: ${JSON.stringify(event)}${eol}`;
+  lines[firstField] = `${first.startsWith("\uFEFF") ? "\uFEFF" : ""}data: ${JSON.stringify(event)}${eol}`;
   for (const i of fields.slice(1)) lines[i] = "";
   return lines.join("");
 }

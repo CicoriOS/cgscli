@@ -457,7 +457,7 @@ test("ping timeout triggers rotation, and 4401 refreshes cgc_ token under TokenM
   let allowPong = false;
   const attachIds: string[] = [];
 
-  const wsSrv = Bun.serve({
+  const wsSrv = Bun.serve<{ auth: string }>({
     port: 0,
     hostname: "127.0.0.1",
     fetch(req, server) {
@@ -469,8 +469,7 @@ test("ping timeout triggers rotation, and 4401 refreshes cgc_ token under TokenM
     websocket: {
       open(ws) {
         const idx = ++wsConnCount;
-        const data = ws.data;
-        if (idx === 1 && data && typeof data === "object" && "auth" in data && data.auth === "Bearer cgc_initial_1") {
+        if (idx === 1 && ws.data.auth === "Bearer cgc_initial_1") {
           ws.close(4401, "token expired");
         }
       },
