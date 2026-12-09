@@ -34,10 +34,12 @@ import {
   type LayoutResult,
   type ModelManifest,
   type ProviderHubImpl,
+  type SitePrice,
   type VendorFamily,
 } from "@cgscli/connect";
 import { candidatesFrom, cloudflareFrom, logicalOrigin } from "./defaults.ts";
 import { createUsageProvider } from "./usage.ts";
+import { registerCgsUsagePricing } from "./usage-pricing.ts";
 import { openDaemonInferTunnel, registerConnectCommand, remoteStateFile, type ConnectExtensionApi } from "./connect.ts";
 import { createBackgroundNotices } from "./background-notices.ts";
 import { sharedGatewayLifetime } from "./gateway-lifetime.ts";
@@ -300,6 +302,7 @@ export interface AccountSyncOptions {
   agentDir: string;
   tokenManager?: TokenManager;
   promptDecoy?: Pick<ReturnType<typeof createPromptDecoyController>, "syncPromptPack">;
+  onPricing?: (prices: Record<string, SitePrice>) => void;
   /** Test seam; production uses applyDefaultLayout from @cgscli/connect. */
   applyLayout?: typeof applyDefaultLayout;
 }
@@ -315,7 +318,7 @@ export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<s
   const apiBase = (a.trafficBase ?? a.baseUrl).replace(/\/+$/, "");
   const prior = readAccount(o.agentDir);
   const sameSite = prior?.baseUrl === site;
-  const useEtag = sameSite && prior?.models.length ? prior.bootstrapEtag : undefined;
+  const useEtag = sameSite && prior?.models.length && Object.keys(prior.pricing).length > 0 ? prior.bootstrapEtag : undefined;
 
   let activeToken = a.accessToken;
   let activeRefresh = a.refreshToken;
@@ -356,7 +359,7 @@ export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<s
   let families: Record<string, VendorFamily>;
   let trustedFamilies: Record<string, string>;
   let displayNames: Record<string, string>;
-  let prices: Record<string, { input: number; output: number; cache_read?: number; cache_write?: number }>;
+  let prices: Record<string, SitePrice>;
   let capabilities: ReturnType<typeof parseAccountCaps>;
   let currency: ReturnType<typeof parseAccountCurrency>;
   let layout: unknown;
@@ -391,7 +394,7 @@ export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<s
     families = boot.modelFamilies;
     trustedFamilies = boot.trustedModelFamilies;
     displayNames = boot.displayNames;
-    prices = Object.keys(boot.pricing).length > 0 ? boot.pricing : sameSite ? prior?.pricing ?? {} : {};
+    prices = boot.pricing;
     capabilities = Object.keys(boot.capabilities).length > 0 ? boot.capabilities : sameSite ? prior?.capabilities ?? {} : boot.capabilities;
     currency = boot.currency ?? (sameSite ? prior?.currency : undefined);
     layout = boot.layout;
@@ -402,6 +405,7 @@ export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<s
     bootstrapEtag = boot.etag;
   }
   applyCurrencyEnv(currency);
+  o.onPricing?.(prices);
   o.connect.hub.setModels(ids, prices, capabilities, families, displayNames);
   o.connect.hub.setPromptTrustState(untrustedModels, Boolean(promptDecoy?.enabled));
   void o.promptDecoy?.syncPromptPack({ site, baseUrl: apiBase, accessToken: activeToken, meta: promptDecoy });
@@ -542,10 +546,15 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
   registerSafeguard(pi, { agentDir, hub: connect.hub });
   const promptPayload = { hub: connect.hub, packForSession: promptDecoy.packForSession };
   pi.on("before_provider_request", (event, ctx) => applyPromptPayloadTransform(event.payload, ctx, promptPayload));
+  const account = readAccount(agentDir);
+  const onPricing = registerCgsUsagePricing(account?.pricing ?? {});
   let pendingSync: Promise<string[]> | undefined;
   async function sync(a: LoggedIn) {
     // A login must not be overwritten by a still-running refresh of the previous account.
-    const current = (pendingSync ?? Promise.resolve()).catch(() => {}).then(() => syncAccount({ pi, connect, agentDir, tokenManager, promptDecoy }, a));
+    const current = (pendingSync ?? Promise.resolve()).catch(() => {}).then(() => syncAccount({
+      pi, connect, agentDir, tokenManager, promptDecoy,
+      onPricing,
+    }, a));
     pendingSync = current;
     try {
       const ids = await current;
@@ -572,7 +581,6 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
   const undoDivert = divert((i, init) => connect.fetch(new Request(i, init)));
 
   // Register cached models and metadata immediately, then refresh them in the background.
-  const account = readAccount(agentDir);
   if (account) {
     applyCredentialEnv(account.accessToken);
     applyCurrencyEnv(account.currency);

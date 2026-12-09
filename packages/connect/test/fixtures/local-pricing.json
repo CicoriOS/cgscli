@@ -1,0 +1,175 @@
+{
+  "cases": [
+    {
+      "name": "tier selection, per-category ceil, cache TTL remainder, web search, and multiplier",
+      "provider": "cgs-claude",
+      "price": {
+        "pricing_nano": {
+          "input_per_m_nano": 1000000,
+          "output_per_m_nano": 1000000,
+          "cache_read_per_m_nano": 500000,
+          "cache_write_5m_per_m_nano": 1000000,
+          "cache_write_1h_per_m_nano": 2000000,
+          "cache_write_unknown_per_m_nano": 1000000,
+          "pricing_version": 17
+        },
+        "tiered_pricing": {
+          "tiers": [
+            {
+              "min_prompt_tokens": 8,
+              "input_per_m_nano": 1500000,
+              "output_per_m_nano": 2500000,
+              "cache_read_per_m_nano": 200000,
+              "cache_write_5m_per_m_nano": 2000000,
+              "cache_write_1h_per_m_nano": 3000000,
+              "cache_write_unknown_per_m_nano": 500000
+            }
+          ],
+          "web_search_price_per_call_nano": 17
+        }
+      },
+      "usage": {
+        "input": 1,
+        "output": 1,
+        "cacheRead": 3,
+        "cacheWrite": 10,
+        "reasoningTokens": 0,
+        "cttl": { "ephemeral5m": 2, "ephemeral1h": 3 },
+        "server": { "webSearch": 1 }
+      },
+      "stop_reason": "stop",
+      "multiplier": 2,
+      "expected_billable": {
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "cache_read_tokens": 3,
+        "cache_write_5m_tokens": 2,
+        "cache_write_1h_tokens": 3,
+        "cache_write_unknown_tokens": 5,
+        "web_search_calls": 1
+      },
+      "expected_cost_nano": {
+        "input_cost_nano": "2",
+        "output_cost_nano": "3",
+        "cache_read_cost_nano": "1",
+        "cache_write_5m_cost_nano": "4",
+        "cache_write_1h_cost_nano": "9",
+        "cache_write_unknown_cost_nano": "3",
+        "web_search_cost_nano": "17",
+        "applied_tier_min_tokens": 8,
+        "base_cost_nano": "39",
+        "fallback_surcharge_nano": "39",
+        "total_cost_nano": "78",
+        "cache_savings_nano": "8"
+      }
+    },
+    {
+      "name": "successful per-call billing ignores token and tool counts",
+      "provider": "cgs-codex",
+      "price": {
+        "pricing_nano": {
+          "input_per_m_nano": 1,
+          "output_per_m_nano": 1,
+          "cache_read_per_m_nano": 1,
+          "cache_write_5m_per_m_nano": 1,
+          "cache_write_1h_per_m_nano": 1,
+          "cache_write_unknown_per_m_nano": 1,
+          "pricing_version": 21
+        },
+        "tiered_pricing": { "tiers": [], "web_search_price_per_call_nano": 999 },
+        "billing_mode": "per_call",
+        "per_call_price_nano": 33
+      },
+      "usage": {
+        "input": 900,
+        "output": 800,
+        "cacheRead": 700,
+        "cacheWrite": 600,
+        "cttl": { "ephemeral5m": 200, "ephemeral1h": 100 },
+        "server": { "webSearch": 5 }
+      },
+      "stop_reason": "toolUse",
+      "multiplier": 2,
+      "expected_cost_nano": {
+        "input_cost_nano": "0",
+        "output_cost_nano": "0",
+        "cache_read_cost_nano": "0",
+        "cache_write_5m_cost_nano": "0",
+        "cache_write_1h_cost_nano": "0",
+        "cache_write_unknown_cost_nano": "0",
+        "web_search_cost_nano": "0",
+        "applied_tier_min_tokens": null,
+        "base_cost_nano": "33",
+        "fallback_surcharge_nano": "33",
+        "total_cost_nano": "66"
+      }
+    },
+    {
+      "name": "failed per-call billing is zero",
+      "provider": "cgs-codex",
+      "price": {
+        "pricing_nano": {
+          "input_per_m_nano": 1,
+          "output_per_m_nano": 1,
+          "cache_read_per_m_nano": 1,
+          "cache_write_5m_per_m_nano": 1,
+          "cache_write_1h_per_m_nano": 1,
+          "cache_write_unknown_per_m_nano": 1,
+          "pricing_version": 21
+        },
+        "billing_mode": "per_call",
+        "per_call_price_nano": 33
+      },
+      "usage": {
+        "input": 900,
+        "output": 800,
+        "cacheRead": 700,
+        "cacheWrite": 600
+      },
+      "stop_reason": "error",
+      "multiplier": 2,
+      "expected_cost_nano": {
+        "input_cost_nano": "0",
+        "output_cost_nano": "0",
+        "cache_read_cost_nano": "0",
+        "cache_write_5m_cost_nano": "0",
+        "cache_write_1h_cost_nano": "0",
+        "cache_write_unknown_cost_nano": "0",
+        "web_search_cost_nano": "0",
+        "applied_tier_min_tokens": null,
+        "base_cost_nano": "0",
+        "fallback_surcharge_nano": "0",
+        "total_cost_nano": "0"
+      }
+    }
+  ],
+  "gemini": {
+    "provider": "cgs-antigravity",
+    "price": {
+      "pricing_nano": {
+        "input_per_m_nano": 1000000,
+        "output_per_m_nano": 1000000,
+        "cache_read_per_m_nano": 1000000,
+        "cache_write_5m_per_m_nano": 1000000,
+        "cache_write_1h_per_m_nano": 1000000,
+        "cache_write_unknown_per_m_nano": 1000000,
+        "pricing_version": 5
+      }
+    },
+    "usage": {
+      "input": 0,
+      "output": 8,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "reasoningTokens": 3
+    },
+    "expected_output_tokens": 5,
+    "expected_cost_nano": "5"
+  },
+  "historical_usage_without_ttl": {
+    "input": 1,
+    "output": 1,
+    "cacheRead": 3,
+    "cacheWrite": 10
+  }
+}

@@ -118,7 +118,11 @@ function fakeServer(o: { tokenSteps?: TokenStep[]; bootstrap?: Response } = {}) 
             display_name: "Claude A",
             family: "anthropic",
             capabilities: { input: ["text", "image"], thinking_levels: ["low", "high"] },
-            pricing_nano: { input_per_m_nano: 3 * NANO_PER_UNIT, output_per_m_nano: 15 * NANO_PER_UNIT },
+            pricing_nano: {
+              input_per_m_nano: 3 * NANO_PER_UNIT, output_per_m_nano: 15 * NANO_PER_UNIT,
+              cache_read_per_m_nano: 0, cache_write_5m_per_m_nano: 0,
+              cache_write_1h_per_m_nano: 0, cache_write_unknown_per_m_nano: 0,
+            },
           },
           "gpt-5": { family: "openai" },
         },
@@ -260,7 +264,11 @@ test("device code login: authorization_pending -> 503 retry -> success writes ac
     models: ["claude-a", "gpt-5"],
     modelFamilies: { "claude-a": "anthropic", "gpt-5": "openai" },
     displayNames: { "claude-a": "Claude A" },
-    pricing: { "claude-a": { input: 3, output: 15 } },
+    pricing: { "claude-a": { pricing_nano: {
+      input_per_m_nano: 3_000_000_000, output_per_m_nano: 15_000_000_000,
+      cache_read_per_m_nano: 0, cache_write_5m_per_m_nano: 0,
+      cache_write_1h_per_m_nano: 0, cache_write_unknown_per_m_nano: 0,
+    } } },
     currency: { code: "CNY", symbol: "¥", prefix: "¥" },
   });
 });

@@ -56,11 +56,11 @@ class ManualTimers implements AccountTimers {
   }
 }
 
-/** Microtask barrier: the pollers resolve without timers. */
+/** Yield to body-stream processing as well as promise continuations. */
 async function eventually(check: () => boolean, label: string): Promise<void> {
   for (let i = 0; i < 1000; i++) {
     if (check()) return;
-    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
   }
   throw new Error(`timed out waiting for ${label}`);
 }

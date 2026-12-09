@@ -1,0 +1,198 @@
+From: cgscli <cgscli@localhost>
+Subject: [PATCH] P26: Let the CGS extension price terminal usage
+
+Reason: The extension cannot price all inference calls through transcript events: auxiliary completions also journal usage and native search counts can be lost before reaching the extension. Preserve native counters and call the extension on the terminal message before handing it to consumers. The extension owns the estimator and the relay remains the billing authority.
+Upstream: none (the finalizer attaches the CGS extension; native counters may move upstream independently)
+Remove-when: omp exposes a terminal usage hook to extensions and the provider adapters expose these counters
+
+diff --git a/packages/ai/src/utils/event-stream.ts b/packages/ai/src/utils/event-stream.ts
+--- a/packages/ai/src/utils/event-stream.ts
++++ b/packages/ai/src/utils/event-stream.ts
+@@ -215,6 +215,21 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
+ 	}
+ }
+ 
++const cgsUsagePriced = new WeakSet<AssistantMessage>();
++
++function priceCgsUsage(message: AssistantMessage): void {
++	const { provider } = message;
++	if (provider !== "cgs-claude" && provider !== "cgs-codex" &&
++		provider !== "cgs-openai" && provider !== "cgs-antigravity") return;
++	if (cgsUsagePriced.has(message)) return;
++	const priceUsage: unknown = Reflect.get(globalThis, Symbol.for("cgscli.priceUsage"));
++	if (typeof priceUsage === "function") {
++		cgsUsagePriced.add(message);
++		priceUsage(message);
++	}
++}
++
+ export class AssistantMessageEventStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
+ 	constructor() {
+ 		super(
+@@ -222,8 +237,10 @@ export class AssistantMessageEventStream extends EventStream<AssistantMessageEvent
+ 			event => event.type === "done" || event.type === "error",
+ 			event => {
+ 				if (event.type === "done") {
++					priceCgsUsage(event.message);
+ 					return event.message;
+ 				} else if (event.type === "error") {
++					priceCgsUsage(event.error);
+ 					return event.error;
+ 				}
+ 				throw new AIError.ProviderResponseError("Unexpected event type for final result", { kind: "envelope" });
+@@ -254,6 +271,7 @@ export class AssistantMessageEventStream extends EventStream<AssistantMessageEvent
+ 			if (result.stopReason === "error") {
+ 				AIError.classifyMessage(result);
+ 			}
++			priceCgsUsage(result);
+ 			this.resultSettled = true;
+ 			this.resolveFinalResult(result);
+ 		} else if (!this.resultSettled) {
+diff --git a/packages/ai/src/providers/google-gemini-cli.ts b/packages/ai/src/providers/google-gemini-cli.ts
+--- a/packages/ai/src/providers/google-gemini-cli.ts
++++ b/packages/ai/src/providers/google-gemini-cli.ts
+@@ -470,6 +470,7 @@ interface CloudCodeAssistResponseChunk {
+ 				}>;
+ 			};
+ 			finishReason?: string;
++			groundingMetadata?: { webSearchQueries?: string[] };
+ 		}>;
+ 		usageMetadata?: {
+ 			promptTokenCount?: number;
+@@ -819,6 +820,8 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
+ 						abortSignal: options?.signal,
+ 					},
+ 				);
++				const cgsUsage = model.provider === "cgs-antigravity";
++				let webSearch = 0;
+ 				for await (const chunk of chunks) {
+ 					if (chunk.error) {
+ 						const detail =
+@@ -925,6 +928,20 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
+ 					if (responseData.usageMetadata) {
+ 						output.usage = mapGoogleUsage(responseData.usageMetadata);
+ 						calculateCost(model, output.usage, output.timestamp);
++						// The CGS estimator needs an explicit split, including zero thoughts.
++						if (cgsUsage) output.usage.reasoningTokens ??= 0;
++					}
++					if (cgsUsage) {
++						let reportedSearches = 0;
++						for (const entry of responseData.candidates ?? []) {
++							const queries = entry.groundingMetadata?.webSearchQueries;
++							if (!Array.isArray(queries)) continue;
++							for (const query of queries) {
++								if (typeof query === "string" && query.trim()) reportedSearches++;
++							}
++						}
++						webSearch = Math.max(webSearch, reportedSearches);
++						if (webSearch > 0) output.usage.server = { webSearch };
+ 					}
+ 				}
+ 
+diff --git a/packages/ai/src/providers/openai-codex-responses.ts b/packages/ai/src/providers/openai-codex-responses.ts
+--- a/packages/ai/src/providers/openai-codex-responses.ts
++++ b/packages/ai/src/providers/openai-codex-responses.ts
+@@ -786,6 +786,7 @@ class CodexStreamRuntime {
+ 	providerRetryAttempt = 0;
+ 	sawTerminalEvent = false;
+ 	canSafelyReplayWebsocketOverSse = true;
++	cgsWebSearchEvents = 0;
+ 	whitespaceToolCallArgumentsDelta?: CodexWhitespaceToolCallArgumentsDeltaState;
+ 	whitespaceLoopRetries = 0;
+ 
+@@ -817,6 +818,7 @@ class CodexStreamRuntime {
+ 		this.nativeOutputEntries.length = 0;
+ 		this.pendingSummaryDeltas.clear();
+ 		this.cutoffSummaries = createSequentialCutoffSummaryState();
++		this.cgsWebSearchEvents = 0;
+ 	}
+ 
+ 	finalizeNativeOutputItems(): Array<Record<string, unknown>> {
+@@ -2353,6 +2355,12 @@ class CodexStreamProcessor {
+ 			return firstTokenTime;
+ 		}
+ 
++		if (eventType === "response.web_search_call.completed" && this.model.provider === "cgs-codex") {
++			this.runtime.cgsWebSearchEvents++;
++			output.usage.server = { webSearch: this.runtime.cgsWebSearchEvents };
++			return firstTokenTime;
++		}
++
+ 		if (eventType === "response.completed" || eventType === "response.done" || eventType === "response.incomplete") {
+ 			this.#handleResponseCompleted(rawEvent);
+ 			return firstTokenTime;
+@@ -2617,6 +2625,19 @@ class CodexStreamProcessor {
+ 		const endTurn = response && "end_turn" in response ? response.end_turn : undefined;
+ 
+ 		populateResponsesUsageFromResponse(output, usage);
++		if (model.provider === "cgs-codex") {
++			let reportedSearches = 0;
++			if (response && "output" in response && Array.isArray(response.output)) {
++				for (const item of response.output) {
++					const search = asRecord(item);
++					if (search?.type === "web_search_call" && (search.status === undefined || search.status === "completed")) {
++						reportedSearches++;
++					}
++				}
++			}
++			const webSearch = Math.max(runtime.cgsWebSearchEvents, reportedSearches);
++			if (webSearch > 0) output.usage.server = { webSearch };
++		}
+ 		recordCodexTurnUsageDiagnostics(runtime.websocketState, usage, output.usage);
+ 		if (responseId) {
+ 			output.responseId = responseId;
+diff --git a/packages/ai/test/cgs-price-usage.test.ts b/packages/ai/test/cgs-price-usage.test.ts
+new file mode 100644
+--- /dev/null
++++ b/packages/ai/test/cgs-price-usage.test.ts
+@@ -0,0 +1,49 @@
++import { expect, test } from "bun:test";
++import type { AssistantMessage } from "../src/types";
++import { AssistantMessageEventStream } from "../src/utils/event-stream";
++
++function message(provider: string): AssistantMessage {
++	return {
++		role: "assistant",
++		provider,
++		api: "anthropic-messages",
++		model: "a",
++		content: [],
++		stopReason: "stop",
++		timestamp: 0,
++		usage: {
++			input: 0,
++			output: 0,
++			cacheRead: 0,
++			cacheWrite: 0,
++			totalTokens: 0,
++			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
++		},
++	};
++}
++
++test("finalizes a CGS estimate once, before result or terminal consumers run", async () => {
++	const key = Symbol.for("cgscli.priceUsage");
++	const prior: unknown = Reflect.get(globalThis, key);
++	let calls = 0;
++	Reflect.set(globalThis, key, (value: AssistantMessage) => {
++		calls++;
++		value.usage.cost.total = 3;
++	});
++	try {
++		const stream = new AssistantMessageEventStream();
++		const done = message("cgs-claude");
++		stream.push({ type: "done", reason: "stop", message: done });
++		stream.end(done);
++		expect((await stream.result()).usage.cost.total).toBe(3);
++		const forwarded = new AssistantMessageEventStream();
++		forwarded.end(done);
++		expect(calls).toBe(1);
++		const other = new AssistantMessageEventStream();
++		other.end(message("anthropic"));
++		expect((await other.result()).usage.cost.total).toBe(0);
++		expect(calls).toBe(1);
++	} finally {
++		if (prior === undefined) Reflect.deleteProperty(globalThis, key);
++		else Reflect.set(globalThis, key, prior);
++	}
++});

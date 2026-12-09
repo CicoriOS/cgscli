@@ -79,16 +79,30 @@ function credentials(agentDir: string, record: object): void {
 }
 
 const PRICING = {
-  "claude-opus-4.5": { input: 30, output: 150, cache_read: 3, cache_write: 37.5 },
-  "gpt-5": { input: 10, output: 40 },
+  "claude-opus-4.5": { pricing_nano: {
+    input_per_m_nano: 30_000_000_000, output_per_m_nano: 150_000_000_000,
+    cache_read_per_m_nano: 3_000_000_000, cache_write_5m_per_m_nano: 37_500_000_000,
+    cache_write_1h_per_m_nano: 0, cache_write_unknown_per_m_nano: 0,
+  } },
+  "gpt-5": { pricing_nano: {
+    input_per_m_nano: 10_000_000_000, output_per_m_nano: 40_000_000_000,
+    cache_read_per_m_nano: 0, cache_write_5m_per_m_nano: 0, cache_write_1h_per_m_nano: 0,
+    cache_write_unknown_per_m_nano: 0,
+  } },
 };
 
 const header = (cwd: string) => ({ type: "session", id: "s1", cwd });
-const assistant = (id: string, at: string, model: string, usage: Record<string, number>) => ({
+const assistant = (id: string, at: string, model: string, usage: Partial<Record<string, unknown>>) => ({
   type: "message",
   id,
   timestamp: at,
-  message: { role: "assistant", model, usage, stopReason: "stop" },
+  message: {
+    role: "assistant",
+    model,
+    provider: model.startsWith("claude") ? "cgs-claude" : "cgs-openai",
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, ...usage },
+    stopReason: "stop",
+  },
 });
 
 function sessionFile(agentDir: string, name: string, lines: string[]): string {
@@ -110,9 +124,12 @@ test("usage aggregates assistant and model_usage records with the account prices
   const t2 = "2026-11-21T10:00:00.000Z";
   sessionFile(agentDir, "2026-11-20_aaa.jsonl", [
     JSON.stringify(header("/home/u/projects/payments-api")),
-    JSON.stringify(assistant("e1", t1, "claude-opus-4.5", { input: 1000, cacheRead: 2000, output: 500, cacheWrite: 100 })),
+    JSON.stringify(assistant("e1", t1, "claude-opus-4.5", {
+      input: 1000, cacheRead: 2000, output: 500, cacheWrite: 100, reasoningTokens: 7,
+      cttl: { ephemeral5m: 100 }, server: { webSearch: 2 },
+    })),
     "{not json",
-    JSON.stringify({ type: "model_usage", id: "e2", timestamp: t2, model: "gpt-5", purpose: "title", usage: { input: 10, output: 20, cacheRead: 0, cacheWrite: 0 } }),
+    JSON.stringify({ type: "model_usage", id: "e2", timestamp: t2, provider: "cgs-openai", model: "gpt-5", purpose: "title", stopReason: "stop", usage: { input: 10, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 30, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } }),
     JSON.stringify(assistant("e3", t2, "claude-opus-4.5", { input: 0, cacheRead: 0, output: 0, cacheWrite: 0 })),
   ]);
 
@@ -120,7 +137,10 @@ test("usage aggregates assistant and model_usage records with the account prices
   expect(report.currency).toBe("USD");
   expect(report.entries).toHaveLength(2);
   const [opus, gpt] = report.entries;
-  expect(opus).toMatchObject({ project: "payments-api", model: "Opus 4.5", input: 1000, cacheRead: 2000, output: 500 });
+  expect(opus).toMatchObject({
+    project: "payments-api", model: "Opus 4.5", input: 1000, cacheRead: 2000, output: 500,
+    reasoningTokens: 7, cttl: { ephemeral5m: 100 }, server: { webSearch: 2 },
+  });
   expect(opus!.cost).toBeCloseTo((1000 * 30 + 500 * 150 + 2000 * 3 + 100 * 37.5) / 1e6, 10);
   expect(opus!.cacheSavings).toBeCloseTo((2000 * (30 - 3)) / 1e6, 10);
   expect(gpt).toMatchObject({ project: "payments-api", model: "GPT-5", input: 10, output: 20 });
@@ -145,10 +165,36 @@ test("a record without a model is left out, never shown under a placeholder name
   sessionFile(agentDir, "2026-11-20_a.jsonl", [
     JSON.stringify(header("/w/one")),
     JSON.stringify(assistant("e1", "2026-11-20T10:00:00.000Z", "", { input: 100, output: 10 })),
-    JSON.stringify({ type: "model_usage", id: "e2", timestamp: "2026-11-20T10:01:00.000Z", usage: { input: 5, output: 5 } }),
+    JSON.stringify({ type: "model_usage", id: "e2", timestamp: "2026-11-20T10:01:00.000Z", provider: "cgs-openai", usage: { input: 5, output: 5, cacheRead: 0, cacheWrite: 0 } }),
   ]);
   const report = await collectUsage(agentDir, { pricing: PRICING, yield: async () => {} });
   expect(report.entries).toEqual([]);
+});
+
+test("a successful zero-token per-call request appears with its local estimate", async () => {
+  const agentDir = tempDir();
+  sessionFile(agentDir, "2026-11-20_call.jsonl", [
+    JSON.stringify(header("/w/calls")),
+    JSON.stringify(assistant("call-1", "2026-11-20T10:00:00.000Z", "gpt-5", {})),
+  ]);
+  const report = await collectUsage(agentDir, {
+    pricing: {
+      "gpt-5": {
+        billing_mode: "per_call",
+        per_call_price_nano: 7_500_000_000,
+        pricing_nano: {
+          input_per_m_nano: 0,
+          output_per_m_nano: 0,
+          cache_read_per_m_nano: 0,
+          cache_write_5m_per_m_nano: 0,
+          cache_write_1h_per_m_nano: 0,
+          cache_write_unknown_per_m_nano: 0,
+        },
+      },
+    },
+    yield: async () => {},
+  });
+  expect(report.entries).toMatchObject([{ model: "GPT-5", cost: 7.5 }]);
 });
 
 test("an unchanged file is served from the parse cache", async () => {

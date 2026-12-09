@@ -309,6 +309,7 @@ export class AccountPoller {
 
   async #runAccount(): Promise<void> {
     if (this.#revoked) return;
+    if (this.#syncInflight) await this.#syncInflight.catch(() => {});
     const f = this.#o.fetch ?? fetch;
     const client = this.#o.client ?? { os: osVersion() };
     const reply = await this.#withAuth("wallet", (creds) =>

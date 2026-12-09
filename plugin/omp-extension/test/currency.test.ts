@@ -31,7 +31,14 @@ test("bootstrap pricing follows the relay's currency and converts *_per_m_nano",
         models: {
           "claude-haiku-5-5": {
             family: "anthropic",
-            pricing_nano: { input_per_m_nano: 1.2 * NANO_PER_UNIT, output_per_m_nano: 6 * NANO_PER_UNIT },
+            pricing_nano: {
+              input_per_m_nano: 1.2 * NANO_PER_UNIT,
+              output_per_m_nano: 6 * NANO_PER_UNIT,
+              cache_read_per_m_nano: 0,
+              cache_write_5m_per_m_nano: 0,
+              cache_write_1h_per_m_nano: 0,
+              cache_write_unknown_per_m_nano: 0,
+            },
           },
         },
         currency: cat,
@@ -40,7 +47,16 @@ test("bootstrap pricing follows the relay's currency and converts *_per_m_nano",
     "k",
   );
   expect(p.currency).toEqual(cat);
-  expect(p.pricing["claude-haiku-5-5"]).toEqual({ input: 1.2, output: 6 });
+  expect(p.pricing["claude-haiku-5-5"]).toEqual({
+    pricing_nano: {
+      input_per_m_nano: 1.2 * NANO_PER_UNIT,
+      output_per_m_nano: 6 * NANO_PER_UNIT,
+      cache_read_per_m_nano: 0,
+      cache_write_5m_per_m_nano: 0,
+      cache_write_1h_per_m_nano: 0,
+      cache_write_unknown_per_m_nano: 0,
+    },
+  });
   expect(formatNanoAmount(12_340_000_000, cat)).toBe("🐱 12.34");
 });
 

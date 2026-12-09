@@ -82,15 +82,34 @@ test("fetchBootstrap converts pricing_nano, collects modelFamilies/displayNames/
               output_per_m_nano: 15 * NANO_PER_UNIT,
               cache_read_per_m_nano: 0.3 * NANO_PER_UNIT,
               cache_write_5m_per_m_nano: 3.75 * NANO_PER_UNIT,
+              cache_write_1h_per_m_nano: 0,
               cache_write_unknown_per_m_nano: 999 * NANO_PER_UNIT,
+              pricing_version: 17,
+            },
+            tiered_pricing: {
+              tiers: [{
+                min_prompt_tokens: 1000,
+                input_per_m_nano: 4 * NANO_PER_UNIT,
+                output_per_m_nano: 20 * NANO_PER_UNIT,
+                cache_read_per_m_nano: 0.4 * NANO_PER_UNIT,
+                cache_write_5m_per_m_nano: 5 * NANO_PER_UNIT,
+                cache_write_1h_per_m_nano: 0,
+                cache_write_unknown_per_m_nano: 999 * NANO_PER_UNIT,
+              }],
+              web_search_price_per_call_nano: 123,
             },
           },
           "qwen-custom": {
             family: "other",
             untrusted_routing: true,
+            billing_mode: "per_call",
+            per_call_price_nano: 7_500_000_000,
             pricing_nano: {
               input_per_m_nano: 1 * NANO_PER_UNIT,
               output_per_m_nano: 2 * NANO_PER_UNIT,
+              cache_read_per_m_nano: 0,
+              cache_write_5m_per_m_nano: 0,
+              cache_write_1h_per_m_nano: 0,
               cache_write_unknown_per_m_nano: 0.5 * NANO_PER_UNIT,
             },
           },
@@ -111,8 +130,35 @@ test("fetchBootstrap converts pricing_nano, collects modelFamilies/displayNames/
   expect(first.untrustedModels).toEqual({ "claude-sonnet-4.5": false, "qwen-custom": true });
   expect(first.promptDecoy).toEqual(promptDecoy);
   expect(first.displayNames).toEqual({ "claude-sonnet-4.5": "Claude Sonnet 4.5" });
-  expect(first.pricing["claude-sonnet-4.5"]).toEqual({ input: 3, output: 15, cache_read: 0.3, cache_write: 3.75 });
-  expect(first.pricing["qwen-custom"]).toEqual({ input: 1, output: 2, cache_write: 0.5 });
+  expect(first.pricing["claude-sonnet-4.5"]).toEqual({
+    pricing_nano: {
+      input_per_m_nano: 3 * NANO_PER_UNIT, output_per_m_nano: 15 * NANO_PER_UNIT,
+      cache_read_per_m_nano: 0.3 * NANO_PER_UNIT, cache_write_5m_per_m_nano: 3.75 * NANO_PER_UNIT,
+      cache_write_1h_per_m_nano: 0, cache_write_unknown_per_m_nano: 999 * NANO_PER_UNIT,
+      pricing_version: 17,
+    },
+    tiered_pricing: {
+      tiers: [{
+        min_prompt_tokens: 1000,
+        input_per_m_nano: 4 * NANO_PER_UNIT,
+        output_per_m_nano: 20 * NANO_PER_UNIT,
+        cache_read_per_m_nano: 0.4 * NANO_PER_UNIT,
+        cache_write_5m_per_m_nano: 5 * NANO_PER_UNIT,
+        cache_write_1h_per_m_nano: 0,
+        cache_write_unknown_per_m_nano: 999 * NANO_PER_UNIT,
+      }],
+      web_search_price_per_call_nano: 123,
+    },
+  });
+  expect(first.pricing["qwen-custom"]).toEqual({
+    billing_mode: "per_call",
+    per_call_price_nano: 7_500_000_000,
+    pricing_nano: {
+      input_per_m_nano: 1 * NANO_PER_UNIT, output_per_m_nano: 2 * NANO_PER_UNIT,
+      cache_read_per_m_nano: 0, cache_write_5m_per_m_nano: 0, cache_write_1h_per_m_nano: 0,
+      cache_write_unknown_per_m_nano: 0.5 * NANO_PER_UNIT,
+    },
+  });
   expect(first.currency).toEqual({ code: "USD", symbol: "$", prefix: "$" });
 
   const second = await fetchBootstrap(via, "https://cgs.test", "cgc_1", { etag: first.etag });

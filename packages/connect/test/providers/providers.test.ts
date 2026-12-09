@@ -22,7 +22,11 @@ test("channel routing and manifest: VendorFamily overrides regex, displayNames o
   const m = buildManifest(
     "http://x",
     ["claude-a", "gpt-5", "whisper-1", "glm-5"],
-    { "claude-a": { input: 21, output: 105, cache_read: 2 } },
+    { "claude-a": { pricing_nano: {
+      input_per_m_nano: 21_000_000_000, output_per_m_nano: 105_000_000_000,
+      cache_read_per_m_nano: 2_000_000_000, cache_write_5m_per_m_nano: 0,
+      cache_write_1h_per_m_nano: 0, cache_write_unknown_per_m_nano: 500_000_000,
+    } } },
     {},
     { "claude-a": "anthropic", "glm-5": "other" },
     { "claude-a": "Claude Server Name" },
@@ -33,7 +37,7 @@ test("channel routing and manifest: VendorFamily overrides regex, displayNames o
     ["cgs-openai", "http://x/_cgsconnect/c/cgs-openai/v1"],
   ]);
   expect(m.providers[0]!.models[0]!.name).toBe("Claude Server Name");
-  expect(m.providers[0]!.models[0]!.price).toEqual({ input: 21, output: 105, cacheRead: 2, cacheWrite: 0 });
+  expect(m.providers[0]!.models[0]!.price).toEqual({ input: 21, output: 105, cacheRead: 2, cacheWrite: 0.5 });
 });
 
 test("the manifest uses declared inputs, not model families, and invents none", () => {

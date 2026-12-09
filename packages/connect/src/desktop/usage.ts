@@ -1,6 +1,5 @@
 // The desktop usage page's data (local-channel.md §6.2): token counts and money from this device's omp session files,
-// priced with the account's own prices. CGS models are billed through the relay (omp records 0 for them, patch P7), so
-// cost is recomputed here from `pricing` in credentials.json.
+// estimated from the account's last bootstrap price cards, using the same rules as the live omp display.
 //
 // A full scan of a large history is the expensive case, so each file's parsed records are cached by mtime + size in
 // <agentDir>/cgs/usage-cache.json: a request only re-reads files that changed, and yields between files so the sidecar's
@@ -9,7 +8,7 @@ import type { Dirent } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createTokenManager, HttpStatusError, NANO_PER_UNIT, readAccount, type Account, type FetchVia } from "../account.ts";
-import type { SitePrice } from "../providers/channels.ts";
+import { estimateLocalPrice, nanoToUnit, parseLocalUsage, successfulModelCall, type LocalUsage, type SitePrice } from "../pricing.ts";
 import { displayName } from "../providers/display-name.ts";
 export interface UsageEntry {
   /** Epoch milliseconds of the model call. */
@@ -21,6 +20,10 @@ export interface UsageEntry {
   input: number;
   cacheRead: number;
   output: number;
+  cacheWrite?: number;
+  reasoningTokens?: LocalUsage["reasoningTokens"];
+  cttl?: LocalUsage["cttl"];
+  server?: LocalUsage["server"];
   /** In the account's currency, computed from `pricing`. */
   cost: number;
   /** What the cache reads saved against the full input price, in the account's currency. */
@@ -37,7 +40,7 @@ export interface UsageReport {
   serverStatus?: ServerUsageStatus;
 }
 export interface UsageOptions {
-  /** Prices per million tokens, keyed by model id (credentials.json `pricing`). */
+  /** Last bootstrap price cards, keyed by model id (credentials.json `pricing`). */
   pricing?: Record<string, SitePrice>;
   /** ISO code the report is in; default `CNY`. */
   currency?: string;
@@ -53,7 +56,7 @@ export interface UsageOptions {
 }
 
 /** Bump when the parse changes shape; an old cache is then ignored instead of shown wrong. */
-const CACHE_VERSION = 2;
+const CACHE_VERSION = 3;
 const MAX_ENTRIES = 20_000;
 const MAX_FILE_ENTRIES = 2_000;
 const MAX_AGE_DAYS = 400;
@@ -66,10 +69,9 @@ interface RawUsage {
   id?: string;
   at: number;
   model: string;
-  input: number;
-  cacheRead: number;
-  output: number;
-  cacheWrite: number;
+  provider?: string;
+  stopReason?: string;
+  usage: LocalUsage;
 }
 
 interface FileCache {
@@ -143,7 +145,9 @@ export async function collectUsage(agentDir: string, options: UsageOptions = {})
         if (seen.has(raw.id)) continue;
         seen.add(raw.id);
       }
-      entries.push(priceEntry(raw, cached.project, pricing));
+      const entry = priceEntry(raw, cached.project, pricing);
+      if (!entry) continue;
+      entries.push(entry);
       if (entries.length > maxEntries * 4) {
         // Keep the report bounded even when the history is much larger than the cap: the oldest are useless to it.
         entries.sort((a, b) => a.at - b.at);
@@ -158,34 +162,29 @@ export async function collectUsage(agentDir: string, options: UsageOptions = {})
 
 /** `provider/model` selectors and bare ids both name a price key. */
 function priceOf(pricing: Record<string, SitePrice>, model: string): { price: SitePrice; id: string } | null {
-  const direct = pricing[model];
-  if (direct) return { price: direct, id: model };
+  if (Object.hasOwn(pricing, model)) return { price: pricing[model]!, id: model };
   const slash = model.indexOf("/");
   if (slash >= 0) {
     const bare = model.slice(slash + 1);
-    const found = pricing[bare];
-    if (found) return { price: found, id: bare };
+    if (Object.hasOwn(pricing, bare)) return { price: pricing[bare]!, id: bare };
   }
   return null;
 }
 
-function priceEntry(raw: RawUsage, project: string, pricing: Record<string, SitePrice>): UsageEntry {
+function priceEntry(raw: RawUsage, project: string, pricing: Record<string, SitePrice>): UsageEntry | null {
   const found = priceOf(pricing, raw.model);
-  const price = found?.price;
-  const inputPrice = Number(price?.input) || 0;
-  const outputPrice = Number(price?.output) || 0;
-  const readPrice = Number(price?.cache_read) || 0;
-  const writePrice = price?.cache_write === undefined ? inputPrice : Number(price.cache_write) || 0;
-  const million = raw.input * inputPrice + raw.output * outputPrice + raw.cacheRead * readPrice + raw.cacheWrite * writePrice;
+  const usage = raw.usage;
+  const cost = estimateLocalPrice(found?.price, raw.provider, usage, raw.stopReason);
+  if (usage.input + usage.output + usage.cacheRead + usage.cacheWrite === 0 &&
+      !usage.cttl?.ephemeral5m && !usage.cttl?.ephemeral1h && !usage.server?.webSearch && !usage.server?.webFetch &&
+      !(found?.price.billing_mode === "per_call" && cost && successfulModelCall(raw.stopReason))) return null;
   return {
+    ...usage,
     at: raw.at,
     model: displayName((found?.id ?? raw.model).replace(/^.*\//, "")),
     project,
-    input: raw.input,
-    cacheRead: raw.cacheRead,
-    output: raw.output,
-    cost: million / 1_000_000,
-    cacheSavings: Math.max(0, (raw.cacheRead * Math.max(0, inputPrice - readPrice)) / 1_000_000),
+    cost: nanoToUnit(cost?.total_cost_nano),
+    cacheSavings: nanoToUnit(cost?.cache_savings_nano),
   };
 }
 
@@ -251,31 +250,33 @@ async function parseSessionFile(file: string): Promise<{ project: string; entrie
  * and are counted there, so counting the aggregate here would double it.
  */
 function usageOf(record: Record<string, unknown>): RawUsage | null {
-  if (record.type === "model_usage") return rawUsage(record, record.usage, record.model);
+  if (record.type === "model_usage") return rawUsage(record, record);
   if (record.type !== "message") return null;
   const message = record.message;
   if (!message || typeof message !== "object") return null;
   const m = message as Record<string, unknown>;
   if (m.role !== "assistant") return null;
-  return rawUsage(record, m.usage, m.model);
+  return rawUsage(record, m);
 }
 
-function rawUsage(record: Record<string, unknown>, usage: unknown, model: unknown): RawUsage | null {
-  if (!usage || typeof usage !== "object") return null;
-  const u = usage as Record<string, unknown>;
-  const count = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0);
-  const input = count(u.input);
-  const cacheRead = count(u.cacheRead);
-  const output = count(u.output);
-  const cacheWrite = count(u.cacheWrite);
-  if (input + cacheRead + output + cacheWrite === 0) return null;
+function rawUsage(record: Record<string, unknown>, message: Record<string, unknown>): RawUsage | null {
+  const usage = parseLocalUsage(message.usage);
+  if (!usage) return null;
   const at = typeof record.timestamp === "string" ? Date.parse(record.timestamp) : Number.NaN;
   if (!Number.isFinite(at)) return null;
   const id = typeof record.id === "string" && record.id ? record.id : undefined;
   // A record that names no model cannot be attributed to one: it is left out, not shown under a made-up name.
-  if (typeof model !== "string" || !model.trim()) return null;
-  const name = model.trim();
-  return { ...(id === undefined ? {} : { id }), at, model: name, input, cacheRead, output, cacheWrite };
+  if (typeof message.model !== "string" || !message.model.trim()) return null;
+  const model = message.model.trim();
+  const slash = model.indexOf("/");
+  const provider = typeof message.provider === "string" && message.provider ? message.provider : slash > 0 ? model.slice(0, slash) : undefined;
+  const stopReason = typeof message.stopReason === "string" ? message.stopReason : undefined;
+  return {
+    at, model, usage,
+    ...(id === undefined ? {} : { id }),
+    ...(provider === undefined ? {} : { provider }),
+    ...(stopReason === undefined ? {} : { stopReason }),
+  };
 }
 
 async function readCache(file: string): Promise<UsageCache> {
@@ -289,21 +290,18 @@ async function readCache(file: string): Promise<UsageCache> {
       if (!value || typeof value !== "object") continue;
       const f = value as Partial<FileCache>;
       if (typeof f.mtimeMs !== "number" || typeof f.size !== "number" || typeof f.project !== "string" || !Array.isArray(f.entries)) continue;
-      files[key] = { mtimeMs: f.mtimeMs, size: f.size, project: f.project, entries: f.entries.filter(isRaw) };
+      const entries: RawUsage[] = [];
+      for (const raw of f.entries) {
+        if (!raw || typeof raw !== "object" || !Number.isFinite(raw.at) || typeof raw.model !== "string") continue;
+        const usage = parseLocalUsage(raw.usage);
+        if (usage) entries.push({ ...raw, usage });
+      }
+      files[key] = { mtimeMs: f.mtimeMs, size: f.size, project: f.project, entries };
     }
     return { v: CACHE_VERSION, files };
   } catch {
     return { v: CACHE_VERSION, files: {} };
   }
-}
-
-function isRaw(value: unknown): value is RawUsage {
-  if (!value || typeof value !== "object") return false;
-  const r = value as Record<string, unknown>;
-  return (
-    typeof r.at === "number" && Number.isFinite(r.at) && typeof r.model === "string" &&
-    typeof r.input === "number" && typeof r.cacheRead === "number" && typeof r.output === "number" && typeof r.cacheWrite === "number"
-  );
 }
 
 async function writeCache(file: string, cache: UsageCache): Promise<void> {

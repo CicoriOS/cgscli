@@ -21,15 +21,14 @@ import type {
   VendorFamily,
 } from "./contracts.ts";
 import { DEFAULT_SAFEGUARD_RULES } from "./safeguard-rules-default.ts";
-import type { SitePrice } from "./providers/channels.ts";
+import { NANO_PER_UNIT, exactPricingNumbers, parseSitePrice, type SitePrice } from "./pricing.ts";
 
-export { DEFAULT_SAFEGUARD_RULES };
+export { DEFAULT_SAFEGUARD_RULES, NANO_PER_UNIT };
 
 /** Environment variables the channels' `apiKey` names; omp resolves them on every request, so a refresh needs no restart. */
 export const SECRET_ENV = "CGS_CLIENT_SECRET";
 export const ANTIGRAVITY_KEY_ENV = "CGS_ANTIGRAVITY_KEY";
 const ANTIGRAVITY_PROJECT = "cgs";
-export const NANO_PER_UNIT = 1_000_000_000;
 export const REFRESH_SKEW_MS = 60_000;
 
 const LOCK_STALE_MS = 30_000;
@@ -124,18 +123,12 @@ function normalizeDisplayNames(value: unknown): Record<string, string> | undefin
 }
 
 function normalizePricing(value: unknown): Record<string, SitePrice> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
   const out: Record<string, SitePrice> = Object.create(null);
+  if (!isRecord(value)) return out;
   for (const [id, entry] of Object.entries(value)) {
-    if (!id.trim() || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-    const p = entry as Record<string, unknown>;
-    if (typeof p.input !== "number" || !Number.isFinite(p.input) || typeof p.output !== "number" || !Number.isFinite(p.output)) continue;
-    out[id] = {
-      input: p.input,
-      output: p.output,
-      ...(typeof p.cache_read === "number" && Number.isFinite(p.cache_read) ? { cache_read: p.cache_read } : {}),
-      ...(typeof p.cache_write === "number" && Number.isFinite(p.cache_write) ? { cache_write: p.cache_write } : {}),
-    };
+    if (!id.trim()) continue;
+    const price = parseSitePrice(entry);
+    if (price) out[id] = price;
   }
   return out;
 }
@@ -559,9 +552,6 @@ export function parseSafeguardRules(value: unknown): SafeguardRulesConfig | null
   };
 }
 
-const nanoToUnit = (v: unknown): number | undefined =>
-  typeof v === "number" && Number.isFinite(v) && v >= 0 ? v / NANO_PER_UNIT : undefined;
-
 /** Parses the JSON body of `GET /cgi/client/bootstrap`. Throws on malformed payload. */
 export function parseBootstrapPayload(raw: unknown, etag?: string): BootstrapData {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -603,24 +593,8 @@ export function parseBootstrapPayload(raw: unknown, etag?: string): BootstrapDat
     const cap = parseCapabilityEntry(entry.capabilities, entry.max_context_tokens, entry.max_output_tokens);
     if (cap) capabilities[cleanId] = cap;
 
-    const p = entry.pricing_nano;
-    if (p && typeof p === "object" && !Array.isArray(p)) {
-      const pn = p as Record<string, unknown>;
-      const input = nanoToUnit(pn.input_per_m_nano);
-      const output = nanoToUnit(pn.output_per_m_nano);
-      if (input !== undefined && output !== undefined) {
-        const cacheRead = nanoToUnit(pn.cache_read_per_m_nano);
-        const write5m = nanoToUnit(pn.cache_write_5m_per_m_nano);
-        const writeUnknown = nanoToUnit(pn.cache_write_unknown_per_m_nano);
-        const cacheWrite = write5m !== undefined && write5m > 0 ? write5m : writeUnknown;
-        pricing[cleanId] = {
-          input,
-          output,
-          ...(cacheRead !== undefined ? { cache_read: cacheRead } : {}),
-          ...(cacheWrite !== undefined ? { cache_write: cacheWrite } : {}),
-        };
-      }
-    }
+    const price = parseSitePrice(entry);
+    if (price) pricing[cleanId] = price;
   }
 
   const safeguardRules = parseSafeguardRules(obj.safeguard_rules);
@@ -681,7 +655,7 @@ export async function fetchBootstrap(
       layout: null,
     };
   }
-  const body = await res.json().catch(() => null);
+  const body = await res.text().then((text) => JSON.parse(text, exactPricingNumbers), () => null).catch(() => null);
   if (res.status !== 200) {
     const err = extractApiError(body);
     throw new HttpStatusError(res.status, err.code, err.message ?? `Fetching bootstrap failed (HTTP ${res.status})`);

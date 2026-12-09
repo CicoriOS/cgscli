@@ -29,7 +29,16 @@ const creds = () => ({ baseUrl: "https://cgs.test/", accessToken: "cgc_k" });
 const client = { os: "Linux", version: "1" };
 
 const BOOTSTRAP_BODY = {
-  models: { "claude-a": { display_name: "Claude A", family: "anthropic", capabilities: {}, pricing_nano: { input_per_m_nano: 3 * NANO_PER_UNIT, output_per_m_nano: 15 * NANO_PER_UNIT } } },
+  models: { "claude-a": {
+    display_name: "Claude A",
+    family: "anthropic",
+    capabilities: {},
+    pricing_nano: {
+      input_per_m_nano: 3 * NANO_PER_UNIT, output_per_m_nano: 15 * NANO_PER_UNIT,
+      cache_read_per_m_nano: 0, cache_write_5m_per_m_nano: 0,
+      cache_write_1h_per_m_nano: 0, cache_write_unknown_per_m_nano: 0,
+    },
+  } },
   currency: { code: "CNY", symbol: "¥", prefix: "¥" },
   layout: { orchestrator: { model: "cgs-claude/claude-a", thinking: "off" } },
 };

@@ -1,6 +1,7 @@
 import { displayName } from "./display-name.ts";
 // Channel classification, model manifest and the channel path prefix (docs: cgsconnect/providers.md, ADR 0021, ADR 0022, ADR 0060).
 import type { ModelCapabilities, ModelEntry, ModelManifest, ThinkingDeclaration, VendorFamily } from "../contracts.ts";
+import { nanoToUnit, type SitePrice } from "../pricing.ts";
 
 export const CHANNELS = ["cgs-claude", "cgs-antigravity", "cgs-codex", "cgs-openai"] as const;
 export type Channel = (typeof CHANNELS)[number];
@@ -36,12 +37,17 @@ const THINKING_MODE: Record<Channel, ThinkingDeclaration["mode"]> = {
   "cgs-openai": "effort",
 };
 
-export interface SitePrice { input: number; output: number; cache_read?: number; cache_write?: number }
-
-/** Site price (CNY per million tokens) -> manifest price; per-call models stay unpriced. */
+/** Base rates for the manifest's per-million display; usage is priced independently. */
 export function manifestPrice(p: SitePrice | undefined): ModelEntry["price"] | undefined {
-  if (!p || typeof p.input !== "number" || typeof p.output !== "number") return undefined;
-  return { input: p.input, output: p.output, cacheRead: Number(p.cache_read) || 0, cacheWrite: Number(p.cache_write) || 0 };
+  if (!p || p.billing_mode === "per_call") return undefined;
+  const rates = p.pricing_nano;
+  const write5m = BigInt(rates.cache_write_5m_per_m_nano);
+  return {
+    input: nanoToUnit(rates.input_per_m_nano),
+    output: nanoToUnit(rates.output_per_m_nano),
+    cacheRead: nanoToUnit(rates.cache_read_per_m_nano),
+    cacheWrite: nanoToUnit(write5m > 0n ? rates.cache_write_5m_per_m_nano : rates.cache_write_unknown_per_m_nano),
+  };
 }
 
 /** Manifest the extension registers from. `localBase` is the local endpoint. */

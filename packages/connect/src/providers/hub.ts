@@ -5,7 +5,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { TokenManager } from "../account.ts";
 import { CGSCONNECT_ORIGIN, type ChannelEvent, type IdentityEvent, type ModelCapabilities, type ProviderHub, type Router, type VendorFamily } from "../contracts.ts";
-import { buildManifest, CHANNEL_API, channelOfPath, type Channel, type SitePrice } from "./channels.ts";
+import { buildManifest, CHANNEL_API, channelOfPath, type Channel } from "./channels.ts";
+import type { SitePrice } from "../pricing.ts";
 import { ChannelTracker, parseUpstream, transientFailure, UPSTREAM_HEADER, type Upstream } from "./upstream.ts";
 
 export interface ProviderHubOptions {

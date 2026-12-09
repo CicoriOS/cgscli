@@ -25,6 +25,8 @@ function defaultBootstrapBody() {
           output_per_m_nano: 15 * NANO_PER_UNIT,
           cache_read_per_m_nano: 0.3 * NANO_PER_UNIT,
           cache_write_5m_per_m_nano: 3.75 * NANO_PER_UNIT,
+          cache_write_1h_per_m_nano: 0,
+          cache_write_unknown_per_m_nano: 0,
         },
       },
       "gemini-w": { family: "google" },

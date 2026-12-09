@@ -105,7 +105,11 @@ test("full /cgi/* stack: PKCE login, bootstrap ETag 304, single-use cgr_ rotatio
                 display_name: "Custom Claude",
                 family: "anthropic",
                 capabilities: { input: ["text", "image"], thinking_levels: ["low", "high"] },
-                pricing_nano: { input_per_m_nano: 3 * NANO_PER_UNIT, output_per_m_nano: 15 * NANO_PER_UNIT },
+                pricing_nano: {
+                  input_per_m_nano: 3 * NANO_PER_UNIT, output_per_m_nano: 15 * NANO_PER_UNIT,
+                  cache_read_per_m_nano: 0, cache_write_5m_per_m_nano: 0,
+                  cache_write_1h_per_m_nano: 0, cache_write_unknown_per_m_nano: 0,
+                },
               },
             },
             currency: { code: "USD", symbol: "$", prefix: "$" },
@@ -183,7 +187,13 @@ test("full /cgi/* stack: PKCE login, bootstrap ETag 304, single-use cgr_ rotatio
   expect(boot.models).toEqual(["custom-claude-model"]);
   expect(boot.modelFamilies).toEqual({ "custom-claude-model": "anthropic" });
   expect(boot.displayNames).toEqual({ "custom-claude-model": "Custom Claude" });
-  expect(boot.pricing["custom-claude-model"]).toEqual({ input: 3, output: 15 });
+  expect(boot.pricing["custom-claude-model"]).toEqual({
+    pricing_nano: {
+      input_per_m_nano: 3 * NANO_PER_UNIT, output_per_m_nano: 15 * NANO_PER_UNIT,
+      cache_read_per_m_nano: 0, cache_write_5m_per_m_nano: 0,
+      cache_write_1h_per_m_nano: 0, cache_write_unknown_per_m_nano: 0,
+    },
+  });
 
   const boot304 = await fetchBootstrap((r) => fetch(r), baseUrl, tokens.accessToken, { etag: boot.etag });
   expect(boot304.notModified).toBe(true);

@@ -449,6 +449,7 @@ test("ping timeout triggers rotation, and 4401 refreshes cgc_ token under TokenM
     deviceId: 9,
     models: [],
     pricing: {},
+    capabilities: {},
   });
   const tokenManager = createTokenManager({ agentDir, via: (r) => fetch(r) });
 
@@ -628,6 +629,7 @@ test("cgsconnect daemon unit infer: IPC disconnect preserves upstream while expl
     deviceId: 5,
     models: [],
     pricing: {},
+    capabilities: {},
   });
 
   const serverCancels: string[] = [];
@@ -743,6 +745,7 @@ test("cancelling Response.body ignores late frames without sending CANCEL, while
     deviceId: 6,
     models: [],
     pricing: {},
+    capabilities: {},
   });
   const verifier = await createPasswordVerifier("pw-12345678");
   const muxCancels: string[] = [];
@@ -1117,6 +1120,7 @@ test("shortened TTLs: enforces unconfirmed replay deadline, rejects post-complet
     deviceId: 11,
     models: [],
     pricing: {},
+    capabilities: {},
   });
   const tokenManager = createTokenManager({ agentDir, via: (r) => fetch(r) });
   let simNow = Date.now();
@@ -1229,6 +1233,7 @@ test("ADR 0092: RemoteUnit replaces stopped GatewayMuxClient on existing and new
     deviceId: 12,
     models: [],
     pricing: {},
+    capabilities: {},
   });
   const verifier = await createPasswordVerifier("pw-12345678");
   const logs: string[] = [];
