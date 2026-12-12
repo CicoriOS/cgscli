@@ -18,6 +18,7 @@ import {
   type ApprovalMode,
   type Layout,
 } from "../agent-config.ts";
+import { isInstantModelSelector } from "../instant-model.ts";
 import { channelForModel } from "../providers/channels.ts";
 import { displayName } from "../providers/display-name.ts";
 import { CallError, type CallHandlers } from "./calls.ts";
@@ -36,7 +37,7 @@ const BUNDLED_AGENTS = ["task", "scout", "reviewer", "security-reviewer", "sonic
 export interface RoleModel { model: string; thinking: string }
 export interface AgentRole extends RoleModel { name: string; builtIn?: boolean }
 export interface Orchestration { main: RoleModel; agents: AgentRole[]; web: string }
-export interface ModelOption { id: string; label: string; thinking: string[] }
+export interface ModelOption { id: string; label: string; thinking: string[]; capabilities?: { instant: true } }
 export interface AgentsView { models: ModelOption[]; layout: Orchestration; defaults: Orchestration }
 /** `settings.device.read` / `setRemote`, local-channel.md §6.2. */
 export interface DevicePayload {
@@ -144,6 +145,9 @@ async function agentsView(ctx: SidecarContext): Promise<AgentsView> {
 
 async function saveAgents(ctx: SidecarContext, params: unknown): Promise<Orchestration> {
   const next = validateOrchestration(objectOf(params).layout);
+  if (next.agents.some(({ model }) => isInstantModelSelector(model))) {
+    throw new CallError("instant_subagent_disallowed");
+  }
   const file = configPath(ctx.agentDir);
   const { doc, text } = loadConfig(ctx.agentDir);
   const before = layoutOf(doc);
@@ -210,9 +214,12 @@ function modelOptions(account: Account | null): ModelOption[] {
     seen.add(id);
     const channel = channelForModel(id, account.modelFamilies?.[id]);
     if (!channel) continue; // image, embedding, …: not selectable for a role
-    const levels = (account.capabilities[id]?.thinking_levels ?? []).filter((level) => Object.hasOwn(THINKING_LEVELS, level));
+    const instant = account.capabilities[id]?.instant === true;
+    const levels = instant ? [] : (account.capabilities[id]?.thinking_levels ?? []).filter((level) => Object.hasOwn(THINKING_LEVELS, level));
     const label = account.displayNames?.[id]?.trim() || displayName(id);
-    out.push({ id: `${channel}/${id}`, label, thinking: levels });
+    const option: ModelOption = { id: `${channel}/${id}`, label, thinking: levels };
+    if (instant) out.unshift({ ...option, capabilities: { instant: true } });
+    else out.push(option);
   }
   return out;
 }

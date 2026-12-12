@@ -16,6 +16,10 @@ export type VendorFamily = "openai" | "anthropic" | "google" | "other";
  * A field the server does not declare is absent, and the client never supplies a value of its own for it.
  */
 export interface ModelCapability {
+  instant?: true;
+  subagents_allowed?: false;
+  tools?: boolean;
+  auto_compact?: { idle_seconds: number; tool_use_threshold: number };
   input?: InputModality[];
   source?: string;
   context_window?: number;
@@ -60,6 +64,7 @@ export interface BootstrapPromptDecoyMeta {
 export interface ThinkingDeclaration { mode: "effort" | "anthropic-adaptive" | "google-level"; efforts: string[] }
 
 export interface ModelEntry {
+  capabilities?: ModelCapability;
   id: string; name: string; contextWindow?: number; maxTokens?: number; reasoning?: boolean; thinking?: ThinkingDeclaration; input?: InputModality[];
   price?: { input: number; output: number; cacheRead?: number; cacheWrite?: number };
 }

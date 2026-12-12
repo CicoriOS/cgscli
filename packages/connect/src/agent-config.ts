@@ -7,7 +7,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import * as YAML from "yaml";
-import { fetchBootstrap } from "./account.ts";
+import { fetchBootstrap, type ClientAccountInfo } from "./account.ts";
+import { isInstantModelSelector } from "./instant-model.ts";
 import { CONFIG_DIR_NAME } from "./profile.ts";
 /** Providers omp probes or offers on its own: local model servers, Apple's on-device model, and the keyless web services. */
 export const DISABLED_PROVIDERS = ["ollama", "llama.cpp", "lm-studio", "apple", "local", "web"];
@@ -19,7 +20,7 @@ export const DISABLED_PROVIDERS = ["ollama", "llama.cpp", "lm-studio", "apple", 
  */
 export const APPROVAL_MODES = ["safeguard", "write", "always-ask", "yolo"] as const;
 export type ApprovalMode = (typeof APPROVAL_MODES)[number];
-export const DEFAULT_APPROVAL_MODE: ApprovalMode = "safeguard";
+export const DEFAULT_APPROVAL_MODE: ApprovalMode = "always-ask";
 
 export function normalizeApprovalMode(value: unknown): ApprovalMode | null {
   if (typeof value !== "string") return null;
@@ -28,7 +29,7 @@ export function normalizeApprovalMode(value: unknown): ApprovalMode | null {
   return (APPROVAL_MODES as readonly string[]).includes(normalized) ? (normalized as ApprovalMode) : null;
 }
 
-/** Reads `tools.approvalMode` from `<agentDir>/config.yml`; defaults to `"safeguard"` when absent or unrecognized. */
+/** Reads `tools.approvalMode` from `<agentDir>/config.yml`; asks when absent or unrecognized. */
 export function readApprovalMode(agentDir: string): ApprovalMode {
   try {
     const text = fs.readFileSync(configFile(agentDir), "utf8");
@@ -48,7 +49,6 @@ export const DISTRIBUTION_DEFAULTS: readonly (readonly [string[], unknown])[] = 
   [["lsp", "enabled"], true],
   [["task", "enableLsp"], true],
   [["defaultThinkingLevel"], "auto"],
-  [["tools", "approvalMode"], DEFAULT_APPROVAL_MODE],
   [["edit", "modelVariants"], { claude: "replace", gpt: "apply_patch" }],
 ];
 
@@ -127,6 +127,21 @@ export function seedDistributionDefaults(agentDir: string, extensionPath?: strin
   saveDoc(file, doc, text);
 }
 
+/** Use the first authoritative account snapshot, without overwriting an initialized or explicitly chosen mode. */
+export function initializeApprovalMode(
+  agentDir: string,
+  account: Pick<ClientAccountInfo, "safeguardEligible" | "wallet">,
+): void {
+  const file = configFile(agentDir);
+  const { doc, text } = loadDoc(file);
+  const key = ["tools", "approvalMode"];
+  if (doc.hasIn(key)) return;
+  doc.setIn(key, account.safeguardEligible === true && account.wallet.availableNano > 0
+    ? "safeguard"
+    : DEFAULT_APPROVAL_MODE);
+  saveDoc(file, doc, text);
+}
+
 // ---- server default layout (GET /cgi/client/bootstrap -> layout, ADR 0028, ADR 0060) -------------------------
 
 const THINKING = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"];
@@ -159,7 +174,7 @@ export function normalizeLayout(data: unknown): Layout | null {
   const d = data as Record<string, unknown>;
   try {
     const orchestrator = selector(d.orchestrator, "orchestrator");
-    if (!orchestrator) return null;
+    if (!orchestrator || isInstantModelSelector(orchestrator)) return null;
     const seen = new Set<string>();
     const agents: Layout["agents"] = [];
     for (const a of Array.isArray(d.agents) ? d.agents : []) {
@@ -167,7 +182,7 @@ export function normalizeLayout(data: unknown): Layout | null {
       if (!AGENT_NAME.test(name) || seen.has(name)) return null;
       seen.add(name);
       const sel = selector(a, name);
-      if (sel) agents.push({ name, selector: sel });
+      if (sel && !isInstantModelSelector(sel)) agents.push({ name, selector: sel });
     }
     return { orchestrator, agents, ...fixed };
   } catch { return null; }

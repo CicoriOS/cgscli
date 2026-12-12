@@ -56,7 +56,7 @@ export interface UsageOptions {
 }
 
 /** Bump when the parse changes shape; an old cache is then ignored instead of shown wrong. */
-const CACHE_VERSION = 3;
+const CACHE_VERSION = 4;
 const MAX_ENTRIES = 20_000;
 const MAX_FILE_ENTRIES = 2_000;
 const MAX_AGE_DAYS = 400;
@@ -268,6 +268,9 @@ function rawUsage(record: Record<string, unknown>, message: Record<string, unkno
   // A record that names no model cannot be attributed to one: it is left out, not shown under a made-up name.
   if (typeof message.model !== "string" || !message.model.trim()) return null;
   const model = message.model.trim();
+  // Instant is a percentage-only allowance. Never store local token estimates as billed usage.
+  if (model === "cgs-openai/cgs-instant" || model === "cgs-antigravity/cgs-instant" ||
+      (model === "cgs-instant" && (!message.provider || message.provider === "cgs-openai" || message.provider === "cgs-antigravity"))) return null;
   const slash = model.indexOf("/");
   const provider = typeof message.provider === "string" && message.provider ? message.provider : slash > 0 ? model.slice(0, slash) : undefined;
   const stopReason = typeof message.stopReason === "string" ? message.stopReason : undefined;

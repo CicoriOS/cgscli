@@ -223,6 +223,7 @@ export function parseUsagePayload(value: unknown): { reports: UsageReportRow[]; 
     const provider = textOf(report.provider);
     if (!provider || CGS_SET[provider]) continue;
     const metadata = recordOf(report.metadata);
+    const plan = textOf(metadata.subscriptionPlan) ?? textOf(metadata.planType);
     const identities = new Set<string>();
     for (const key of ["email", "accountId", "projectId", "orgId", "orgName"]) {
       const item = textOf(metadata[key]);
@@ -238,7 +239,7 @@ export function parseUsagePayload(value: unknown): { reports: UsageReportRow[]; 
     reports.push({
       provider,
       ...(intOf(report.fetchedAt) !== undefined ? { fetchedAt: intOf(report.fetchedAt) } : {}),
-      ...(textOf(metadata.subscriptionPlan) ? { plan: textOf(metadata.subscriptionPlan) } : {}),
+      ...(plan ? { plan } : {}),
       ...(textOf(metadata.email) ? { email: textOf(metadata.email) } : {}),
       ...(textOf(metadata.orgName) ? { orgName: textOf(metadata.orgName) } : {}),
       identities: [...identities],
@@ -712,7 +713,7 @@ export function cliBase(command: readonly string[]): string[] {
 
 export type ProviderServiceEvent =
   | { type: "providerOAuth"; data: ProviderOAuthEvent }
-  | { type: "providerQuotas"; data: ThirdPartyQuotaSnapshot[] }
+  | { type: "providerQuotas"; data: ThirdPartyQuotaSnapshot[]; accounts: ThirdPartyAccount[]; fetchedAt: number }
   | { type: "providers"; data: ProvidersView };
 
 export interface ProviderServiceOptions {
@@ -910,18 +911,20 @@ export class ProviderService {
       const parsed = parseUsagePayload(cached.usage);
       const accounts = buildProviderAccounts(parseOAuthCatalog(cached.catalog), parseUsageAccountsPayload(cached.accounts), parsed.reports);
       for (const account of accounts) account.stale = true;
-      const quotas = quotaSnapshots(accounts, cached.fetchedAt || this.#now());
-      this.#emit({ type: "providerQuotas", data: quotas });
+      const fetchedAt = cached.fetchedAt || this.#now();
+      const quotas = quotaSnapshots(accounts, fetchedAt);
+      this.#emit({ type: "providerQuotas", data: quotas, accounts, fetchedAt });
       return quotas;
     }
     const { value: catalogJson } = catalogResult;
     const { value: accountsJson } = accountsResult;
     const { value: usage } = usageResult;
-    this.#writeCache({ fetchedAt: this.#now(), catalog: catalogJson, usage, accounts: accountsJson });
+    const fetchedAt = this.#now();
+    this.#writeCache({ fetchedAt, catalog: catalogJson, usage, accounts: accountsJson });
     const parsed = parseUsagePayload(usage);
     const accounts = buildProviderAccounts(parseOAuthCatalog(catalogJson), parseUsageAccountsPayload(accountsJson), parsed.reports);
-    const quotas = quotaSnapshots(accounts, this.#now());
-    this.#emit({ type: "providerQuotas", data: quotas });
+    const quotas = quotaSnapshots(accounts, fetchedAt);
+    this.#emit({ type: "providerQuotas", data: quotas, accounts, fetchedAt });
     return quotas;
   }
 
@@ -1041,7 +1044,7 @@ export class ProviderService {
   async #afterChange(): Promise<ProvidersView> {
     const revision = ++this.#accountRevision;
     this.#quotaInflight = null;
-    this.#emit({ type: "providerQuotas", data: [] });
+    this.#emit({ type: "providerQuotas", data: [], accounts: [], fetchedAt: this.#now() });
     this.#cacheInvalidated = true;
     try {
       fs.rmSync(this.#cacheFile, { force: true });
@@ -1055,7 +1058,7 @@ export class ProviderService {
       this.refreshQuotas("provider_change").catch(() => null),
     ]);
     if (revision !== this.#accountRevision) return this.read("provider_change");
-    if (refreshed === null) this.#emit({ type: "providerQuotas", data: view.quotas });
+    if (refreshed === null) this.#emit({ type: "providerQuotas", data: view.quotas, accounts: view.accounts, fetchedAt: this.#now() });
     this.#emit({ type: "providers", data: view });
     return view;
   }

@@ -3,7 +3,7 @@
 // Installs the release tarball the way a user does (`bun install -g`) into a scratch dir and runs the real `cgs` against a
 // local fake CGS server: omp's extension loader, not Bun alone, decides how the vendored libraries load, so this is the
 // only check that catches a package that works in the repo and fails when installed.
-// Covers: the extension loads, the layout fetch and the config.yml rewrite (agent-config + vendored yaml) work.
+// Covers shared login, cloud layout, Instant quota and session-only paid switching.
 // Exits non-zero with the child's output on any failure.
 import { mkdtemp, mkdir, rm, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -18,6 +18,7 @@ const bunInstall = path.join(home, "bun");
 const agentDir = path.join(home, ".cgs/agent");
 const log: string[] = [];
 let child: Bun.Subprocess<"pipe", "pipe", "pipe"> | undefined;
+let exhausted = false;
 const server = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",
@@ -29,7 +30,14 @@ const server = Bun.serve({
     if (pathname === "/cgi/client/bootstrap") {
       return Response.json(
         {
-          models: { echo: { family: "openai" } },
+          models: {
+            echo: { family: "openai" },
+            "cgs-instant": {
+              family: "openai", display_name: "CGS Instant", max_context_tokens: 32000, max_output_tokens: 4096,
+              capabilities: { instant: true, input: ["text"], tools: true, subagents_allowed: false,
+                auto_compact: { idle_seconds: 1800, tool_use_threshold: 20 } },
+            },
+          },
           currency: { code: "USD", symbol: "$", prefix: "$" },
           layout: { orchestrator: { model: "cgs-openai/echo", thinking: "high" }, agents: [{ name: "task", model: "cgs-openai/echo" }], web_model: "" },
         },
@@ -39,7 +47,8 @@ const server = Bun.serve({
     if (pathname === "/cgi/client/account") {
       return Response.json(
         {
-          user: { id: 1, username: "smoke", status: "active" },
+          user: { id: 1, display_name: "smoke", status: "active" },
+          instant: { quota_percent: exhausted ? 0 : 72.5, next_refresh_at: Math.floor(Date.now() / 1000) + 3600, status: exhausted ? "exhausted" : "available" },
           device: { id: 1, name: "smoke", remote_enabled: false },
           wallet: { balance_nano: 0, reserved_nano: 0, available_nano: 0, bonus_nano: 0, total_spent_nano: 0, request_count: 0 },
           entitlements: { remote_control: false },
@@ -92,7 +101,16 @@ try {
     { mode: 0o600 },
   );
 
+  const usage = JSON.parse(await run([cgs, "usage", "--json"], env, TIMEOUT_MS));
+  const report = usage.reports.find((r: { provider: string }) => r.provider === "cgs");
+  const limit = report?.limits.find((l: { id: string }) => l.id === "instant");
+  if (limit?.amount.remainingFraction !== 0.725 || !limit.label.includes("72.5% left") ||
+      !limit.window.resetsAt || report.metadata.instant.status !== "available") {
+    throw new Error("cgs usage --json did not report the Instant allowance from the shared login");
+  }
   const messages = Promise.withResolvers<string>();
+  type Reply = { success: boolean; data?: { capabilities?: { instant?: boolean }; status?: string; nextRefreshAt?: number; mainAgent?: { provider: string; modelId: string }; model?: { id: string; provider: string } } };
+  let pending: { id: string; resolve: (reply: Reply) => void } | undefined;
   child = Bun.spawn([cgs, "--mode", "rpc-ui", "--model", "fake/echo"], { env, cwd: home, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   void (async () => {
     const decoder = new TextDecoder();
@@ -103,7 +121,8 @@ try {
         const line = buffered.slice(0, nl);
         buffered = buffered.slice(nl + 1);
         log.push(`rpc: ${line.slice(0, 300)}`);
-        const frame = (() => { try { return JSON.parse(line) as { type?: string; method?: string; message?: string }; } catch { return undefined; } })();
+        const frame = (() => { try { return JSON.parse(line); } catch { return undefined; } })();
+        if (pending && frame?.type === "response" && frame.id === pending.id) pending.resolve(frame);
         if (frame?.type === "extension_ui_request" && frame.method === "notify" && frame.message) messages.resolve(frame.message);
         else if (/not a function|Failed to load extension/i.test(line)) messages.resolve(line.slice(0, 300));
       }
@@ -111,15 +130,45 @@ try {
   })();
   child.stdin!.write(`${JSON.stringify({ id: "1", type: "prompt", message: "/agents-layout sync" })}\n`);
   child.stdin!.flush();
-  const message = await Promise.race([
-    messages.promise,
-    Bun.sleep(TIMEOUT_MS).then(() => { throw new Error(`no answer to /agents-layout sync within ${TIMEOUT_MS / 1000}s`); }),
-  ]);
+  const layoutTimer = setTimeout(() => messages.reject(new Error("no answer to /agents-layout sync")), TIMEOUT_MS);
+  const message = await messages.promise.finally(() => clearTimeout(layoutTimer));
   if (/not a function|Cannot find module|Failed to load/i.test(message)) throw new Error(`/agents-layout sync failed: ${message}`);
 
   const config = await readFile(path.join(agentDir, "config.yml"), "utf8");
   if (!config.includes("cgs-openai/echo")) throw new Error(`/agents-layout sync answered "${message}" but config.yml has no layout:\n${config}`);
-  console.log(`smoke ok: ${version}; daemon starts; /agents-layout sync wrote the cloud layout (${message})`);
+  const input = child.stdin;
+  async function rpc(type: string, args: Record<string, unknown> = {}, success = true) {
+    const id = crypto.randomUUID();
+    const { promise, resolve, reject } = Promise.withResolvers<Reply>();
+    pending = { id, resolve };
+    const timer = setTimeout(() => reject(new Error(`no answer to ${type}`)), TIMEOUT_MS);
+    try {
+      input.write(`${JSON.stringify({ type, id, ...args })}\n`);
+      await input.flush();
+      const reply = await promise;
+      if (reply.success !== success) throw new Error(`unexpected ${type} outcome`);
+      return reply.data;
+    } finally {
+      clearTimeout(timer);
+      pending = undefined;
+    }
+  }
+  const selected = await rpc("set_model", { provider: "cgs-openai", modelId: "cgs-instant" });
+  if (!selected?.capabilities?.instant) throw new Error("Instant missing from the installed registry");
+  const state = await rpc("get_instant_state", { refresh: true });
+  if (state?.status !== "available" || !state.nextRefreshAt) throw new Error("Instant account state unavailable");
+  exhausted = true;
+  const quota = await rpc("get_instant_state", { refresh: true });
+  const target = quota?.mainAgent;
+  if (quota?.status !== "exhausted" || target?.provider !== "cgs-openai" || target.modelId !== "echo") {
+    throw new Error("Instant did not offer the cloud Main Agent");
+  }
+  await rpc("switch_instant_to_main", { ...target, modelId: "other" }, false);
+  if ((await rpc("get_state"))?.model?.id !== "cgs-instant") throw new Error("Unexpected switch before confirmation");
+  await rpc("switch_instant_to_main", target);
+  const switched = (await rpc("get_state"))?.model;
+  if (switched?.id !== target.modelId || switched.provider !== target.provider) throw new Error("Main Agent switch failed");
+  console.log(`smoke ok: ${version}; daemon starts; Instant CLI 72.5%, RPC available; /agents-layout sync wrote the cloud layout (${message})`);
 } catch (error) {
   console.error(`smoke FAILED: ${error instanceof Error ? error.message : String(error)}\n--- log\n${log.slice(-40).join("\n")}`);
   process.exitCode = 1;

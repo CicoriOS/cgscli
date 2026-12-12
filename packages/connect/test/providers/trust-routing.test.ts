@@ -25,6 +25,23 @@ function send(hub: ProviderHubImpl, provider: Channel, path: string, body: unkno
   }));
 }
 
+test("Instant passes its cache segment through without rotating the paid OpenAI channel", async () => {
+  const body = { model: "cgs-instant", messages: [{ role: "system", content: PROMPT }] };
+  const hub = createProviderHub({ router: router(async (req) => {
+    expect(req.headers.get("X-CGS-Instant-Session")).toBe("segment-a");
+    expect(req.headers.has("x-cgs-prompt-mode")).toBeFalse();
+    expect(await req.json()).toEqual(body);
+    return new Response("instant_quota_exhausted", { status: 429, headers: {
+      [UPSTREAM]: "v=1; switched=1; rotate=1; untrusted=1; reason=trust_switch",
+    } });
+  }) });
+  hub.setPromptTrustState({}, true);
+  hub.registerPromptMode("cgs-openai", body.model, promptSystemDigest(PROMPT), "scattered");
+  const response = await send(hub, "cgs-openai", "/v1/chat/completions", body, { "X-CGS-Instant-Session": "segment-a" });
+  expect(await response.text()).toBe("instant_quota_exhausted");
+  expect(hub.sessionIdentity("cgs-openai", "paid")).toBe("paid");
+});
+
 test("hub binds prompt mode to provider, wire model and exact serialized system text", async () => {
   const hub = createProviderHub({
     router: router(async (req) => new Response(req.headers.get("x-cgs-prompt-mode") ?? "absent")),

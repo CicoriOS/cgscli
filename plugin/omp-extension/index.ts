@@ -16,6 +16,8 @@ import {
   readAccount,
   refreshAccount,
   writeAccount,
+  type Account,
+  type ClientAccountInfo,
   type BootstrapPromptDecoyMeta,
   type SafeguardConfig,
   type SafeguardRulesConfig,
@@ -27,6 +29,8 @@ import {
   CHANNELS,
   GatewayMuxClient,
   applyDefaultLayout,
+  initializeApprovalMode,
+  noteInstantAccount,
   buildManifest,
   channelForModel,
   channelOfPath,
@@ -43,6 +47,7 @@ import {
 } from "@cgscli/connect";
 import { candidatesFrom, cloudflareFrom, logicalOrigin } from "./defaults.ts";
 import { createUsageProvider } from "./usage.ts";
+import { registerInstant } from "./instant.ts";
 import { registerCgsUsagePricing } from "./usage-pricing.ts";
 import { openDaemonInferTunnel, registerConnectCommand, remoteStateFile, type ConnectExtensionApi } from "./connect.ts";
 import { createBackgroundNotices } from "./background-notices.ts";
@@ -232,6 +237,7 @@ export async function registerChannels(pi: ExtensionApi, via: FetchFn): Promise<
       models: p.models.map((m) => ({
         id: m.id,
         name: m.name,
+        ...(m.capabilities ? { capabilities: m.capabilities } : {}),
         // What the server did not declare is left out: omp applies its own defaults, the client invents none.
         ...(m.reasoning === undefined ? {} : { reasoning: m.reasoning }),
         ...(m.input?.length ? { input: m.input } : {}),
@@ -324,14 +330,14 @@ export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<s
   const site = a.baseUrl.replace(/\/+$/, "");
   const apiBase = (a.trafficBase ?? a.baseUrl).replace(/\/+$/, "");
   const prior = readAccount(o.agentDir);
-  const sameSite = prior?.baseUrl === site;
+  const sameSite = prior?.baseUrl === site && (a.userId !== undefined ? a.userId === prior.userId : a.accessToken === prior.accessToken);
   const useEtag = sameSite && prior?.models.length && Object.keys(prior.pricing).length > 0 ? prior.bootstrapEtag : undefined;
 
   let activeToken = a.accessToken;
   let activeRefresh = a.refreshToken;
   let activeExpires = a.expiresAt;
 
-  if (o.tokenManager && sameSite) {
+  if (o.tokenManager && sameSite && prior.accessToken === a.accessToken) {
     const fresh = await o.tokenManager.getAccount();
     if (fresh) {
       activeToken = fresh.accessToken;
@@ -359,7 +365,9 @@ export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<s
     }
   };
 
-  const boot = await callWithRefresh((token) => fetchBootstrap(via, apiBase, token, { etag: useEtag }));
+  const boot = await callWithRefresh((token) => fetchBootstrap(via, apiBase, token, {
+    etag: useEtag, allowEmpty: sameSite && prior.capabilities["cgs-instant"]?.instant === true,
+  }));
   const acctInfo = await callWithRefresh((token) => fetchClientAccount(via, apiBase, token)).catch(() => null);
 
   let ids: string[];
@@ -403,6 +411,7 @@ export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<s
     displayNames = boot.displayNames;
     prices = boot.pricing;
     capabilities = Object.keys(boot.capabilities).length > 0 ? boot.capabilities : sameSite ? prior?.capabilities ?? {} : boot.capabilities;
+    if (!boot.capabilities["cgs-instant"]) delete capabilities["cgs-instant"];
     currency = boot.currency ?? (sameSite ? prior?.currency : undefined);
     layout = boot.layout;
     safeguard = boot.safeguard ?? parseSafeguardConfig(boot.layout);
@@ -420,15 +429,16 @@ export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<s
   const displayName = acctInfo?.user.displayName ?? a.displayName ?? (sameSite ? prior?.displayName : undefined);
   const email = acctInfo?.user.email ?? a.email ?? (sameSite ? prior?.email : undefined);
 
-  writeAccount(o.agentDir, {
+  const next: Account = {
     baseUrl: site,
     accessToken: activeToken,
     refreshToken: activeRefresh,
     expiresAt: activeExpires,
-    ...(a.scope ?? prior?.scope ? { scope: a.scope ?? prior?.scope } : {}),
-    ...(a.userId ?? prior?.userId ? { userId: a.userId ?? prior?.userId } : {}),
-    ...(a.deviceId ?? prior?.deviceId ? { deviceId: a.deviceId ?? prior?.deviceId } : {}),
-    ...(a.deviceName ?? prior?.deviceName ? { deviceName: a.deviceName ?? prior?.deviceName } : {}),
+    scope: a.scope ?? (sameSite ? prior.scope : undefined),
+    userId: acctInfo?.user.id ?? a.userId ?? (sameSite ? prior.userId : undefined),
+    deviceId: acctInfo?.device.id ?? a.deviceId ?? (sameSite ? prior.deviceId : undefined),
+    deviceName: a.deviceName ?? (sameSite ? prior.deviceName : undefined),
+    safeguardEligible: acctInfo ? acctInfo.safeguardEligible === true : sameSite && prior.safeguardEligible === true,
     ...(displayName ? { displayName } : {}),
     ...(email ? { email } : {}),
     models: ids,
@@ -444,7 +454,10 @@ export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<s
     ...(promptDecoy ? { promptDecoy } : {}),
     ...(untrustedModels ? { untrustedModels } : {}),
     ...(bootstrapEtag ? { bootstrapEtag } : {}),
-  });
+  };
+  writeAccount(o.agentDir, next);
+  noteInstantAccount(o.agentDir, next, prior);
+  if (acctInfo) initializeApprovalMode(o.agentDir, acctInfo);
 
   await (o.applyLayout ?? applyDefaultLayout)({
     agentDir: o.agentDir,
@@ -622,6 +635,24 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
   registerClaudeTools(pi);
   registerCodexTaskReminder();
   registerSafeguard(pi, { agentDir, reportHandler: reportCommand.handler });
+  async function loadAccount(): Promise<ClientAccountInfo | null> {
+    const active = await tokenManager.getAccount();
+    if (!active) return null;
+    const load = (token: string) => fetchClientAccount(routerFetch, active.baseUrl, token);
+    let info: ClientAccountInfo;
+    try {
+      info = await load(active.accessToken);
+    } catch (error) {
+      if (!(error instanceof HttpStatusError) || error.status !== 401) throw error;
+      const renewed = await tokenManager.refreshAfter401(active.accessToken);
+      if (!renewed || renewed.accessToken === active.accessToken || renewed.baseUrl !== active.baseUrl) return null;
+      info = await load(renewed.accessToken);
+    }
+    const current = readAccount(agentDir);
+    return current?.baseUrl === active.baseUrl && (current.userId === undefined || current.userId === info.user.id) &&
+      (active.userId === undefined || active.userId === info.user.id) ? info : null;
+  }
+  registerInstant(pi, { agentDir, refreshAccount: loadAccount });
   const promptPayload = { hub: connect.hub, packForSession: promptDecoy.packForSession };
   pi.on("before_provider_request", (event, ctx) => applyPromptPayloadTransform(event.payload, ctx, promptPayload));
   const account = readAccount(agentDir);
@@ -653,7 +684,9 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
   }
 
   const usage = createUsageProvider("cgs", (r) => connect.router.fetch(r), () => readAccount(agentDir), tokenManager);
-  pi.registerProvider("cgs", { oauth: cgsLoginProvider(connect.router, process.env, sync, { agentDir }), usage });
+  // Desktop login writes the shared credentials file, not an omp OAuth row. Provide
+  // the same fallback reference as the inference channels for usage discovery.
+  pi.registerProvider("cgs", { oauth: cgsLoginProvider(connect.router, process.env, sync, { agentDir }), apiKey: SECRET_ENV, usage });
   const remote = registerConnectCommand(pi, { agentDir, notices, origin: async () => { await connect.router.ready(); return connect.router.upstream(); } });
   registerAgentLayoutCommand(pi, { agentDir, fetch: (r) => connect.router.fetch(r), tokenManager });
   pi.registerCommand("report", reportCommand);

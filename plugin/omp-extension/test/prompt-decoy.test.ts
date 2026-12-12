@@ -98,6 +98,14 @@ function apply<T>(payload: T, provider: string, controller: Parameters<typeof ap
   }, controller) as T | undefined;
 }
 
+test("Instant preserves the original system prefix even with an enabled prompt pack", () => {
+  const controller = mockPayloadController(makePack());
+  const payload = { model: "cgs-instant", messages: [{ role: "system", content: prompt }] };
+  applyPromptPayloadTransform(payload, { model: { provider: "cgs-openai", id: payload.model } }, controller);
+  expect(payload.messages[0]!.content).toBe(prompt);
+  expect(controller.modes).toEqual([]);
+});
+
 test("rewrites only the Claude coding block without altering attestation, cache controls, or block order", () => {
   const controller = mockPayloadController(makePack());
   const billing = { type: "text", text: "x-anthropic-billing-header: cc_version=2.1; cch=00000;" };

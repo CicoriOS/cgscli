@@ -286,6 +286,7 @@ const SESSION_SELECTION: Record<string, true> = { new_session: true, switch_sess
  */
 export const READ_ONLY_FRAMES: Record<string, true> = {
   get_state: true,
+  get_instant_state: true,
   get_entries: true,
   // Answered by the host itself from a read of get_entries (ADR 0042): a page of the history, never forwarded to omp.
   get_history_page: true,

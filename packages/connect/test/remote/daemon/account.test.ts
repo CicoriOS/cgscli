@@ -130,6 +130,29 @@ test("polling: sync every 30 minutes, account every 5, both once at start", asyn
   await eventually(() => http.paths.filter((p) => p === "/cgi/client/bootstrap").length === 2, "the sync tick");
 });
 
+test("desktop account requests cloud pools, retains only public windows and clears them on a wallet-only response", async () => {
+  let subscribed = true;
+  const poller = new AccountPoller({
+    credentials: () => ({ baseUrl: "https://cgs.example", accessToken: "cgc_x" }),
+    fetch: async (request) => {
+      if (!subscribed || new URL(request.url).searchParams.get("include") !== "subscription_quotas") return ACCOUNT();
+      return Response.json({
+        ...await ACCOUNT().json(),
+        subscription_pools: [{ provider: "codex", email: "private@example.org", windows: [
+          { id: "5h", remaining_percent: 42, status: "partial", next_reset_at: "2027-01-01T00:00:00Z" },
+        ] }],
+      });
+    },
+  });
+  await poller.refreshAccount();
+  expect(poller.snapshot()?.subscriptionPools).toEqual([{ provider: "codex", windows: [
+    { id: "5h", remainingPercent: 42, status: "partial", nextResetAt: "2027-01-01T00:00:00Z" },
+  ] }]);
+  subscribed = false;
+  await poller.refreshAccount();
+  expect(poller.snapshot()?.subscriptionPools).toBeUndefined();
+});
+
 test("a failed refresh retains the stale value and logs only the HTTP status", async () => {
   const http = server();
   const timers = new ManualTimers();
@@ -295,6 +318,10 @@ test("GET /api/account is 404 before configure and returns the polled snapshot a
   tunnel.push({ type: "req", id: "b", path: "/api/account" });
   await eventually(() => tunnel.messages().some((m) => m.type === "res" && m.id === "b"), "the 200");
   expect(tunnel.messages().find((m) => m.type === "res" && m.id === "b")).toMatchObject({ status: 200, body: { displayName: "Alice", email: "alice@example.com", balance: "¥199.99" } });
+  http.accountFails = true;
+  tunnel.push({ type: "req", id: "refresh", method: "POST", path: "/api/account/refresh" });
+  await eventually(() => tunnel.messages().some((m) => m.id === "refresh"), "updated stale snapshot");
+  expect(tunnel.messages().find((m) => m.id === "refresh")).toMatchObject({ status: 200, body: { stale: true, balance: "¥199.99" } });
 });
 
 test("token rotation on configure with the same deviceId keeps the live link running", async () => {

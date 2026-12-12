@@ -14,7 +14,8 @@ import {
   writeAccount,
   type Account,
 } from "../account.ts";
-import { applyDefaultLayout } from "../agent-config.ts";
+import { applyDefaultLayout, initializeApprovalMode } from "../agent-config.ts";
+import { noteInstantAccount } from "../instant.ts";
 import { candidatesFrom, logicalOrigin } from "../defaults.ts";
 import { fetchSiteDomains, selectDashboardOrigin } from "../site-domains.ts";
 import {
@@ -133,8 +134,9 @@ export function createHandlers(ctx: SidecarContext, deps: LoginDeps = {}): CallH
 
     const baseUrl = logicalOrigin(env);
     const prior = readAccount(ctx.agentDir);
-    const sameSite = prior?.baseUrl === baseUrl.replace(/\/+$/, "");
-    const capabilities = Object.keys(boot.capabilities).length > 0 ? boot.capabilities : sameSite ? prior.capabilities : boot.capabilities;
+    const sameSite = prior?.baseUrl === baseUrl.replace(/\/+$/, "") && prior.userId === tokens.userId;
+    const capabilities = Object.keys(boot.capabilities).length > 0 || !sameSite ? boot.capabilities : prior.capabilities;
+    if (!boot.capabilities["cgs-instant"]) delete capabilities["cgs-instant"];
     const currency = boot.currency ?? (sameSite ? prior?.currency : undefined);
     const account: Account = {
       baseUrl,
@@ -144,6 +146,7 @@ export function createHandlers(ctx: SidecarContext, deps: LoginDeps = {}): CallH
       scope: tokens.scope,
       userId: tokens.userId,
       deviceId: tokens.deviceId,
+      safeguardEligible: acctInfo ? acctInfo.safeguardEligible === true : sameSite && prior.safeguardEligible === true,
       ...(tokens.deviceName ? { deviceName: tokens.deviceName } : {}),
       ...(acctInfo?.user.displayName ? { displayName: acctInfo.user.displayName } : {}),
       ...(acctInfo?.user.email ? { email: acctInfo.user.email } : {}),
@@ -160,6 +163,8 @@ export function createHandlers(ctx: SidecarContext, deps: LoginDeps = {}): CallH
       ...(boot.etag ? { bootstrapEtag: boot.etag } : {}),
     };
     writeAccount(ctx.agentDir, account);
+    noteInstantAccount(ctx.agentDir, account, prior);
+    if (acctInfo) initializeApprovalMode(ctx.agentDir, acctInfo);
     // Best effort: a failure leaves config.yml as it was and the next start of an omp child (or the agents page) tries again.
     await applyDefaultLayout({
       agentDir: ctx.agentDir,

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import * as YAML from "yaml";
-import { createConnect, applyDefaultLayout, normalizeLayout, seedDistributionDefaults, DISABLED_PROVIDERS, resolveAgentDir } from "@cgscli/connect";
+import { createConnect, applyDefaultLayout, initialInstantChoice, normalizeLayout, saveInstantChoice, seedDistributionDefaults, DISABLED_PROVIDERS, resolveAgentDir } from "@cgscli/connect";
 import { NANO_PER_UNIT, credentialsPath, fetchBootstrap, parseBootstrapPayload, readAccount } from "../account.ts";
 import { registerAgentLayoutCommand, syncAccount, type LoggedIn } from "../index.ts";
 
@@ -113,6 +113,44 @@ test("login: models land on the right channels with prices, family routing, and 
   expect(readAccount(agentDir)?.capabilities).toEqual(capabilities);
   const cfg = YAML.parse(fs.readFileSync(path.join(agentDir, "config.yml"), "utf8"));
   expect(cfg.modelRoles.default).toBe("cgs-claude/claude-a:off");
+});
+
+test("Instant is registered only from the new Chat contract, without effort overrides", async () => {
+  const agentDir = tmp(), p = pi();
+  const capabilities = { instant: true, input: ["text"], subagents_allowed: false, tools: true,
+    auto_compact: { idle_seconds: 1800, tool_use_threshold: 21 }, reasoning: true, thinking_levels: ["high"] };
+  const entry = { family: "openai", max_context_tokens: 64000, max_output_tokens: 4096, capabilities };
+  const body = defaultBootstrapBody();
+  const s = server({ bootstrap: { ...body, models: { ...body.models, "cgs-instant": entry } } });
+  try {
+    await syncAccount({ pi: p.api, connect: s.connect, agentDir }, login);
+    expect(p.reg["cgs-openai"]!.models[0]).toMatchObject({ id: "cgs-instant", reasoning: false, maxTokens: 4096, contextWindow: 64000 });
+    const cached = readAccount(agentDir)!.capabilities["cgs-instant"]!;
+    expect(cached.auto_compact).toEqual(capabilities.auto_compact);
+    expect(cached.thinking_levels).toBeUndefined();
+    const legacy = parseBootstrapPayload({ ...body, models: { ...body.models, "cgs-instant": { ...entry, family: "google" } } });
+    expect(legacy?.models).not.toContain("cgs-instant");
+  } finally { s.connect.stop(); }
+});
+
+test("first choice is local to an account and survives token rotation and layout sync", async () => {
+  const agentDir = tmp(), p = pi(), s = server();
+  const ctx = { pi: p.api, connect: s.connect, agentDir };
+  try {
+    await syncAccount(ctx, login);
+    const first = readAccount(agentDir)!;
+    expect(initialInstantChoice(agentDir, first)).toBe("new");
+    saveInstantChoice(agentDir, first, true);
+    expect(initialInstantChoice(agentDir, { ...first, userId: 2 })).toBe("existing");
+    expect(initialInstantChoice(agentDir, { ...first, baseUrl: "https://other.invalid" })).toBe("existing");
+    await syncAccount(ctx, { ...login, accessToken: "cgc_rotated" });
+    const renewed = readAccount(agentDir)!;
+    expect(initialInstantChoice(agentDir, renewed)).toBe("instant");
+    expect(normalizeLayout(renewed.layout)?.orchestrator).toBe("cgs-claude/claude-a:off");
+    saveInstantChoice(agentDir, renewed, false);
+    await syncAccount(ctx, login);
+    expect(initialInstantChoice(agentDir, readAccount(agentDir)!)).toBe("existing");
+  } finally { s.connect.stop(); }
 });
 
 test("credentials without optional fields still load", () => {

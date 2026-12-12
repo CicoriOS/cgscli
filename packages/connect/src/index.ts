@@ -1,5 +1,6 @@
 export * from "./contracts.ts";
 export * from "./account.ts";
+export * from "./instant.ts";
 export { estimateLocalPrice, nanoToUnit, type LocalUsage, type SitePrice } from "./pricing.ts";
 export * from "./defaults.ts";
 export * from "./site-domains.ts";

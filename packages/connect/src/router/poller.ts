@@ -38,6 +38,8 @@ export interface WalletInfo {
 }
 
 export interface AccountUsage {
+  instant?: ClientAccountInfo["instant"];
+  safeguardEligible?: boolean;
   userId: number;
   deviceId: number;
   displayName: string;
@@ -80,6 +82,8 @@ export function normalizeAccountUsage(raw: ClientAccountInfo, currency?: Currenc
     avatarUrl: raw.user.avatarUrl,
     remoteEnabled: raw.device.remoteEnabled,
     remoteControlAllowed: raw.entitlements.remoteControl,
+    instant: raw.instant,
+    safeguardEligible: raw.safeguardEligible,
     wallet: {
       ...raw.wallet,
       display: formatNanoAmount(raw.wallet.availableNano, currency),

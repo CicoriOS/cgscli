@@ -218,9 +218,11 @@ export function createProviderHub(o: ProviderHubOptions): ProviderHubImpl {
       }
     }
     const modelId = requestModel(rest, parsed);
+    const instant = channel === "cgs-openai" && rest === "/v1/chat/completions" &&
+      (modelId === "cgs-instant" || (modelId === undefined && req.headers.has("X-CGS-Instant-Session")));
     const modelKey = modelId === undefined ? undefined : modelKeyOf(channel, modelId);
     let promptMode: PromptMode | undefined;
-    if (modelKey !== undefined && promptModes.size > 0) {
+    if (!instant && modelKey !== undefined && promptModes.size > 0) {
       systemTextContainer(channel, parsed, (text) => {
         promptMode = promptModes.get(`${modelKey}\0${promptSystemDigest(text)}`);
         return promptMode !== undefined;
@@ -258,7 +260,7 @@ export function createProviderHub(o: ProviderHubOptions): ProviderHubImpl {
         // Refresh failed or revoked; return original 401 upstream response.
       }
     }
-    const info = parseUpstream(upstream.headers.get(UPSTREAM_HEADER));
+    const info = instant ? undefined : parseUpstream(upstream.headers.get(UPSTREAM_HEADER));
     if (info) {
       // A gateway intercept is evidence of an enabled policy even if bootstrap hasn't refreshed yet.
       if (info.reason === "trust_switch") promptDecoyEnabled = true;

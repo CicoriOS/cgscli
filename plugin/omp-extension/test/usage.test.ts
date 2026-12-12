@@ -52,6 +52,17 @@ test("the card carries the wallet page's three figures, bonus breakdown, and acc
   expect(r.fetchedAt).toBe(1_700_000_000_000);
 });
 
+test("rounded zero does not imply Instant exhaustion or expose upstream usage", async () => {
+  const u = await fetchDeviceUsage(async () => Response.json({
+    ...rawAccount, instant: { quota_percent: 0, status: "available", next_refresh_at: 1797264000, consumed_tokens: 767 },
+  }), "https://cgs.example", "test");
+  const report = buildUsageReport("cgs", u!);
+  expect(report.limits.find((l) => l.id === "instant")).toMatchObject({
+    amount: { remainingFraction: 0 }, status: "ok", window: { resetsAt: 1797264000000 },
+  });
+  expect(report.metadata?.instant).toEqual({ quotaPercent: 0, nextRefreshAt: 1797264000, status: "available" });
+});
+
 test("an empty wallet without bonus is exhausted and shows Remaining quota note", () => {
   const r = buildUsageReport(
     "cgs",

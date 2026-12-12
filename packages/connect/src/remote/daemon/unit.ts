@@ -27,7 +27,7 @@ import {
   type PasswordVerifier,
 } from "../wire/index.ts";
 import { RemoteStateFile, lockDurationMs, type RemoteState } from "./store.ts";
-import type { InputModality, ModelCapability } from "../../contracts.ts";
+import type { ModelCapability } from "../../contracts.ts";
 import {
   CliProviderCommands,
   ProviderService,
@@ -189,6 +189,7 @@ export class RemoteUnit {
   #accountPoller: AccountPoller | null = null;
   #providers: ProviderService | null = null;
   #providerQuotas: ThirdPartyQuotaSnapshot[] = [];
+  #desktopQuotas: (ThirdPartyQuotaSnapshot & { email?: string })[] = [];
   #providerTimer: unknown = null;
   #providerGeneration = 0;
   #providerDrain: Promise<void> | undefined;
@@ -262,7 +263,6 @@ export class RemoteUnit {
       // New credentials: the old poller's last value and revoked flag belong to the old account.
       this.#stopAccount();
       this.#stopProviders("identity_change");
-      this.#providerQuotas = [];
     }
     this.#syncLink();
     this.#startAccount();
@@ -276,7 +276,6 @@ export class RemoteUnit {
     this.#providerCfg = cfg;
     if (!same) {
       this.#stopProviders("provider_config_change");
-      this.#providerQuotas = [];
     }
     this.#startProviders();
     return this.status();
@@ -491,7 +490,6 @@ export class RemoteUnit {
     this.#stopLink();
     this.#stopAccount();
     const drain = this.#stopProviders("stop");
-    this.#providerQuotas = [];
     for (const channel of [...this.#locals]) channel.shutdown();
     this.#stopGateways();
     // The registration is local (ADR 0047 section 6), so only the unit stopping ends it.
@@ -572,7 +570,11 @@ export class RemoteUnit {
         if (benchRes !== undefined) return benchRes;
         const adapted = this.#pluginAdaptor.handleUnitRequest(req, who);
         if (adapted !== undefined) return adapted;
-        if (req.method === "GET" && url.pathname === "/api/account") return this.#accountResponse();
+        if (req.method === "GET" && url.pathname === "/api/account") return this.#accountResponse(who);
+        if (req.method === "POST" && url.pathname === "/api/account/refresh") {
+          await this.#accountPoller?.refreshAccount();
+          return this.#accountResponse(who);
+        }
         if (req.method === "GET" && url.pathname === "/api/capabilities") return this.#capabilitiesResponse(who, url);
         if (req.method === "POST" && url.pathname === "/api/children") {
           const body: unknown = req.body;
@@ -656,26 +658,30 @@ export class RemoteUnit {
     };
   }
 
-  #accountResponse(): HostResponse {
-    const account = this.account();
+  #accountResponse(who: Who | undefined): HostResponse {
+    const account = who?.kind === "desktop"
+      ? withProviderQuotas(this.#accountPoller?.snapshot() ?? null, this.#desktopQuotas)
+      : this.account();
     return account ? { status: 200, body: account } : { status: 404, body: { error: "not_signed_in" } };
   }
 
   /**
-   * Desktop-only, read-only model capabilities (ADR 0072): the signed-in account's cached `capabilities`, projected to
+   * Desktop-only model capabilities (ADR 0072, 0104), projected to
    * the fields the desktop needs. Unknown fields are dropped and nothing is filled in locally (ADR 0056).
    */
   #capabilitiesResponse(who: Who | undefined, url: URL): HostResponse {
     if (who?.kind !== "desktop") return { status: 403, body: { error: "desktop_only" } };
+    const model = url.searchParams.get("model");
     const cfg = this.#cfg;
     const account = cfg ? readAccount(cfg.agentDir) : null;
     if (!account) return { status: 404, body: { error: "not_signed_in" } };
-    const capabilities: Record<string, CapabilityProjection> = {};
+    const capabilities: Record<string, CapabilityProjection> = Object.create(null);
     for (const [id, raw] of Object.entries(account.capabilities)) {
+      if (model !== null && id !== model) continue;
+      if (id === "cgs-instant" && (!raw.instant || account.modelFamilies?.[id] !== "openai")) continue;
       const cap = projectCapability(raw);
       if (cap) capabilities[id] = cap;
     }
-    const model = url.searchParams.get("model");
     if (model !== null) {
       const capability = capabilities[model];
       return capability
@@ -812,7 +818,7 @@ export class RemoteUnit {
   }
 
   #broadcastAccount(snapshot: AccountSnapshot | null): void {
-    const merged = withProviderQuotas(snapshot, this.#providerQuotas);
+    const merged = withProviderQuotas(snapshot, this.#desktopQuotas);
     for (const channel of this.#locals) channel.event("account", merged);
   }
 
@@ -844,6 +850,15 @@ export class RemoteUnit {
     }
     if (event.type === "providerQuotas") {
       this.#providerQuotas = event.data;
+      // Never attach an identity to a cross-account aggregate. Only desktop channels get individual rows.
+      this.#desktopQuotas = [];
+      for (const { providerId, displayName, email, plan, windows, stale, fetchedAt } of event.accounts) {
+        if (!windows.length) continue;
+        this.#desktopQuotas.push({
+          providerId, displayName, ...(email ? { email } : {}), ...(plan ? { plan } : {}),
+          windows, stale: stale === true, fetchedAt: fetchedAt ?? event.fetchedAt,
+        });
+      }
       this.#broadcastAccount(this.#accountPoller?.snapshot() ?? null);
       return;
     }
@@ -875,8 +890,12 @@ export class RemoteUnit {
     void service.refreshQuotas("start").catch(() => {});
   }
 
-  /** Stops polling and any login child; the last quota snapshots stay unless the caller clears them. */
+  /** A CGS sign-out leaves independent local subscriptions intact. */
   #stopProviders(reason: "identity_change" | "provider_config_change" | "sign_out" | "stop"): Promise<void> | undefined {
+    if (reason !== "sign_out") {
+      this.#providerQuotas = [];
+      this.#desktopQuotas = [];
+    }
     if (this.#providerTimer !== null) {
       if (this.#deps.timers) this.#deps.timers.clearInterval(this.#providerTimer);
       else clearInterval(this.#providerTimer as ReturnType<typeof setInterval>);
@@ -991,11 +1010,7 @@ function withProviderQuotas(snapshot: AccountSnapshot | null, quotas: readonly T
   return { ...snapshot, providerQuotas: [...quotas] };
 }
 
-interface CapabilityProjection {
-  input?: InputModality[];
-  context_window?: number;
-  auto_compact_threshold?: number;
-}
+type CapabilityProjection = Omit<ModelCapability, "source" | "thinking_levels" | "reasoning">;
 
 const INPUT_MODALITIES: Record<string, true> = { text: true, image: true, audio: true, video: true, pdf: true };
 
@@ -1005,6 +1020,10 @@ function projectCapability(value: ModelCapability): CapabilityProjection | null 
   const context = value.context_window;
   const threshold = value.auto_compact_threshold;
   const out: CapabilityProjection = {
+    ...(value.instant ? {
+      instant: true, tools: value.tools, subagents_allowed: false,
+      auto_compact: value.auto_compact, max_output_tokens: value.max_output_tokens,
+    } : {}),
     ...(input.length > 0 ? { input } : {}),
     ...(typeof context === "number" && Number.isInteger(context) && context > 0 ? { context_window: context } : {}),
     ...(typeof threshold === "number" && Number.isInteger(threshold) && threshold >= 1 && threshold <= 100 ? { auto_compact_threshold: threshold } : {}),

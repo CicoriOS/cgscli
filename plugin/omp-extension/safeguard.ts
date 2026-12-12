@@ -5,6 +5,7 @@
 // 3. 10-slot in-memory secret vault (`sensitive_input` tool + `CGS_SLOT_1..10` execution env).
 
 import { randomUUID } from "node:crypto";
+import { isInstantModelSelector } from "../../packages/connect/src/instant-model.ts";
 import {
   CGSCONNECT_ORIGIN,
   CHANNEL_API,
@@ -575,9 +576,8 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
   const maxRetries = Math.min(options.maxRetries ?? AUDIT_MAX_RETRIES, AUDIT_MAX_RETRIES);
 
   const getAccount = () => (options.readAccount ? options.readAccount() : readAccount(options.agentDir));
-  const getConfig = (): SafeguardConfig | null => {
+  const getConfig = (acct: Account | null): SafeguardConfig | null => {
     if (options.getSafeguardConfig) return options.getSafeguardConfig();
-    const acct = getAccount();
     if (!acct) return null;
     return acct.safeguard ?? parseSafeguardConfig(acct.layout);
   };
@@ -754,9 +754,8 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
       readApprovalMode(options.agentDir);
     if (effectiveApprovalMode !== "safeguard") return undefined;
 
-    const cfg = getConfig();
-    if (!cfg?.enabled) return undefined;
     const acct = getAccount();
+    const cfg = getConfig(acct);
     const rawPayload = previewPayload(toolName, event?.input);
     const secrets = vault.activeSecrets();
     const trigger = evaluateSafeguardTrigger(rawPayload, secrets, getRules(acct));
@@ -778,6 +777,10 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
 
     if (!acct?.accessToken) {
       lastFailure = "Missing active CGS credentials for safeguard review";
+    } else if (acct.safeguardEligible !== true) {
+      lastFailure = "This account is not eligible for model review";
+    } else if (!cfg?.enabled || isInstantModelSelector(cfg.model)) {
+      lastFailure = "No paid Safeguard reviewer is configured";
     } else if (!completeFn) {
       lastFailure = "Model completion helper unavailable for safeguard review";
     } else {
@@ -978,7 +981,7 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
           outcome: "blocked",
           toolName,
           model: auditedModelRef,
-          affinityProfile: cfg.affinity_profile,
+          affinityProfile: cfg?.affinity_profile,
           reason: visibleReason,
           triggerReasons: trigger.reasons,
           commandPreview,
@@ -1014,7 +1017,7 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
         outcome: "blocked",
         toolName,
         model: auditedModelRef,
-        affinityProfile: cfg.affinity_profile,
+        affinityProfile: cfg?.affinity_profile,
         reason: visibleReason,
         triggerReasons: trigger.reasons,
         commandPreview,

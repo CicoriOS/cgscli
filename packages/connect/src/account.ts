@@ -60,6 +60,7 @@ export interface Account {
   /** The site's display currency as last fetched: prices and amounts are in it. */
   currency?: Currency;
   layout?: unknown;
+  safeguardEligible?: boolean;
   safeguard?: SafeguardConfig | null;
   safeguardRules?: SafeguardRulesConfig;
   bootstrapEtag?: string;
@@ -156,25 +157,29 @@ export function readAccount(agentDir: string): Account | null {
   const untrustedModels = normalizeUntrustedModels(o.untrustedModels);
   const promptDecoy = parsePromptDecoyMeta(o.promptDecoy);
   const displayNames = normalizeDisplayNames(o.displayNames);
+  const capabilities = parseModelCapabilities(o.capabilities) ?? {};
+  if (modelFamilies?.["cgs-instant"] !== "openai") delete capabilities["cgs-instant"];
   return {
     baseUrl: o.baseUrl.trim().replace(/\/+$/, ""),
     accessToken: o.accessToken,
     refreshToken: o.refreshToken,
     expiresAt: o.expiresAt,
+    ...(typeof o.safeguardEligible === "boolean" ? { safeguardEligible: o.safeguardEligible } : {}),
     ...(typeof o.scope === "string" && o.scope ? { scope: o.scope } : {}),
     ...(typeof o.userId === "number" && Number.isSafeInteger(o.userId) && o.userId > 0 ? { userId: o.userId } : {}),
     ...(typeof o.deviceId === "number" && Number.isSafeInteger(o.deviceId) && o.deviceId > 0 ? { deviceId: o.deviceId } : {}),
     ...(typeof o.deviceName === "string" && o.deviceName ? { deviceName: o.deviceName } : {}),
     ...(typeof o.displayName === "string" && o.displayName ? { displayName: o.displayName } : {}),
     ...(typeof o.email === "string" && o.email ? { email: o.email } : {}),
-    models: Array.isArray(o.models) ? o.models.filter((m): m is string => typeof m === "string" && m.trim() !== "") : [],
+    models: Array.isArray(o.models) ? o.models.filter((m): m is string => typeof m === "string" && m.trim() !== "" &&
+      (m.trim() !== "cgs-instant" || capabilities["cgs-instant"]?.instant === true)) : [],
     ...(modelFamilies ? { modelFamilies } : {}),
     ...(trustedModelFamilies ? { trustedModelFamilies } : {}),
     ...(untrustedModels ? { untrustedModels } : {}),
     ...(promptDecoy ? { promptDecoy } : {}),
     ...(displayNames ? { displayNames } : {}),
     pricing: normalizePricing(o.pricing),
-    capabilities: parseModelCapabilities(o.capabilities) ?? {},
+    capabilities,
     ...(currency ? { currency } : {}),
     ...(o.layout !== undefined ? { layout: o.layout } : {}),
     ...(o.safeguardRules !== undefined ? (() => { const r = parseSafeguardRules(o.safeguardRules); return r ? { safeguardRules: r } : {}; })() : {}),
@@ -241,6 +246,7 @@ const INPUT_MODALITIES: Record<InputModality, true> = { text: true, image: true,
 const THINKING_LEVELS: Record<string, true> = { minimal: true, low: true, medium: true, high: true, xhigh: true, max: true };
 
 function parseCapabilityEntry(
+  id: string,
   rawCap: unknown,
   fallbackContextWindow?: unknown,
   fallbackMaxOutputTokens?: unknown,
@@ -278,6 +284,20 @@ function parseCapabilityEntry(
     ...(maxOutputTokens !== undefined ? { max_output_tokens: maxOutputTokens } : {}),
     ...(typeof cap.reasoning === "boolean" ? { reasoning: cap.reasoning } : {}),
   };
+  if (id === "cgs-instant" && cap.instant === true && cap.subagents_allowed === false && cap.tools === true) {
+    const policy = cap.auto_compact as Record<string, unknown> | undefined;
+    const idle = policy?.idle_seconds;
+    const count = policy?.tool_use_threshold;
+    if (typeof idle !== "number" || !Number.isSafeInteger(idle) || idle <= 0 ||
+        typeof count !== "number" || !Number.isSafeInteger(count) || count <= 0 ||
+        !out.input?.includes("text") || !contextWindow || !maxOutputTokens) return null;
+    out.instant = true;
+    out.subagents_allowed = false;
+    out.tools = true;
+    out.auto_compact = { idle_seconds: idle, tool_use_threshold: count };
+    out.reasoning = false;
+    delete out.thinking_levels;
+  }
   return Object.keys(out).length > 0 ? out : null;
 }
 
@@ -287,7 +307,7 @@ export function parseModelCapabilities(value: unknown): ModelCapabilities | null
   const models: ModelCapabilities = Object.create(null);
   for (const [id, entry] of Object.entries(value)) {
     if (!id.trim() || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-    const parsed = parseCapabilityEntry(entry);
+    const parsed = parseCapabilityEntry(id, entry);
     if (parsed) models[id] = parsed;
   }
   return models;
@@ -575,6 +595,8 @@ export function parseBootstrapPayload(raw: unknown, etag?: string): BootstrapDat
     const entry = entryRaw as Record<string, unknown>;
     const cleanId = rawId.trim();
     if (!cleanId || modelIds.includes(cleanId)) continue;
+    const cap = parseCapabilityEntry(cleanId, entry.capabilities, entry.max_context_tokens, entry.max_output_tokens);
+    if (cleanId === "cgs-instant" && (entry.family !== "openai" || !cap?.instant)) continue;
     modelIds.push(cleanId);
     if (typeof entry.family === "string" && Object.hasOwn(VENDOR_FAMILIES, entry.family)) {
       modelFamilies[cleanId] = entry.family as VendorFamily;
@@ -590,7 +612,6 @@ export function parseBootstrapPayload(raw: unknown, etag?: string): BootstrapDat
       displayNames[cleanId] = entry.display_name.trim();
     }
 
-    const cap = parseCapabilityEntry(entry.capabilities, entry.max_context_tokens, entry.max_output_tokens);
     if (cap) capabilities[cleanId] = cap;
 
     const price = parseSitePrice(entry);
@@ -680,7 +701,25 @@ export interface SubscriptionQuotaPool {
   windows: SubscriptionQuotaWindow[];
 }
 
+export interface InstantQuota {
+  quotaPercent: number;
+  nextRefreshAt: number;
+  status: "available" | "recharge_required" | "suspended" | "budget_paused" | "exhausted";
+}
+
+function parseInstantQuota(raw: unknown): InstantQuota | null {
+  if (!raw || typeof raw !== "object") return null;
+  const { quota_percent: quotaPercent, next_refresh_at: nextRefreshAt, status } = raw as Record<string, unknown>;
+  if (typeof quotaPercent !== "number" || !Number.isFinite(quotaPercent) || quotaPercent < 0 || quotaPercent > 100 ||
+      typeof nextRefreshAt !== "number" || !Number.isSafeInteger(nextRefreshAt) || nextRefreshAt <= 0 || nextRefreshAt > 8.64e12 ||
+      (status !== "available" && status !== "recharge_required" && status !== "suspended" &&
+       status !== "budget_paused" && status !== "exhausted")) return null;
+  return { quotaPercent, nextRefreshAt, status };
+}
+
 export interface ClientAccountInfo {
+  instant?: InstantQuota | null;
+  safeguardEligible?: boolean;
   user: {
     id: number;
     displayName: string;
@@ -792,6 +831,8 @@ export function parseClientAccount(raw: unknown): ClientAccountInfo | null {
     wallet: { balanceNano, reservedNano, availableNano, bonusNano, totalSpentNano, requestCount },
     entitlements: { remoteControl: ent.remote_control },
     generatedAt: generatedAt ?? 0,
+    ...(o.instant !== undefined ? { instant: parseInstantQuota(o.instant) } : {}),
+    ...(typeof o.safeguard_eligible === "boolean" ? { safeguardEligible: o.safeguard_eligible } : {}),
     subscriptionPools: parseSubscriptionPools(o.subscription_pools),
   };
 }

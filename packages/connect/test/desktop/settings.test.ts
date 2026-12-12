@@ -131,6 +131,8 @@ test("usage aggregates assistant and model_usage records with the account prices
     "{not json",
     JSON.stringify({ type: "model_usage", id: "e2", timestamp: t2, provider: "cgs-openai", model: "gpt-5", purpose: "title", stopReason: "stop", usage: { input: 10, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 30, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } }),
     JSON.stringify(assistant("e3", t2, "claude-opus-4.5", { input: 0, cacheRead: 0, output: 0, cacheWrite: 0 })),
+    JSON.stringify(assistant("free", t2, "cgs-instant", { input: 1200, output: 300 })),
+    JSON.stringify({ type: "model_usage", id: "free-title", timestamp: t2, model: "cgs-openai/cgs-instant", usage: { input: 20, output: 12 } }),
   ]);
 
   const report = await collectUsage(agentDir, { pricing: PRICING, currency: "USD", yield: async () => {} });
@@ -408,13 +410,13 @@ test("changing the password goes to the unit and keeps the switch as it was", as
   expect(unit.passwords).toEqual(["new-password-2"]);
 });
 
-test("settings.safety reads safeguard by default, persists all four modes, preserves comments, and rejects invalid modes", async () => {
+test("settings.safety asks by default, persists all four modes, preserves comments, and rejects invalid modes", async () => {
   const agentDir = tempDir();
   write(path.join(agentDir, "config.yml"), "# keep comment\nfoo: bar\n");
   const ctx = context(agentDir);
   const handlers = createHandlers(ctx);
 
-  await expect(handlers["settings.safety.read"]!(undefined, ctx)).resolves.toEqual({ approvalMode: "safeguard" });
+  await expect(handlers["settings.safety.read"]!(undefined, ctx)).resolves.toEqual({ approvalMode: "always-ask" });
 
   for (const mode of ["yolo", "write", "always-ask", "safeguard"] as const) {
     const saved = (await handlers["settings.safety.save"]!({ approvalMode: mode }, ctx)) as SafetyPayload;

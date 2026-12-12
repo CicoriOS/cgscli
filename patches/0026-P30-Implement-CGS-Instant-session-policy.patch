@@ -1,0 +1,2873 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CGS <support@cicori.com>
+Date: Sat, 12 Dec 2026 18:00:00 +0800
+Subject: [PATCH] P30: Implement CGS Instant session policy
+
+Reason: ADR 0104 needs an account-scoped free session lifecycle with no implicit paid fallbacks.
+Upstream: not submitted; CGS distribution and account policy.
+Remove-when: the upstream host can enforce these session policies through its extension API.
+---
+diff --git a/packages/ai/src/providers/openai-completions.ts b/packages/ai/src/providers/openai-completions.ts
+index ac416c0..bb6b6c1 100644
+--- a/packages/ai/src/providers/openai-completions.ts
++++ b/packages/ai/src/providers/openai-completions.ts
+@@ -1058,6 +1058,10 @@ const streamOpenAICompletionsOnce = (
+ 				activeReasoningEffortFallbackKey = reasoningEffortFallbackKey;
+ 				const replacedParams = await options?.onPayload?.(params, model);
+ 				if (replacedParams !== undefined) params = replacedParams as typeof params;
++				if (model.capabilities?.instant) {
++					const wire = params as unknown as Record<string, unknown>;
++					for (const key of ["reasoning_effort", "reasoning", "thinking", "enable_thinking", "thinking_budget"]) delete wire[key];
++				}
+ 				activeRequestParams = params;
+ 				rawRequestDump = {
+ 					provider: model.provider,
+@@ -1086,6 +1090,7 @@ const streamOpenAICompletionsOnce = (
+ 						body: params,
+ 						signal: requestSignal,
+ 						maxAttempts: options?.maxHttpAttempts,
++						shouldRetryResponse: model.capabilities?.instant ? () => false : undefined,
+ 						fetch: wrapFetchForCopilotFallback(
+ 							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
+ 							model.provider === "github-copilot",
+@@ -2045,6 +2050,9 @@ const streamOpenAICompletionsOnce = (
+ 			});
+ 			output.stopReason = result.stopReason;
+ 			output.errorStatus = result.status;
++			if (model.capabilities?.instant && capturedErrorResponse) {
++				output.errorCode = AIError.OpenAIHttpError.parseEnvelope(capturedErrorResponse.bodyJson, capturedErrorResponse.bodyText).code;
++			}
+ 			if (error instanceof OpenAIHttpError && AIError.isTransientStatus(result.status)) {
+ 				transportExhaustedMessages.add(output);
+ 			}
+diff --git a/packages/ai/src/types.ts b/packages/ai/src/types.ts
+index d464b5d..5da30cf 100644
+--- a/packages/ai/src/types.ts
++++ b/packages/ai/src/types.ts
+@@ -1456,6 +1456,7 @@ export interface AssistantMessage {
+ 	stopReason: StopReason;
+ 	stopDetails?: StopDetails | null;
+ 	errorMessage?: string;
++	errorCode?: string;
+ 	/** Stable recovery-classification text when errorMessage includes display-only diagnostics. */
+ 	errorClassificationMessage?: string;
+ 	/** True only when an exact request-body-read timeout failed on a full Responses replay, not a previous-response delta. */
+diff --git a/packages/catalog/src/types.ts b/packages/catalog/src/types.ts
+index 9ba9465..748d53f 100644
+--- a/packages/catalog/src/types.ts
++++ b/packages/catalog/src/types.ts
+@@ -1623,6 +1623,11 @@ export interface AntigravityModelWireProfile {
+ // Model interface for the unified model system
+ export interface Model<TApi extends Api = Api> {
+ 	id: string;
++	capabilities?: {
++		instant?: boolean;
++		auto_compact?: { idle_seconds: number; tool_use_threshold: number };
++		auto_compact_threshold?: number;
++	};
+ 	/** Role-specific runner capability; omitted for ordinary chat models. */
+ 	kind?: ModelKind;
+ 	/**
+diff --git a/packages/coding-agent/src/config/custom-models.ts b/packages/coding-agent/src/config/custom-models.ts
+index 2235d85..edb8bd9 100644
+--- a/packages/coding-agent/src/config/custom-models.ts
++++ b/packages/coding-agent/src/config/custom-models.ts
+@@ -83,6 +83,7 @@ export function buildCustomModelOverlay(
+ 		api,
+ 		baseUrl: modelDef.baseUrl ?? providerBaseUrl,
+ 		name: modelDef.name,
++		capabilities: modelDef.capabilities,
+ 		kind: modelDef.kind ?? runnerApiKind(api),
+ 		reasoning: modelDef.reasoning,
+ 		thinking: modelDef.thinking,
+@@ -124,6 +125,7 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options:
+ 		name: resolvedModel.name ?? (options.useDefaults ? resolvedModel.id : undefined),
+ 		api: resolvedModel.api,
+ 		kindConfig: resolvedModel.kind,
++		capabilities: resolvedModel.capabilities,
+ 		provider: resolvedModel.provider,
+ 		baseUrl: resolvedModel.baseUrl,
+ 		reasoning: resolvedModel.reasoning ?? reference?.reasoning,
+diff --git a/packages/coding-agent/src/config/model-patch.ts b/packages/coding-agent/src/config/model-patch.ts
+index 60c9512..a5c7620 100644
+--- a/packages/coding-agent/src/config/model-patch.ts
++++ b/packages/coding-agent/src/config/model-patch.ts
+@@ -251,6 +251,7 @@ export function mergeProviderRemoteCompactionConfig(
+  */
+ export interface ModelPatch {
+ 	name?: string;
++	capabilities?: Model<Api>["capabilities"];
+ 	api?: Api;
+ 	kind?: ModelKind;
+ 	reasoning?: boolean;
+@@ -301,6 +302,7 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport:
+ 		if (result.thinking?.unverified) delete result.thinking;
+ 	}
+ 	if (patch.thinking !== undefined) result.thinking = patch.thinking;
++	if (patch.capabilities !== undefined) result.capabilities = patch.capabilities;
+ 	if (patch.input !== undefined) result.input = patch.input;
+ 	if (patch.tokenizer !== undefined) result.tokenizer = patch.tokenizer;
+ 	if (patch.imageInputDecoder !== undefined) result.imageInputDecoder = patch.imageInputDecoder;
+diff --git a/packages/coding-agent/src/eval/workpool-bridge.ts b/packages/coding-agent/src/eval/workpool-bridge.ts
+index 39e23e6..242bb23 100644
+--- a/packages/coding-agent/src/eval/workpool-bridge.ts
++++ b/packages/coding-agent/src/eval/workpool-bridge.ts
+@@ -1,5 +1,6 @@
+ import { isRecord } from "@oh-my-pi/pi-utils";
+ import { MAIN_AGENT_ID } from "../registry/agent-registry";
++import { INSTANT_SUBAGENT_DISABLED, isInstantModel } from "../task/cgs-instant-policy";
+ import { createEvalCustomTools, describeEvalTools } from "../task/eval-tools";
+ import {
+ 	invalidModelSelectorReason,
+@@ -65,6 +66,7 @@ function getPool(options: EvalWorkpoolBridgeOptions, name: string) {
+ 
+ /** Create or operate a process-local pool of keep-alive subagents. */
+ export async function runEvalWorkpool(args: unknown, options: EvalWorkpoolBridgeOptions): Promise<EvalWorkpoolResult> {
++	if (isInstantModel(options.session.getActiveModel?.())) throw new ToolError(INSTANT_SUBAGENT_DISABLED);
+ 	const record = requireRecord(args);
+ 	const op = record.op;
+ 	if (typeof op !== "string") throw new ToolError("workpool() requires an op");
+diff --git a/packages/coding-agent/src/extensibility/cgs-agent-tools-host.ts b/packages/coding-agent/src/extensibility/cgs-agent-tools-host.ts
+index 91b9f4e..2706a2b 100644
+--- a/packages/coding-agent/src/extensibility/cgs-agent-tools-host.ts
++++ b/packages/coding-agent/src/extensibility/cgs-agent-tools-host.ts
+@@ -19,6 +19,7 @@ import type { Settings } from "../config/settings";
+ import { AgentRegistry } from "../registry/agent-registry";
+ import type { AgentSessionHandle } from "../session/agent-session-handle";
+ import { writeAgentModelOverride, type AgentModelWriteScope } from "../task/agent-model-settings";
++import { INSTANT_SUBAGENT_DISABLED, INSTANT_SUBAGENT_MODEL_ERROR, isInstantModel, isInstantSubagentSelector } from "../task/cgs-instant-policy";
+ import { discoverAgents } from "../task/discovery";
+ import {
+ 	assertPerCallModelApproved,
+@@ -148,7 +149,7 @@ export function createCgsAgentToolsHost(options: CgsAgentToolsHostOptions): CgsA
+ 		return settings;
+ 	};
+ 	const activeModelPattern = (): string | undefined => currentModelPattern(options.getModel());
+-	const availableChatModels = (): Model<Api>[] => modelRegistry.getAvailable("chat");
++	const availableChatModels = (): Model<Api>[] => modelRegistry.getAvailable("chat").filter(model => !isInstantModel(model));
+ 
+ 	const effectiveSelectors = (agent: AgentDefinition, liveSettings: Settings): string[] => {
+ 		const overrides = cfgTaskAgentModelOverrides.get(liveSettings);
+@@ -251,6 +252,9 @@ export function createCgsAgentToolsHost(options: CgsAgentToolsHostOptions): CgsA
+ 			};
+ 		},
+ 		async checkSpawnModel(agentName, selector) {
++			if (isInstantModel(options.getModel())) {
++				return { approved: false, selector: selector.trim(), reason: INSTANT_SUBAGENT_DISABLED };
++			}
+ 			const liveSettings = requireSettings();
+ 			const agent = await findRole(agentName.trim());
+ 			const normalized = selector.trim();
+@@ -293,6 +297,7 @@ export function createCgsAgentToolsHost(options: CgsAgentToolsHostOptions): CgsA
+ 			return { approved: true, selector: normalized, model: formatModelStringWithRouting(model) };
+ 		},
+ 		async setRoleModel(input) {
++			if (isInstantModel(options.getModel())) throw new Error(INSTANT_SUBAGENT_DISABLED);
+ 			const liveSettings = requireSettings();
+ 			if (input.scope !== "session" && input.scope !== "default") {
+ 				throw new Error('`scope` must be "session" or "default".');
+@@ -300,6 +305,7 @@ export function createCgsAgentToolsHost(options: CgsAgentToolsHostOptions): CgsA
+ 			const agent = await findRole(input.agent.trim());
+ 			const selector = input.selector?.trim() || undefined;
+ 			if (selector !== undefined) {
++				if (isInstantSubagentSelector(selector)) throw new Error(INSTANT_SUBAGENT_MODEL_ERROR);
+ 				if (selector.startsWith("@") || /[*?[\]{}]/.test(selector) || /\s/.test(selector)) {
+ 					throw new Error(
+ 						`"${selector}" is not an exact model selector. Use one available provider/model-id, optionally followed by :level.`,
+diff --git a/packages/coding-agent/src/extensibility/extensions/types.ts b/packages/coding-agent/src/extensibility/extensions/types.ts
+index f5e0760..6a5be06 100644
+--- a/packages/coding-agent/src/extensibility/extensions/types.ts
++++ b/packages/coding-agent/src/extensibility/extensions/types.ts
+@@ -2450,6 +2450,7 @@ export interface ProviderConfig extends Pick<
+ 
+ /** Configuration for a model within a provider. */
+ export interface ProviderModelConfig {
++	capabilities?: Model["capabilities"];
+ 	/** Model ID (e.g., "claude-sonnet-4@20250514"). */
+ 	id: string;
+ 	/** Display name (e.g., "Claude Sonnet 4 (Vertex)"). */
+diff --git a/packages/coding-agent/src/modes/agents-hub-deps.ts b/packages/coding-agent/src/modes/agents-hub-deps.ts
+index e17dd72..31d59f3 100644
+--- a/packages/coding-agent/src/modes/agents-hub-deps.ts
++++ b/packages/coding-agent/src/modes/agents-hub-deps.ts
+@@ -21,6 +21,7 @@ import agentCreationUserPrompt from "../prompts/system/agent-creation-user.md" w
+ import { createAgentSession } from "../sdk";
+ import { refreshAgentDiscovery } from "../task";
+ import { writeAgentModelOverride } from "../task/agent-model-settings";
++import { assertSubagentModel, isInstantModel } from "../task/cgs-instant-policy";
+ import { discoverAgents } from "../task/discovery";
+ import { resolveAgentPrewalkDefault } from "../task/prewalk";
+ import { createModelBrowserSource } from "./model-browser-source";
+@@ -82,7 +83,7 @@ export function createAgentsHubDeps(
+ 				};
+ 			});
+ 		},
+-		getAvailableModels: () => modelRegistry.getAvailable(),
++		getAvailableModels: () => modelRegistry.getAvailable().filter(model => !isInstantModel(model)),
+ 		effectiveModelPatterns: agent =>
+ 			resolveAgentModelPatterns({
+ 				settingsOverride: agent.overrideModel,
+@@ -98,7 +99,7 @@ export function createAgentsHubDeps(
+ 				modelRegistry,
+ 				settings,
+ 			);
+-			if (!model) return undefined;
++			if (!model || isInstantModel(model)) return undefined;
+ 			const level = explicitThinkingLevel && thinkingLevel ? `:${thinkingLevel}` : "";
+ 			return `${model.provider}/${model.id}${level}`;
+ 		},
+@@ -116,6 +117,7 @@ export function createAgentsHubDeps(
+ 		},
+ 		setAgentDisabled: (name, { disabled }) => cfgTaskDisabledAgents.setMember(settings, name, { member: disabled }),
+ 		setAgentOverride: (property, name, value) => {
++			if (value) assertSubagentModel(resolveModelOverride([value], modelRegistry, settings).model);
+ 			const setting =
+ 				property === "model"
+ 					? cfgTaskAgentModelOverrides
+@@ -136,7 +138,8 @@ export function createAgentsHubDeps(
+ 				settings,
+ 			);
+ 			const { model } = resolveModelOverride(patterns, modelRegistry, settings);
+-			const selectedModel = model ?? modelRegistry.getAvailable()[0];
++			assertSubagentModel(model);
++			const selectedModel = model ?? modelRegistry.getAvailable().find(candidate => !isInstantModel(candidate));
+ 			if (!selectedModel) throw new Error("No available model to generate agent specification.");
+ 			const { session } = await createAgentSession({
+ 				cwd,
+diff --git a/packages/coding-agent/src/modes/controllers/selector-controller.ts b/packages/coding-agent/src/modes/controllers/selector-controller.ts
+index a2bc4cc..4d04d5e 100644
+--- a/packages/coding-agent/src/modes/controllers/selector-controller.ts
++++ b/packages/coding-agent/src/modes/controllers/selector-controller.ts
+@@ -79,6 +79,7 @@ import {
+ 	selectReportableAccounts,
+ } from "../../slash-commands/helpers/usage-accounts";
+ import { loadDailyActivity } from "../../stats/activity-client";
++import { INSTANT_SUBAGENT_DISABLED, isInstantModel } from "../../task/cgs-instant-policy";
+ import { AUTO_THINKING, concreteThinkingLevel, parseConfiguredThinkingLevel } from "../../thinking/levels";
+ import { type ConfiguredThinkingLevel } from "../../utils/render-utils";
+ import type { ToolSession } from "../../tools";
+@@ -663,6 +664,7 @@ export class SelectorController {
+ 	 * sidebar, agent rows, and chip strips that dive into the model browser.
+ 	 */
+ 	async showAgentsDashboard(): Promise<void> {
++		if (isInstantModel(this.ctx.session.model)) throw new Error(INSTANT_SUBAGENT_DISABLED);
+ 		if (this.#focusOpenMenu("agents-dashboard")) return;
+ 		const menu = this.#claimMenu("agents-dashboard");
+ 		const activeModel = this.ctx.session.model;
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+index 9c5709f..68b6c07 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+@@ -59,6 +59,7 @@ import {
+ } from "../view-model/prompt/word-completion";
+ import { requestTextPrediction, textPredictionBackend } from "../../predict/client";
+ import { type AgentSession, type NavigateTreeResult, SessionBusyError } from "../../session/agent-session";
++import { InstantError } from "../../session/instant";
+ import type { AgentSessionHandle } from "../../session/agent-session-handle";
+ import { disposeLocalMcpHost } from "../../mcp/host/local";
+ import type { MCPManager } from "../../mcp/manager";
+@@ -2055,7 +2056,7 @@ function createRpcDispatcher(
+ 		return success(command.id, "set_ask_dialog", { enabled: rpcUiContext.askDialogEnabled });
+ 	};
+ 	const onPromptError = (id: string | undefined, command: string) => (promptError: Error) =>
+-		output(error(id, command, promptError.message));
++		output(error(id, command, promptError.message, promptError instanceof InstantError ? promptError.code : undefined));
+ 
+ 	// Read stdin from now on: `session_start` may be waiting on a dialog only the client can answer. Until the
+ 	// command loop below exists, a dialog answer and the ask-dialog opt-in are handled at once and every
+@@ -2878,6 +2879,9 @@ function createRpcDispatcher(
+ 			}
+ 
+ 			case "steer_subagent": {
++				if (session.model?.capabilities?.instant === true) {
++					return error(id, "steer_subagent", "Subagents are unavailable on Instant.");
++				}
+ 				if (!subagentRegistry) {
+ 					return error(id, "steer_subagent", "Subagent event bus is unavailable");
+ 				}
+@@ -2895,6 +2899,13 @@ function createRpcDispatcher(
+ 			// Model
+ 			// =================================================================
+ 
++			case "get_instant_state": {
++				const state = await session.instantState(command.refresh, command.refresh === true);
++				return state ? success(id, "get_instant_state", state) : error(id, "get_instant_state", "This session is not using Instant.");
++			}
++			case "switch_instant_to_main":
++				return success(id, "switch_instant_to_main", await session.switchInstantToMain(command));
++
+ 			case "set_model": {
+ 				const model = await findRpcModel(session, command.provider, command.modelId);
+ 				if (!model) {
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-model-picker.ts b/packages/coding-agent/src/modes/rpc/rpc-model-picker.ts
+index 30c6690..e8254c1 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-model-picker.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-model-picker.ts
+@@ -43,6 +43,7 @@ export interface RpcModelPickerRow {
+ 	provider: string;
+ 	id: string;
+ 	name: string;
++	capabilities?: { instant: true };
+ 	/** The quick role this row applies (`@` search); the client passes it to `set_model`. */
+ 	role?: string;
+ 	/** Visible roles the model holds, built-in order first. */
+@@ -170,6 +171,11 @@ export class RpcModelPicker {
+ 	}
+ }
+ 
+-function modelFields(model: Model): Pick<RpcModelPickerRow, "provider" | "id" | "name"> {
+-	return { provider: model.provider, id: model.id, name: model.name };
++function modelFields(model: Model): Pick<RpcModelPickerRow, "provider" | "id" | "name" | "capabilities"> {
++	return {
++		provider: model.provider,
++		id: model.id,
++		name: model.name,
++		...(model.capabilities?.instant === true ? { capabilities: { instant: true } } : {}),
++	};
+ }
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-types.ts b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+index f5f3611..348af5f 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-types.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+@@ -19,6 +19,7 @@ import type {
+ import type { BashResult } from "../../exec/bash-executor";
+ import type { ContextUsage } from "../../extensibility/extensions/types";
+ import type { AgentSessionEvent, SessionStats } from "../../session/agent-session";
++import type { InstantState, InstantTarget } from "../../session/instant";
+ import type { WireSessionEvent } from "../../session/loop-end-wire";
+ import type { SessionLeaseReport } from "../../session/session-storage";
+ import type { RestoredQueuedMessage } from "../../session/agent-session-types";
+@@ -68,6 +69,8 @@ export type RpcCommand =
+ 
+ 	// State
+ 	| { id?: string; type: "get_state" }
++	| { id?: string; type: "get_instant_state"; refresh?: boolean }
++	| { id?: string; type: "switch_instant_to_main"; provider: string; modelId: string }
+ 	| { id?: string; type: "set_fast_mode"; enabled: boolean }
+ 	| { id?: string; type: "set_slow_mode"; enabled: boolean }
+ 	| {
+@@ -486,6 +489,8 @@ export type RpcResponse =
+ 
+ 	// State
+ 	| { id?: string; type: "response"; command: "get_state"; success: true; data: RpcSessionState }
++	| { id?: string; type: "response"; command: "get_instant_state"; success: true; data: InstantState }
++	| { id?: string; type: "response"; command: "switch_instant_to_main"; success: true; data: InstantTarget }
+ 	| {
+ 			id?: string;
+ 			type: "response";
+diff --git a/packages/coding-agent/src/modes/rpc/wire/commands.ts b/packages/coding-agent/src/modes/rpc/wire/commands.ts
+index 0493951..563e0d8 100644
+--- a/packages/coding-agent/src/modes/rpc/wire/commands.ts
++++ b/packages/coding-agent/src/modes/rpc/wire/commands.ts
+@@ -94,6 +94,8 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
+ 	},
+ 
+ 	{ name: "get_state", doc: "Snapshot the session state.", result: "SessionState" },
++	{ name: "get_instant_state", doc: "Read this session's Instant quota state.", params: { "refresh?": "boolean" }, result: "InstantState" },
++	{ name: "switch_instant_to_main", doc: "Switch this exhausted session to the explicitly confirmed Main Agent.", params: { provider: "string", modelId: "string" }, result: "InstantTarget" },
+ 	{
+ 		name: "set_fast_mode",
+ 		doc: "Enable or disable fast mode for the session.",
+diff --git a/packages/coding-agent/src/modes/rpc/wire/events.ts b/packages/coding-agent/src/modes/rpc/wire/events.ts
+index ff90c7b..c0f022d 100644
+--- a/packages/coding-agent/src/modes/rpc/wire/events.ts
++++ b/packages/coding-agent/src/modes/rpc/wire/events.ts
+@@ -157,6 +157,7 @@ export const eventDefs = {
+ 	},
+ 	RetryFallbackSucceededEvent: { type: "'retry_fallback_succeeded'", model: "string", role: "string" },
+ 	ModelChangedEvent: { type: "'model_changed'" },
++	InstantQuotaExhaustedEvent: { type: "'instant_quota_exhausted'", status: "'exhausted'", "nextRefreshAt?": "number", "mainAgent?": "InstantTarget" },
+ 	ConfigWarningsChangedEvent: { type: "'config_warnings_changed'" },
+ 	AdvisorCostChangedEvent: { type: "'advisor_cost_changed'" },
+ 	AdvisorYieldedEvent: { type: "'advisor_yielded'" },
+@@ -226,6 +227,7 @@ export const eventDefs = {
+ 			"RetryFallbackAppliedEvent",
+ 			"RetryFallbackSucceededEvent",
+ 			"ModelChangedEvent",
++			"InstantQuotaExhaustedEvent",
+ 			"ConfigWarningsChangedEvent",
+ 			"AdvisorCostChangedEvent",
+ 			"AdvisorYieldedEvent",
+diff --git a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts
+index 23dfb91..975afc9 100644
+--- a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts
++++ b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts
+@@ -489,6 +489,17 @@ export interface UsageLimitWrapUp {
+ /** Provider-neutral state of an account past its usage limit, discriminated by `stage`. */
+ export type UsageLimitState = UsageLimitLowPriority | UsageLimitWrapUp;
+ 
++export interface InstantTarget {
++	provider: string;
++	modelId: string;
++}
++
++export interface InstantState {
++	status: "available" | "exhausted" | "recharge_required" | "suspended" | "budget_paused" | "unknown";
++	nextRefreshAt?: number;
++	mainAgent?: InstantTarget;
++}
++
+ export interface SessionState {
+ 	sessionId: string;
+ 	model?: ModelInfo;
+@@ -606,11 +617,16 @@ export interface ModelPickerRole {
+ 	auto?: boolean;
+ }
+ 
++export interface InstantModelPickerCapability {
++	instant: boolean;
++}
++
+ /** One row of omp's session model picker. */
+ export interface ModelPickerRow {
+ 	provider: string;
+ 	id: string;
+ 	name: string;
++	capabilities?: InstantModelPickerCapability;
+ 	/** The quick role this row applies (`@` search); pass it to `set_model`. */
+ 	role?: string;
+ 	/** Visible roles the model holds, built-in order first. */
+@@ -1048,6 +1064,13 @@ export interface ModelChangedEvent {
+ 	type: "model_changed";
+ }
+ 
++export interface InstantQuotaExhaustedEvent {
++	type: "instant_quota_exhausted";
++	status: "exhausted";
++	nextRefreshAt?: number;
++	mainAgent?: InstantTarget;
++}
++
+ export interface ConfigWarningsChangedEvent {
+ 	type: "config_warnings_changed";
+ }
+@@ -1116,7 +1139,7 @@ export interface QueueUpdateEvent {
+ }
+ 
+ /** A session event, discriminated by `type`; `set_event_filter` selects which are sent. */
+-export type RpcAgentEvent = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent;
++export type RpcAgentEvent = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | InstantQuotaExhaustedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent;
+ 
+ /** First frame after startup; transport fields are absent on servers without protocol v2. */
+ export interface ReadyEvent {
+@@ -1689,6 +1712,15 @@ export interface OpenSessionParams {
+ 	modelId?: string;
+ }
+ 
++export interface GetInstantStateParams {
++	refresh?: boolean;
++}
++
++export interface SwitchInstantToMainParams {
++	provider: string;
++	modelId: string;
++}
++
+ export interface SetFastModeParams {
+ 	enabled: boolean;
+ }
+@@ -2057,6 +2089,8 @@ export interface RpcWireCommands {
+ 	new_session: { params: NewSessionParams; result: CancellationResult };
+ 	open_session: { params: OpenSessionParams; result: OpenSessionResult };
+ 	get_state: { params: undefined; result: SessionState };
++	get_instant_state: { params: GetInstantStateParams; result: InstantState };
++	switch_instant_to_main: { params: SwitchInstantToMainParams; result: InstantTarget };
+ 	set_fast_mode: { params: SetFastModeParams; result: FastModeResult };
+ 	set_slow_mode: { params: SetSlowModeParams; result: SetSlowModeResult };
+ 	goal: { params: GoalParams; result: GoalResult };
+diff --git a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json
+index 9023673..58ce7a6 100644
+--- a/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json
++++ b/packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json
+@@ -163,6 +163,28 @@
+ 				"completion": null,
+ 				"clientOmit": []
+ 			},
++			{
++				"name": "get_instant_state",
++				"doc": "Read this session's Instant quota state.",
++				"params": "GetInstantStateParams",
++				"result": "InstantState",
++				"nullable": false,
++				"unwrap": null,
++				"timeoutMs": null,
++				"completion": null,
++				"clientOmit": []
++			},
++			{
++				"name": "switch_instant_to_main",
++				"doc": "Switch this exhausted session to the explicitly confirmed Main Agent.",
++				"params": "SwitchInstantToMainParams",
++				"result": "InstantTarget",
++				"nullable": false,
++				"unwrap": null,
++				"timeoutMs": null,
++				"completion": null,
++				"clientOmit": []
++			},
+ 			{
+ 				"name": "set_fast_mode",
+ 				"doc": "Enable or disable fast mode for the session.",
+@@ -2681,6 +2703,46 @@
+ 			],
+ 			"description": "Provider-neutral state of an account past its usage limit, discriminated by `stage`."
+ 		},
++		"InstantTarget": {
++			"type": "object",
++			"properties": {
++				"provider": {
++					"type": "string"
++				},
++				"modelId": {
++					"type": "string"
++				}
++			},
++			"required": [
++				"provider",
++				"modelId"
++			]
++		},
++		"InstantState": {
++			"type": "object",
++			"properties": {
++				"status": {
++					"enum": [
++						"available",
++						"exhausted",
++						"recharge_required",
++						"suspended",
++						"budget_paused",
++						"unknown"
++					],
++					"type": "string"
++				},
++				"nextRefreshAt": {
++					"type": "number"
++				},
++				"mainAgent": {
++					"$ref": "#/$defs/InstantTarget"
++				}
++			},
++			"required": [
++				"status"
++			]
++		},
+ 		"SessionState": {
+ 			"type": "object",
+ 			"properties": {
+@@ -3047,6 +3109,17 @@
+ 			],
+ 			"description": "A role a model holds, as picker rows chip it."
+ 		},
++		"InstantModelPickerCapability": {
++			"type": "object",
++			"properties": {
++				"instant": {
++					"type": "boolean"
++				}
++			},
++			"required": [
++				"instant"
++			]
++		},
+ 		"ModelPickerRow": {
+ 			"type": "object",
+ 			"properties": {
+@@ -3059,6 +3132,9 @@
+ 				"name": {
+ 					"type": "string"
+ 				},
++				"capabilities": {
++					"$ref": "#/$defs/InstantModelPickerCapability"
++				},
+ 				"role": {
+ 					"type": "string",
+ 					"description": "The quick role this row applies (`@` search); pass it to `set_model`."
+@@ -4421,6 +4497,27 @@
+ 				"type"
+ 			]
+ 		},
++		"InstantQuotaExhaustedEvent": {
++			"type": "object",
++			"properties": {
++				"type": {
++					"const": "instant_quota_exhausted"
++				},
++				"status": {
++					"const": "exhausted"
++				},
++				"nextRefreshAt": {
++					"type": "number"
++				},
++				"mainAgent": {
++					"$ref": "#/$defs/InstantTarget"
++				}
++			},
++			"required": [
++				"type",
++				"status"
++			]
++		},
+ 		"ConfigWarningsChangedEvent": {
+ 			"type": "object",
+ 			"properties": {
+@@ -4697,6 +4794,9 @@
+ 				{
+ 					"$ref": "#/$defs/ModelChangedEvent"
+ 				},
++				{
++					"$ref": "#/$defs/InstantQuotaExhaustedEvent"
++				},
+ 				{
+ 					"$ref": "#/$defs/ConfigWarningsChangedEvent"
+ 				},
+@@ -6584,6 +6684,29 @@
+ 				"sessionDir"
+ 			]
+ 		},
++		"GetInstantStateParams": {
++			"type": "object",
++			"properties": {
++				"refresh": {
++					"type": "boolean"
++				}
++			}
++		},
++		"SwitchInstantToMainParams": {
++			"type": "object",
++			"properties": {
++				"provider": {
++					"type": "string"
++				},
++				"modelId": {
++					"type": "string"
++				}
++			},
++			"required": [
++				"provider",
++				"modelId"
++			]
++		},
+ 		"SetFastModeParams": {
+ 			"type": "object",
+ 			"properties": {
+diff --git a/packages/coding-agent/src/modes/rpc/wire/state.ts b/packages/coding-agent/src/modes/rpc/wire/state.ts
+index 951a620..3ebb199 100644
+--- a/packages/coding-agent/src/modes/rpc/wire/state.ts
++++ b/packages/coding-agent/src/modes/rpc/wire/state.ts
+@@ -101,6 +101,12 @@ export const stateDefs = {
+ 		"UsageLimitLowPriority | UsageLimitWrapUp",
+ 		"Provider-neutral state of an account past its usage limit, discriminated by `stage`.",
+ 	),
++	InstantTarget: { provider: "string", modelId: "string" },
++	InstantState: {
++		status: "'available' | 'exhausted' | 'recharge_required' | 'suspended' | 'budget_paused' | 'unknown'",
++		"nextRefreshAt?": "number",
++		"mainAgent?": "InstantTarget",
++	},
+ 	SessionState: {
+ 		"model?": "ModelInfo",
+ 		"thinkingLevel?": "ThinkingLevel",
+@@ -232,8 +238,10 @@ export const stateDefs = {
+ 		},
+ 		"A role a model holds, as picker rows chip it.",
+ 	),
++	InstantModelPickerCapability: { instant: "boolean" },
+ 	ModelPickerRow: doc(
+ 		{
++			"capabilities?": "InstantModelPickerCapability",
+ 			provider: "string",
+ 			id: "string",
+ 			name: "string",
+diff --git a/packages/coding-agent/src/modes/view-model/overlays/model-browser.ts b/packages/coding-agent/src/modes/view-model/overlays/model-browser.ts
+index 7120239..d09924f 100644
+--- a/packages/coding-agent/src/modes/view-model/overlays/model-browser.ts
++++ b/packages/coding-agent/src/modes/view-model/overlays/model-browser.ts
+@@ -512,6 +512,10 @@ function modelItemComparator(
+ 		});
+ 	}
+ 	return (a, b) => {
++		if (!skipRoleRank) {
++			const instantFirst = Number(b.model.capabilities?.instant === true) - Number(a.model.capabilities?.instant === true);
++			if (instantFirst !== 0) return instantFirst;
++		}
+ 		const ka = keys.get(a)!;
+ 		const kb = keys.get(b)!;
+ 		if (!skipRoleRank) {
+diff --git a/packages/coding-agent/src/sdk.ts b/packages/coding-agent/src/sdk.ts
+index a6312d6..2e9429f 100644
+--- a/packages/coding-agent/src/sdk.ts
++++ b/packages/coding-agent/src/sdk.ts
+@@ -210,6 +210,7 @@ import {
+ 	type PlanYolo,
+ 	type Prewalk,
+ } from "./session/agent-session";
++import { INSTANT_SELECTOR, instantHeaders, instantHost, isInstant } from "./session/instant";
+ import type { AgentSessionDisposeOptions } from "./session/agent-session-types";
+ import { isLegacyImageDescription } from "./session/queued-messages";
+ import type { AdvisorToolFactory } from "./session/session-advisors";
+@@ -303,6 +304,7 @@ import { AgentOutputManager } from "./task/output-manager";
+ import { wrapStreamFnWithProviderConcurrency } from "./task/provider-concurrency";
+ import { sessionDelegationBias } from "./task/prompt-policy";
+ import { isScoutSpawnable } from "./task/spawn-policy";
++import { assertSubagentModel, isInstantModel, isSubagentToolName } from "./task/cgs-instant-policy";
+ import { isMainThread } from "./thread/identity";
+ import type { StructuredSubagentSchemaMode } from "./task/task-details";
+ import {
+@@ -2202,6 +2204,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 	// Agent identity and rule/custom-tool discovery depend only on options/cwd/agentDir;
+ 	// kick off their filesystem scans in parallel with the other independent discoveries.
+ 	const isSubagentSession = (options.taskDepth ?? 0) > 0 || Boolean(options.parentTaskPrefix);
++	const assertDispatchModel = (model: Model): void => {
++		if (isSubagentSession) assertSubagentModel(model);
++		options.assertDispatchModel?.(model);
++	};
+ 	const agentKind: AgentKind = isSubagentSession ? SUB_AGENT_RULE_NAME : MAIN_AGENT_RULE_NAME;
+ 	// Visuals (Mermaid, SVG figures, table charts) are drawn only in the top-level TUI transcript.
+ 	const tuiTranscript = options.tuiTranscript === true && !isSubagentSession;
+@@ -2795,7 +2801,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 			// unrelated global ref. With no lifecycle, explicit cancellation falls back to
+ 			// dispose + unregister on the session's own registry.
+ 			agentLifecycle: options.agentRegistry ? undefined : () => AgentLifecycleManager.global(),
+-			getSessionSpawns: () => options.spawns ?? "*",
++			getSessionSpawns: () => (isInstantModel(agent?.state.model ?? model) ? "" : (options.spawns ?? "*")),
+ 			getSessionAgents: () => session?.getSessionAgents() ?? [],
+ 			advertisedSessionAgents: () => session?.getAdvertisedSessionAgents() ?? [],
+ 			advertisedPerCallModel: () => session?.getAdvertisedPerCallModel(),
+@@ -3352,9 +3358,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 		// downstream fallback filling `model`). Reclaim it here so resume
+ 		// honors the last active role in either case.
+ 		const sessionRetryLimit = restoredSessionModelIndex >= 0 ? restoredSessionModelIndex : sessionModelStrings.length;
++		const savedInstant = sessionModelStrings[0]?.split(":", 1)[0] === INSTANT_SELECTOR;
+ 		if (!hasExplicitModel && sessionRetryLimit > 0) {
+ 			const restoreSessionModel = (): boolean => {
+ 				for (let i = 0; i < sessionRetryLimit; i++) {
++					if (savedInstant && i > 0) break;
+ 					const restored = resolveSessionModelSelector(modelRegistry, sessionModelStrings[i]);
+ 					if (restored) {
+ 						const restoredModel = restored.model;
+@@ -3396,6 +3404,24 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 				}
+ 			}
+ 		}
++		if (!hasExplicitModel && savedInstant && (restoredSessionModelIndex !== 0 || !isInstant(model))) {
++			throw new SessionModelRestoreError(INSTANT_SELECTOR);
++		}
++		const initialInstantChoice = !hasExistingSession && !hasExplicitModel && !isSubagentSession
++			? instantHost()?.initial(false)
++			: undefined;
++		if (initialInstantChoice === "new" || initialInstantChoice === "instant") {
++			const instant = modelRegistry.find("cgs-openai", "cgs-instant");
++			if (instant && isInstant(instant) && modelRegistry.hasConfiguredAuth(instant)) {
++				model = instant;
++				modelFallbackMessage = undefined;
++				initialRetryFallback = undefined;
++				adoptThinkingForModel(instant);
++				instantHost()?.choice(true);
++			} else if (initialInstantChoice === "instant") {
++				throw new SessionModelRestoreError(INSTANT_SELECTOR);
++			}
++		}
+ 		// Exhaust persisted candidates (including configured and extension discovery)
+ 		// before permitting a settings-default or first-available substitution.
+ 		if (
+@@ -4676,7 +4702,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 				eagerTasks: agentKind === "main" && cfgTaskEager.get(settings) !== "default",
+ 				eagerTasksAlways: agentKind === "main" && cfgTaskEager.get(settings) === "always",
+ 				taskBatch: cfgTaskBatch.get(settings),
+-				scoutAvailable: isScoutSpawnable(cfgTaskDisabledAgents.get(settings), options.spawns ?? "*"),
++				scoutAvailable: !isInstant(agent?.state.model ?? model) &&
++					isScoutSpawnable(cfgTaskDisabledAgents.get(settings), options.spawns ?? "*"),
+ 				delegationBias: sessionDelegationBias(toolSession),
+ 				taskIrcEnabled: !restrictToolNames && isIrcEnabled(settings, options.taskDepth ?? 0),
+ 				autoQaEnabled: !restrictToolNames && isAutoQaEnabled(settings),
+@@ -4793,6 +4820,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 			}
+ 		}
+ 		initialToolNames = presentationOrder(initialToolNames, builtInRegistryToolNames);
++		if (model && isSubagentSession) assertSubagentModel(model);
++		const initialBlockedSubagentTools = isInstantModel(model) ? initialToolNames.filter(isSubagentToolName) : [];
++		if (initialBlockedSubagentTools.length > 0) {
++			initialToolNames = initialToolNames.filter(name => !isSubagentToolName(name));
++		}
+ 
+ 		// Pre-register in the global agent registry BEFORE building the system prompt,
+ 		// so that subagents launched in the same parallel batch can see each other in
+@@ -5093,6 +5125,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 			return withCredentialRedaction(cfgSecretsEnabled.get(settings), () =>
+ 				settingsBoundStreamFn(streamModel, context, {
+ 					...streamOptions,
++					...(isInstant(streamModel) && session ? {
++						headers: instantHeaders(session.instantSegment, streamOptions?.headers),
++						reasoning: undefined,
++						disableReasoning: true,
++						fallbacks: undefined,
++					} : {}),
+ 					thinkingCapabilityDbPath: modelRegistry.modelsDbPath,
+ 				}),
+ 			);
+@@ -5120,7 +5158,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 				: new CacheWarmer({
+ 						stream: (model, context, streamOptions) => primaryStreamFn(model, context, streamOptions),
+ 						getPromptTokens: () => session.lastPromptTokens(),
+-						getMode: () => capCacheWarmingMode(cfgProvidersCacheWarming.get(settings), cacheWarmingCap),
++						getMode: () => isInstant(session?.model) ? "off" : capCacheWarmingMode(cfgProvidersCacheWarming.get(settings), cacheWarmingCap),
+ 						decide: event => extensionRunner.emitCacheWarmingDecision(event),
+ 						bridge: {
+ 							strategy: () => cfgProvidersCacheWarmingStrategy.get(settings),
+@@ -5183,7 +5221,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 			getApiKey: effectiveGetApiKey,
+ 			streamFn: (streamModel, context, streamOptions) => {
+ 				mainRequestProvider = undefined;
+-				options.assertDispatchModel?.(streamModel);
++				assertDispatchModel(streamModel);
+ 				// The loop checks the cap before each request, but a side request can finish
+ 				// in between: refuse here, as this run's refusal, before announcing a dispatch.
+ 				const refusal = currentCostGate()?.check();
+@@ -5543,7 +5581,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 			agent,
+ 			thinkingLevel: autoThinking ? AUTO_THINKING : effectiveThinkingLevel,
+ 			thinkingLevelCeiling: options.thinkingLevelCeiling,
+-			assertDispatchModel: options.assertDispatchModel,
++			assertDispatchModel,
+ 			disableModelFallback: options.disableModelFallback,
+ 			initialRetryFallback,
+ 			deferRetryFallbackValidation: options.deferRetryFallbackValidation,
+@@ -5627,6 +5665,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 			presentationPinnedToolNames,
+ 			bindsMcpToEval,
+ 			evalBoundToolNames: initialEvalBoundToolNames,
++			initialBlockedSubagentTools,
+ 			setActiveToolNames: setSessionActiveToolNames,
+ 			ensureGoalRegistered,
+ 			reconcileSettingsGatedTools,
+diff --git a/packages/coding-agent/src/session/agent-session-events.ts b/packages/coding-agent/src/session/agent-session-events.ts
+index 8e215f3..413e0be 100644
+--- a/packages/coding-agent/src/session/agent-session-events.ts
++++ b/packages/coding-agent/src/session/agent-session-events.ts
+@@ -24,6 +24,7 @@ import type { CacheWarmingRefreshEnd, CacheWarmingRefreshStart } from "./cache-w
+  */
+ export type AgentSessionEvent =
+ 	| AgentEvent
++	| { type: "instant_quota_exhausted"; status: "exhausted"; nextRefreshAt?: number; mainAgent?: { provider: string; modelId: string } }
+ 	| {
+ 			type: "agent_pause";
+ 			/** Messages of the model loop that stopped, as its `agent_end` would carry them. */
+diff --git a/packages/coding-agent/src/session/agent-session-types.ts b/packages/coding-agent/src/session/agent-session-types.ts
+index cc1ccd7..62a4a4b 100644
+--- a/packages/coding-agent/src/session/agent-session-types.ts
++++ b/packages/coding-agent/src/session/agent-session-types.ts
+@@ -393,6 +393,7 @@ export interface AgentSessionConfig {
+ 	bindsMcpToEval?: () => boolean;
+ 	/** MCP tools of the initial slate presented as eval namespace methods. */
+ 	evalBoundToolNames?: Iterable<string>;
++	initialBlockedSubagentTools?: Iterable<string>;
+ 	/** Accessor for live MCP server instructions. */
+ 	getMcpServerInstructions?: () => Map<string, string> | undefined;
+ 	/** Installs a host-owned MCP instructions source; see {@link AgentSession.setMcpServerInstructionsSource}. */
+diff --git a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
+index 2488233..a7b4299 100644
+--- a/packages/coding-agent/src/session/agent-session.ts
++++ b/packages/coding-agent/src/session/agent-session.ts
+@@ -150,6 +150,7 @@ import {
+ 	sessionModelDiscoveryProviders,
+ 	withUpstreamPinOf,
+ } from "../config/model-resolver";
++import { InstantError, instantHeaders, instantHost, isInstant, type InstantState, type InstantTarget } from "./instant";
+ import { expandPromptTemplate, type PromptTemplate } from "../config/prompt-templates";
+ import { buildServiceTierByFamily, isServiceTierForFamily, serviceTierSettingToTier } from "../config/service-tier";
+ import { combine, type SettingsScope } from "../config/registry";
+@@ -2461,6 +2462,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 			sessionManager: this.sessionManager,
+ 			providerSessionState: this.#providerSessionState,
+ 			assertDispatchModel: config.assertDispatchModel,
++			isSubagent: config.agentKind === "sub",
+ 			model: () => this.model,
+ 			sessionId: () => this.sessionId,
+ 			promptGeneration: () => this.#promptGeneration,
+@@ -2519,7 +2521,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 			configuredThinkingLevel: () => this.configuredThinkingLevel(),
+ 			setThinkingLevel: level => this.#models.setThinkingLevel(level),
+ 			thinkingLevelCeiling: () => this.#models.thinkingLevelCeiling,
+-			modelFallbackDisabled: () => this.#disableModelFallback,
++			modelFallbackDisabled: () => this.#disableModelFallback || isInstant(this.model),
+ 			isDisposed: () => this.#isDisposed,
+ 			isStreaming: () => this.isStreaming,
+ 			isCompacting: () => this.isCompacting,
+@@ -2859,6 +2861,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 			getMcpServerInstructions: config.getMcpServerInstructions,
+ 			bindsMcpToEval: config.bindsMcpToEval,
+ 			evalBoundToolNames: config.evalBoundToolNames,
++			initialBlockedSubagentTools: config.initialBlockedSubagentTools,
+ 			toolCommands: config.toolCommands,
+ 			setActiveToolNames: config.setActiveToolNames,
+ 			baseSystemPrompt: this.agent.state.systemPrompt,
+@@ -3117,7 +3120,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 			model: () => this.model,
+ 			thinkingLevel: () => this.thinkingLevel,
+ 			isDisposed: () => this.#isDisposed,
+-			modelFallbackDisabled: () => this.#disableModelFallback,
++			modelFallbackDisabled: () => this.#disableModelFallback || isInstant(this.model),
+ 			isStreaming: () => this.isStreaming,
+ 			isSessionTransitioning: () => this.isSessionTransitioning,
+ 			waitForIdle: () => this.waitForIdle(),
+@@ -5372,6 +5375,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 			);
+ 			const msg = this.#lastAssistantMessage ?? fallbackAssistant;
+ 			this.#lastAssistantMessage = undefined;
++			if (isInstant(this.model) && msg?.errorCode === "instant_quota_exhausted") {
++				void this.#reportInstantExhaustion();
++				endLoop();
++				return;
++			}
+ 			if (!msg) {
+ 				this.#lastSuccessfulYieldToolCallId = undefined;
+ 				logger.debug("agent_end maintenance routing", {
+@@ -5385,6 +5393,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 			// A turn that ended on its own (not the interrupt's aborted message) closes the stopped run.
+ 			if (!isUserInterruptAbort(msg)) this.#turnSettledSinceUserInterrupt = true;
+ 			if (msg.stopReason !== "aborted" && msg.stopReason !== "error") this.#maybeRefreshTitleAfterPrompts();
++			if (isInstant(this.model) && msg.stopReason !== "error" && msg.stopReason !== "aborted") {
++				void this.waitForIdle().then(() => { if (isInstant(this.model)) this.#maybeStartTitle(); });
++			}
+ 
+ 			const yieldOnThisMessage = this.#assistantEndedWithSuccessfulYield(msg);
+ 			const successfulYieldMessage = yieldOnThisMessage
+@@ -8973,7 +8984,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 	}
+ 
+ 	#isScoutAvailable(): boolean {
+-		return this.#scoutAllowedBySpawnPolicy && !cfgTaskDisabledAgents.get(this.settings).includes("scout");
++		return !isInstant(this.model) && this.#scoutAllowedBySpawnPolicy && !cfgTaskDisabledAgents.get(this.settings).includes("scout");
+ 	}
+ 
+ 	async #buildPlanModeMessage(): Promise<CustomMessage | null> {
+@@ -9184,6 +9195,62 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 		return this.#admitSubmission(() => this.#prompt(text, options));
+ 	}
+ 
++	get instantSegment(): string {
++		const compaction = this.sessionManager.getBranch().findLast(entry => entry.type === "compaction");
++		return new Bun.CryptoHasher("sha256")
++			.update(JSON.stringify([this.sessionManager.getSessionId(), compaction?.id])).digest("hex");
++	}
++
++	async instantState(refresh = false, armForConfirmation = false): Promise<InstantState | null> {
++		if (!isInstant(this.model)) return null;
++		const sessionId = this.sessionManager.getSessionId();
++		const snapshot = await instantHost()?.snapshot(refresh);
++		if (!isInstant(this.model) || this.sessionManager.getSessionId() !== sessionId) return null;
++		const selector = instantHost()?.mainAgent();
++		const target = selector ? resolveSessionModelSelector(this.#modelRegistry, selector)?.model : undefined;
++		if (armForConfirmation) {
++			this.#instantExhaustedTarget = snapshot?.status === "exhausted" ? { sessionId, selector } : undefined;
++		}
++		return {
++			status: snapshot?.status ?? "unknown",
++			nextRefreshAt: snapshot?.nextRefreshAt,
++			mainAgent: target && !isInstant(target) && this.#modelRegistry.hasConfiguredAuth(target)
++				? { provider: target.provider, modelId: target.id } : undefined,
++		};
++	}
++
++	async switchInstantToMain(target: InstantTarget): Promise<InstantTarget> {
++		const sessionId = this.sessionManager.getSessionId();
++		const approved = this.#instantExhaustedTarget;
++		const state = await this.instantState(true);
++		const selector = instantHost()?.mainAgent();
++		const selected = selector ? resolveSessionModelSelector(this.#modelRegistry, selector) : undefined;
++		if (!approved || approved !== this.#instantExhaustedTarget || approved.sessionId !== sessionId || approved.selector !== selector ||
++			!selected || !state?.mainAgent || state.status !== "exhausted" ||
++			this.sessionManager.getSessionId() !== sessionId ||
++			state.mainAgent.provider !== target.provider || state.mainAgent.modelId !== target.modelId) {
++			throw new Error("The Instant quota or Main Agent changed. Check its current state before confirming again.");
++		}
++		const switched = await this.#models.setModelTemporary(selected.model, selected.thinkingLevel, undefined, "explicit",
++			() => (isInstant(this.model) || routedModelsAreEqual(this.model, selected.model)) &&
++				this.#instantExhaustedTarget === approved && this.sessionManager.getSessionId() === sessionId &&
++				instantHost()?.mainAgent() === selector);
++		if (!switched) throw new Error("The session or Main Agent changed before switching.");
++		this.#instantExhaustedTarget = undefined;
++		return target;
++	}
++
++	#instantExhaustedTarget: { sessionId: string; selector?: string } | undefined;
++	async #reportInstantExhaustion(snapshot?: InstantState): Promise<void> {
++		const sessionId = this.sessionManager.getSessionId();
++		const state = snapshot ?? await this.instantState(true);
++		if (this.sessionManager.getSessionId() !== sessionId || !isInstant(this.model)) return;
++		this.#instantExhaustedTarget = { sessionId, selector: instantHost()?.mainAgent() };
++		const exhausted = { ...state, status: "exhausted" } as const;
++		this.#emit({ type: "instant_quota_exhausted", ...exhausted });
++		void instantHost()?.exhausted(sessionId, exhausted, target => this.switchInstantToMain(target));
++	}
++
+ 	/**
+ 	 * Resume the agent for the operator's `.`/`c` continue shortcut. A running turn
+ 	 * is interrupted first, as Esc would, so the continuation starts from the
+@@ -9372,7 +9439,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 
+ 		// Expand file-based prompt templates if requested
+ 		const templated = expandPromptTemplates ? expandPromptTemplate(text, [...this.#promptTemplates]) : text;
+-		const expandedText = options?.synthetic ? templated : this.#modelMentions.expandMentions(templated);
++		const expandedText = options?.synthetic ? templated : this.#expandModelMentions(templated);
+ 
+ 		// Magic keywords (see modes/magic-keywords.ts): append hidden system notices after the
+ 		// user's message that steer this turn. User-authored prompts only — synthetic /
+@@ -9432,6 +9499,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 		// Skip eager preludes when the user has already queued a directive
+ 		const hasPendingUserDirective = this.#toolChoiceQueue.inspect().includes("user-force");
+ 		const activeModel = this.agent.state.model;
++		if (isInstant(activeModel)) {
++			const instant = await this.instantState(true);
++			if (instant?.status === "exhausted") {
++				void this.#reportInstantExhaustion(instant);
++				const refresh = instant.nextRefreshAt ? new Date(instant.nextRefreshAt * 1000).toLocaleString() : "unknown";
++				throw new InstantError("instant_quota_exhausted", "Instant free quota exhausted. Next refresh: " + refresh + ". Wait for refresh or explicitly select another model.");
++			}
++			if (instant?.status === "recharge_required") throw new InstantError("instant_recharge_required", "A recharge is required to use Instant.");
++			if (instant?.status === "suspended" || instant?.status === "budget_paused") {
++				throw new InstantError(`instant_${instant.status}`, "Instant is temporarily unavailable.");
++			}
++		}
+ 		const externalThinkingToolChoice =
+ 			!options?.synthetic &&
+ 			!hasPendingUserDirective &&
+@@ -10535,7 +10614,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 		attribution: MessageAttribution = "user",
+ 	): { text: string; prependMessages: CustomMessage[] } {
+ 		if (attribution !== "user") return { text, prependMessages: [] };
+-		const expandedText = this.#modelMentions.expandMentions(text);
++		const expandedText = this.#expandModelMentions(text);
+ 		const sessionAgentNotice = this.#takeQueuedSessionAgentNotice(expandedText, mode);
+ 		return { text: expandedText, prependMessages: sessionAgentNotice ? [sessionAgentNotice] : [] };
+ 	}
+@@ -12091,7 +12170,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 		body: string,
+ 	): BuiltSkillPromptMessage {
+ 		return renderSkillPromptMessage(skill, input, body, "user", {
+-			expandUserArgs: args => this.#modelMentions.expandMentions(args),
++			expandUserArgs: args => this.#expandModelMentions(args),
+ 		});
+ 	}
+ 
+@@ -12128,7 +12207,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 
+ 	/** Session-local general-purpose agents pinned to user-tagged models. */
+ 	getSessionAgents(): AgentDefinition[] {
+-		return this.#modelMentions.sessionAgents();
++		return isInstant(this.model) ? [] : this.#modelMentions.sessionAgents();
++	}
++
++	#expandModelMentions(text: string): string {
++		return isInstant(this.model) ? text : this.#modelMentions.expandMentions(text);
+ 	}
+ 
+ 	/** Registered model pseudonyms on the active branch. */
+@@ -12138,7 +12221,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 
+ 	/** Resolve a `provider/id[:level]` mention within the session picker's scope. */
+ 	resolveModelMention(selector: string): ResolvedModelMention | undefined {
+-		return this.#modelMentions.resolve(selector);
++		return isInstant(this.model) ? undefined : this.#modelMentions.resolve(selector);
+ 	}
+ 
+ 	getTodoPhases(): TodoPhase[] {
+@@ -12363,9 +12446,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 		const sessionId = this.sessionManager.getSessionId();
+ 		if (!input?.replied || input.tried || input.sessionId !== sessionId || this.sessionName) return false;
+ 		if (this.#titleGenerationInFlightFor === sessionId) return false;
++		if (isInstant(this.model) && (this.isStreaming || this.isCompacting)) return false;
+ 		input.tried = true;
+ 		this.#deferredTitle = { sessionId, declined: false, replied: false, words: 0 };
+-		if (this.#cardsAutoTitles() && this.model !== undefined) this.#forkTitle(input);
++		if (this.#cardsAutoTitles() && this.model !== undefined && !isInstant(this.model)) this.#forkTitle(input);
+ 		else this.#titleWithTitleModel(input);
+ 		return true;
+ 	}
+@@ -12584,6 +12668,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 	): Promise<string | null> {
+ 		const parentSessionId = this.sessionId;
+ 		const sessionGeneration = this.#sessionGeneration;
++		const model = this.model;
++		if (isInstant(model) && (this.isStreaming || this.isCompacting)) return null;
+ 		const sessionId = this.#resolveTitleProviderSessionId(parentSessionId);
+ 		// Journal ownership follows the session manager, not the provider-side id
+ 		// titles request under (`sessionId` above is an isolated side identity).
+@@ -12604,7 +12690,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 				this.#modelRegistry,
+ 				this.settings,
+ 				sessionId,
+-				this.model,
++				model,
+ 				provider => buildSessionMetadata(sessionId, provider, this.#modelRegistry.authStorage),
+ 				customSystemPrompt ?? this.#titleSystemPrompt,
+ 				titleSignal,
+@@ -12614,6 +12700,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 					this.#reportTitleUsage(usageOwner, "title", message, prompt);
+ 				},
+ 				language,
++				isInstant(model) ? instantHeaders(this.instantSegment) : undefined,
+ 			),
+ 		);
+ 		if (await this.#sessionGenerationChanged(sessionGeneration)) return null;
+@@ -13300,7 +13387,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 			persist?: boolean;
+ 		},
+ 	): Promise<{ switched: boolean }> {
+-		return this.#models.setModel(model, role, options);
++		const result = await this.#models.setModel(model, role, options);
++		if (result.switched && role === "default" && options?.persist && this.#agentKind !== "sub") {
++			instantHost()?.choice(isInstant(model));
++		}
++		return result;
+ 	}
+ 
+ 	/** Selects a model for this session without updating persisted model settings. */
+@@ -13975,6 +14066,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 	async #setModelWithProviderSessionReset(model: Model): Promise<void> {
+ 		const currentModel = this.model;
+ 		const isChanging = !routedModelsAreEqual(currentModel, model);
++		if (isChanging && (isInstant(currentModel) || isInstant(model))) {
++			this.#titleGenerationAbortController.abort();
++			this.#titleGenerationAbortController = new AbortController();
++		}
+ 		if (currentModel) {
+ 			this.#closeProviderSessionsForModelSwitch(currentModel, model);
+ 			if (isChanging) {
+@@ -14441,6 +14536,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 	 * rather than missing context.
+ 	 */
+ 	async runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
++		if (isInstant(this.model) && (this.isStreaming || this.isCompacting)) throw new Error("Instant is busy; try again after the current request.");
+ 		const model = this.model;
+ 		if (!model) {
+ 			throw new Error("No active model on session");
+diff --git a/packages/coding-agent/src/session/model-controls.ts b/packages/coding-agent/src/session/model-controls.ts
+index 72e3e86..4193f7b 100644
+--- a/packages/coding-agent/src/session/model-controls.ts
++++ b/packages/coding-agent/src/session/model-controls.ts
+@@ -32,6 +32,7 @@ import {
+ } from "../config/model-resolver";
+ import { buildServiceTierByFamily } from "../config/service-tier";
+ import type { Settings } from "../config/settings";
++import { assertSubagentModel, isInstantModel } from "../task/cgs-instant-policy";
+ import { containsMagicKeyword } from "./magic-keywords";
+ import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
+ import type { MagicKeywordId } from "../modes/magic-keywords";
+@@ -152,6 +153,7 @@ export interface ModelControlsHost {
+ 	sessionManager: SessionManager;
+ 	providerSessionState: Map<string, ProviderSessionState>;
+ 	assertDispatchModel?: (model: Model) => void;
++	isSubagent?: boolean;
+ 	model(): Model | undefined;
+ 	sessionId(): string;
+ 	promptGeneration(): number;
+@@ -242,8 +244,10 @@ export class ModelControls {
+ 	/** Models explicitly scoped to the session's cycle command, minus currently disabled providers. */
+ 	get scopedModels(): ReadonlyArray<{ model: Model; thinkingLevel?: ThinkingLevel }> {
+ 		const disabledProviders = cfgDisabledProviders.get(this.#host.settings);
+-		if (disabledProviders.length === 0) return this.#scopedModels;
+-		return this.#scopedModels.filter(scoped => !disabledProviders.includes(scoped.model.provider));
++		if (disabledProviders.length === 0 && !this.#host.isSubagent) return this.#scopedModels;
++		return this.#scopedModels.filter(
++			scoped => !disabledProviders.includes(scoped.model.provider) && (!this.#host.isSubagent || !isInstantModel(scoped.model)),
++		);
+ 	}
+ 
+ 	/**
+@@ -292,12 +296,11 @@ export class ModelControls {
+ 		this.#serviceTierByFamily = tiers;
+ 	}
+ 	resolveRoleModel(role: string): Model | undefined {
+-		return resolveRoleModelFull(this.#host.settings, role, this.#host.modelRegistry.getAvailable(), this.#model)
+-			.model;
++		return this.resolveRoleModelWithThinking(role).model;
+ 	}
+ 
+ 	resolveRoleModelWithThinking(role: string): ResolvedModelRoleValue {
+-		return resolveRoleModelFull(this.#host.settings, role, this.#host.modelRegistry.getAvailable(), this.#model);
++		return resolveRoleModelFull(this.#host.settings, role, this.#availableModels(), this.#model);
+ 	}
+ 
+ 	async setModel(
+@@ -309,12 +312,14 @@ export class ModelControls {
+ 			persist?: boolean;
+ 		},
+ 	): Promise<{ switched: boolean }> {
++		if (this.#host.isSubagent) assertSubagentModel(model);
+ 		const previousEditMode = this.#host.resolveActiveEditMode();
+ 		if (!this.#host.modelRegistry.hasConfiguredAuth(model)) {
+ 			throw new Error(`No API key for ${model.provider}/${model.id}`);
+ 		}
+ 
+ 		const targetModel = await this.#host.modelRegistry.refreshSelectedModelMetadata(model);
++		if (this.#host.isSubagent) assertSubagentModel(targetModel);
+ 
+ 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(targetModel));
+ 		this.#host.clearActiveRetryFallback();
+@@ -354,6 +359,7 @@ export class ModelControls {
+ 		selection: "explicit" | "automatic" = "explicit",
+ 		isCurrent?: () => boolean,
+ 	): Promise<boolean> {
++		if (this.#host.isSubagent) assertSubagentModel(model);
+ 		const previousEditMode = this.#host.resolveActiveEditMode();
+ 		if (!this.#host.modelRegistry.hasConfiguredAuth(model)) {
+ 			throw new Error(`No API key for ${model.provider}/${model.id}`);
+@@ -364,6 +370,7 @@ export class ModelControls {
+ 			? model
+ 			: await this.#host.modelRegistry.refreshSelectedModelMetadata(model);
+ 		if (isCurrent?.() === false) return false;
++		if (this.#host.isSubagent) assertSubagentModel(targetModel);
+ 
+ 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(targetModel));
+ 		this.#host.clearActiveRetryFallback();
+@@ -415,6 +422,7 @@ export class ModelControls {
+ 		for (const pattern of change.patterns) {
+ 			const selection = resolveModelOverride([pattern], lookup, settings);
+ 			if (!selection.model) continue;
++			if (this.#host.isSubagent) assertSubagentModel(selection.model);
+ 			try {
+ 				assertDispatchModel?.(selection.model);
+ 			} catch (error) {
+@@ -457,7 +465,7 @@ export class ModelControls {
+ 	 * still guard on `models.length`).
+ 	 */
+ 	getRoleModelCycle(roleOrder: readonly string[]): RoleModelCycle | undefined {
+-		const availableModels = this.#host.modelRegistry.getAvailable();
++		const availableModels = this.#availableModels();
+ 		if (availableModels.length === 0 || !this.#model) return undefined;
+ 		return resolveRoleModelCycle(
+ 			this.#host.settings,
+@@ -550,7 +558,7 @@ export class ModelControls {
+ 
+ 	async #cycleAvailableModel(direction: "forward" | "backward"): Promise<ModelCycleResult | undefined> {
+ 		const previousEditMode = this.#host.resolveActiveEditMode();
+-		const availableModels = this.#host.modelRegistry.getAvailable();
++		const availableModels = this.#availableModels();
+ 		if (availableModels.length <= 1) return undefined;
+ 
+ 		const currentModel = this.#model;
+@@ -584,12 +592,17 @@ export class ModelControls {
+ 	 * See {@link filterAvailableModelsByEnabledPatterns} for supported pattern forms and limitations.
+ 	 */
+ 	getAvailableModels(roleLookup?: ModelRoleLookup): Model[] {
+-		const all = this.#host.modelRegistry.getAvailable();
++		const all = this.#availableModels();
+ 		const patterns = cfgEnabledModels.get(this.#host.settings);
+ 		if (!patterns || patterns.length === 0) return all;
+ 		return filterAvailableModelsByEnabledPatterns(all, patterns, this.#host.settings, roleLookup);
+ 	}
+ 
++	#availableModels(): Model[] {
++		const all = this.#host.modelRegistry.getAvailable();
++		return this.#host.isSubagent ? all.filter(model => !isInstantModel(model)) : all;
++	}
++
+ 	// =========================================================================
+ 	// Thinking Level Management
+ 	// =========================================================================
+@@ -606,6 +619,7 @@ export class ModelControls {
+ 	 * user turn. Later classifications persist only changed concrete resolutions.
+ 	 */
+ 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist: boolean = false): void {
++		if (isInstantModel(this.#model)) return;
+ 		if (level === AUTO_THINKING) {
+ 			const provisional = clampThinkingLevelToCeiling(
+ 				this.#model,
+@@ -672,7 +686,7 @@ export class ModelControls {
+ 
+ 	/** All selectable effort selectors for the active model, in cycle order. */
+ 	getAvailableEffortSelectors(): ConfiguredThinkingLevel[] {
+-		if (!this.#model?.reasoning) return [];
++		if (!this.#model?.reasoning || isInstantModel(this.#model)) return [];
+ 		const efforts = this.getAvailableThinkingLevels();
+ 		const ceiling = this.#thinkingLevelCeiling;
+ 		const selectable =
+diff --git a/packages/coding-agent/src/session/model-mentions.ts b/packages/coding-agent/src/session/model-mentions.ts
+index 36e173b..0dd160b 100644
+--- a/packages/coding-agent/src/session/model-mentions.ts
++++ b/packages/coding-agent/src/session/model-mentions.ts
+@@ -5,6 +5,7 @@ import type { ModelRegistry } from "../config/model-registry";
+ import { formatModelString } from "../config/model-resolver";
+ import modelMentionDescription from "../prompts/agents/model-mention.md" with { type: "text" };
+ import { getBundledAgent } from "../task/agents";
++import { isInstantModel, isInstantSubagentSelector } from "../task/cgs-instant-policy";
+ import type { AgentDefinition } from "../task/types";
+ import {
+ 	MODEL_MENTION_RE,
+@@ -39,6 +40,7 @@ export function readModelMentions(entries: readonly SessionEntry[]): ModelMentio
+ 			typeof agent !== "string" ||
+ 			!/^m\d+$/.test(agent) ||
+ 			typeof selector !== "string" ||
++			isInstantSubagentSelector(selector) ||
+ 			typeof name !== "string" ||
+ 			(thinkingLevel !== undefined &&
+ 				(typeof thinkingLevel !== "string" ||
+@@ -108,12 +110,12 @@ export class ModelMentionRegistry {
+ 		const scoped = this.#host.scopedModels();
+ 		const models = scoped.length > 0 ? scoped : this.#host.modelRegistry.getAvailable();
+ 		const exact = models.find(model => formatModelString(model) === selector);
+-		if (exact) return { selector, name: modelMentionDisplayName(exact) };
++		if (exact) return isInstantModel(exact) ? undefined : { selector, name: modelMentionDisplayName(exact) };
+ 		const colon = selector.lastIndexOf(":");
+ 		if (colon <= 0) return undefined;
+ 		const base = selector.slice(0, colon);
+ 		const model = models.find(candidate => formatModelString(candidate) === base);
+-		if (!model) return undefined;
++		if (!model || isInstantModel(model)) return undefined;
+ 		const suffix = selector.slice(colon + 1);
+ 		if (suffix === AUTO_THINKING) return { selector: base, name: modelMentionDisplayName(model) };
+ 		const effort = parseEffort(suffix);
+diff --git a/packages/coding-agent/src/session/session-maintenance.ts b/packages/coding-agent/src/session/session-maintenance.ts
+index 261cd98..ddba918 100644
+--- a/packages/coding-agent/src/session/session-maintenance.ts
++++ b/packages/coding-agent/src/session/session-maintenance.ts
+@@ -144,6 +144,7 @@ import {
+ 	cfgSnapcompactShape,
+ } from "./context-settings";
+ import { resolveModelCompactionSettings } from "./model-compaction-threshold";
++import { isInstant } from "./instant";
+ import { cfgProvidersOpenaiCodexDaybreak, cfgRetry } from "./settings";
+ 
+ export type CompactionCheckResult = Readonly<{
+@@ -701,7 +702,37 @@ export class SessionMaintenance {
+ 
+ 	/** Compaction policy in force for the active model (its `compaction.modelThresholds` entry applied). */
+ 	get #compactionSettings(): CompactionSettings {
+-		return resolveModelCompactionSettings(this.#host.settings, this.#model);
++		const model = this.#model;
++		const settings = resolveModelCompactionSettings(this.#host.settings, model);
++		if (!isInstant(model) || !model) return settings;
++		const threshold = model.capabilities?.auto_compact_threshold;
++		return {
++			...settings,
++			enabled: true,
++			asyncEnabled: false,
++			midTurnEnabled: false,
++			experimentalContextManagement: false,
++			autoContinue: false,
++			methodOrder: sendsImageInputOnWire(model) ? ["snapcompact", "soft"] : ["soft"],
++			...(threshold === undefined ? {} : { thresholdPercent: threshold, thresholdTokens: 0 }),
++		};
++	}
++
++	#instantCompactionDue(includeIdle: boolean): boolean {
++		const model = this.#model;
++		const policy = model?.capabilities?.auto_compact;
++		if (!isInstant(model) || !policy) return false;
++		let tools = 0;
++		let lastActivity: number | undefined;
++		const branch = this.#host.sessionManager.getBranch();
++		for (let i = branch.length - 1; i >= 0; i--) {
++			const entry = branch[i];
++			if (entry.type === "compaction") break;
++			if (entry.type !== "message") continue;
++			if (entry.message.role === "toolResult" && ++tools >= policy.tool_use_threshold) return true;
++			lastActivity ??= Date.parse(entry.timestamp);
++		}
++		return includeIdle && lastActivity !== undefined && Date.now() - lastActivity >= policy.idle_seconds * 1000;
+ 	}
+ 
+ 	get #tokenizer() {
+@@ -1333,7 +1364,11 @@ export class SessionMaintenance {
+ 		onCommitted?: () => void,
+ 	): Promise<CompactionResult> {
+ 		const ownsCompactionController = retryController === undefined;
+-		const compactMode = options?.mode ? findCompactMode(options.mode) : undefined;
++		const instant = isInstant(this.#model);
++		if (instant && ownsCompactionController && this.#host.isStreaming()) {
++			throw new ManualCompactionNoOpError("Instant is busy; try again after the current request.");
++		}
++		const compactMode = !instant && options?.mode ? findCompactMode(options.mode) : undefined;
+ 		const background = compactMode?.background === true;
+ 		if (
+ 			(this.#compactionAbortController && this.#compactionAbortController !== retryController) ||
+@@ -2428,6 +2463,7 @@ export class SessionMaintenance {
+ 
+ 	/** Trigger idle compaction through the auto-compaction flow (with UI events). */
+ 	async runIdleCompaction(): Promise<void> {
++		if (isInstant(this.#model)) return;
+ 		if (this.#host.isStreaming() || this.isCompacting || this.isBackgroundCompacting || this.#idleCompactionCleanup) {
+ 			return;
+ 		}
+@@ -3125,7 +3161,7 @@ export class SessionMaintenance {
+ 		const contextTokens = this.#estimatePrePromptContextTokens(messages, contextWindow);
+ 		const pendingMidTurnDeadEnd = this.#midTurnDeadEndPendingPrePrompt;
+ 		this.#midTurnDeadEndPendingPrePrompt = undefined;
+-		if (!shouldCompact(contextTokens, contextWindow, compactionSettings)) {
++		if (!this.#instantCompactionDue(messages.some(message => message.role === "user")) && !shouldCompact(contextTokens, contextWindow, compactionSettings)) {
+ 			this.maybeStartSpeculativeCompaction(contextTokens, contextWindow);
+ 			return;
+ 		}
+@@ -3901,7 +3937,7 @@ export class SessionMaintenance {
+ 			storedContextTokens,
+ 		);
+ 		const thresholdTokens = resolveThresholdTokens(contextWindow, compactionSettings);
+-		const shouldThresholdCompact = shouldCompact(contextTokens, contextWindow, compactionSettings);
++		const shouldThresholdCompact = this.#instantCompactionDue(false) || shouldCompact(contextTokens, contextWindow, compactionSettings);
+ 		logger.debug("Auto-compaction threshold decision", {
+ 			phase: "post-agent-end",
+ 			goalModeEnabled: this.#goalModeState?.enabled === true,
+@@ -4038,6 +4074,8 @@ export class SessionMaintenance {
+ 		availableModels: Model[],
+ 		filter?: (model: Model) => boolean,
+ 	): Model[] {
++		const active = this.#model;
++		if (active && isInstant(active)) return !filter || filter(active) ? [active] : [];
+ 		// Shared catalog rows carry the registry's extended-window opt-ins; judge
+ 		// and compact with the window this session's settings select.
+ 		const registry = this.#host.modelRegistry;
+@@ -6389,7 +6427,9 @@ export class SessionMaintenance {
+ 									oneshotRetry: false,
+ 									// The default transport, wrapped so every provider attempt is journaled.
+ 									completeImpl: async (requestModel, requestContext, requestOptions) => {
+-										const message = await completeSimple(requestModel, requestContext, requestOptions);
++										const message = isInstant(requestModel)
++											? await (await this.#host.sideStreamFn(requestModel, requestContext, requestOptions)).result()
++											: await completeSimple(requestModel, requestContext, requestOptions);
+ 										journal?.(message);
+ 										return message;
+ 									},
+@@ -6441,6 +6481,7 @@ export class SessionMaintenance {
+ 							// transient/usage-limit arms, which a provider blob can trip on
+ 							// coincidence alone.
+ 							const shouldRetry =
++								!isInstant(candidate) &&
+ 								retrySettings.enabled &&
+ 								attempt < retrySettings.maxRetries &&
+ 								!AIError.is(id, AIError.Flag.ContextOverflow) &&
+diff --git a/packages/coding-agent/src/session/session-tools.ts b/packages/coding-agent/src/session/session-tools.ts
+index 0e06777..cd82c64 100644
+--- a/packages/coding-agent/src/session/session-tools.ts
++++ b/packages/coding-agent/src/session/session-tools.ts
+@@ -95,6 +95,7 @@ import {
+ } from "../tools/settings";
+ import type { LocalProtocolOptions } from "../internal-urls";
+ import { SPECIAL_TOOL_NAMES, specialToolApplies } from "../tools";
++import { INSTANT_SUBAGENT_DISABLED, isInstantModel, isSubagentToolName } from "../task/cgs-instant-policy";
+ 
+ /**
+  * Registered tools a mode may activate mid-session that `active` leaves out, for {@link Agent.setStandbyTools}:
+@@ -219,6 +220,7 @@ interface SessionToolsOptions {
+ 	bindsMcpToEval?: () => boolean;
+ 	/** Eval-bound names of the construction slate ({@link SessionTools.getEvalBoundToolNames}). */
+ 	evalBoundToolNames?: Iterable<string>;
++	initialBlockedSubagentTools?: Iterable<string>;
+ 	toolCommands?: ToolCommandState;
+ 	setActiveToolNames?: (names: Iterable<string>) => void;
+ 	baseSystemPrompt: string[];
+@@ -508,6 +510,7 @@ export class SessionTools {
+ 	#promptRosterHeld = false;
+ 	/** Full enabled set, including tools demoted from the model-visible surface. */
+ 	#enabledToolNames = new Set<string>();
++	#instantToolPolicy = false;
+ 	/** Enabled MCP tools presented only as eval namespace methods: neither top-level nor a tool command. */
+ 	#evalBoundNames = new Set<string>();
+ 	/** Enabled mountable tools presented top-level only because `bash`, the command transport, is not enabled. */
+@@ -641,6 +644,8 @@ export class SessionTools {
+ 			this.#evalBoundNames.add(name);
+ 			this.#enabledToolNames.add(name);
+ 		}
++		this.#instantToolPolicy = isInstantModel(host.model());
++		for (const name of options.initialBlockedSubagentTools ?? []) this.#enabledToolNames.add(name);
+ 		this.#promptSurface = this.#derivePromptSurface();
+ 		this.#basePromptRoutedToolCommandNames = this.#routedSummaryToolCommandNames();
+ 		this.#promptModelKey = this.#currentPromptModelKey();
+@@ -902,6 +907,11 @@ export class SessionTools {
+ 	}
+ 	/** Enabled top-level and tool command names. */
+ 	getEnabledToolNames(): string[] {
++		const names = this.#getSelectedToolNames();
++		return isInstantModel(this.#host.model()) ? names.filter(name => !isSubagentToolName(name)) : names;
++	}
++
++	#getSelectedToolNames(): string[] {
+ 		// Union live mounts so commands mounted out-of-band (plugins writing
+ 		// to toolCommands state directly) survive the next apply.
+ 		const mountedNames = this.#toolCommands?.mountedNames;
+@@ -1060,7 +1070,12 @@ export class SessionTools {
+ 
+ 	/** Names of every registered tool. */
+ 	getAllToolNames(): string[] {
+-		return Array.from(this.#toolRegistry.keys());
++		if (!isInstantModel(this.#host.model())) return Array.from(this.#toolRegistry.keys());
++		const names: string[] = [];
++		for (const name of this.#toolRegistry.keys()) {
++			if (!isSubagentToolName(name)) names.push(name);
++		}
++		return names;
+ 	}
+ 
+ 	/**
+@@ -1072,7 +1087,10 @@ export class SessionTools {
+ 	 * `sourceInfo.source` unchanged.
+ 	 */
+ 	getAllToolInfos(): ToolInfo[] {
+-		return Array.from(this.#toolRegistry, ([name, tool]) => {
++		const instant = isInstantModel(this.#host.model());
++		const infos: ToolInfo[] = [];
++		for (const [name, tool] of this.#toolRegistry) {
++			if (instant && isSubagentToolName(name)) continue;
+ 			const source = this.#builtInToolNames.has(name)
+ 				? "builtin"
+ 				: isMCPToolName(name)
+@@ -1094,8 +1112,9 @@ export class SessionTools {
+ 			if (typeof mcp.mcpServerName === "string") info.mcpServerName = mcp.mcpServerName;
+ 			if (typeof mcp.mcpToolName === "string") info.mcpToolName = mcp.mcpToolName;
+ 			if (typeof mcp.mcpReadOnlyHint === "boolean") info.mcpReadOnlyHint = mcp.mcpReadOnlyHint;
+-			return info;
+-		});
++			infos.push(info);
++		}
++		return infos;
+ 	}
+ 
+ 	#wrapRuntimeTool(tool: AgentTool): AgentTool {
+@@ -1107,6 +1126,7 @@ export class SessionTools {
+ 	/** Installs and activates the ephemeral vibe tool set. */
+ 	activateVibeTools(baseToolNames: string[]): Promise<void> {
+ 		return this.runToolRegistryMutation(async () => {
++			if (isInstantModel(this.#host.model())) throw new Error(INSTANT_SUBAGENT_DISABLED);
+ 			const createVibeTools = this.#createVibeTools;
+ 			if (!createVibeTools) {
+ 				throw new Error("Vibe tools are unavailable in this session.");
+@@ -1214,6 +1234,10 @@ export class SessionTools {
+ 	 * compares against the model the prompt describes.
+ 	 */
+ 	async syncAfterModelChange(previousEditMode: EditModeSetting, options?: { retryFallback?: boolean }): Promise<void> {
++		if (this.#instantToolPolicy !== isInstantModel(this.#host.model())) {
++			await this.applyActiveToolsByName(this.#getSelectedToolNames(), true);
++			return;
++		}
+ 		const currentEditMode = this.resolveActiveEditMode();
+ 		const templateChanged = this.#currentPromptTemplate() !== this.#promptTemplate;
+ 		if (options?.retryFallback) {
+@@ -1508,6 +1532,15 @@ export class SessionTools {
+ 		// Special tools are never selected: their presentation follows the command
+ 		// transport and whether each has something to act on.
+ 		toolNames = normalizeToolNames(toolNames).filter(name => !SPECIAL_TOOL_NAMES.has(name));
++		const instant = isInstantModel(this.#host.model());
++		// The suspended names never appear in the public roster. Retain their
++		// selection across Instant tool reconciles so a paid model restores it.
++		const blockedNames = instant
++			? [...this.#enabledToolNames, ...toolNames].filter(
++					name => isSubagentToolName(name) && this.#toolRegistry.has(name),
++				)
++			: [];
++		if (instant) toolNames = toolNames.filter(name => !isSubagentToolName(name));
+ 		// Goal mode may have been enabled after session creation, leaving the
+ 		// registry without `goal`. Register it before resolving the selection so
+ 		// `#enterGoalMode`'s `[...tools, "goal"]` request is honored instead of
+@@ -1567,7 +1600,7 @@ export class SessionTools {
+ 		const previousEnabledToolNames = this.#enabledToolNames;
+ 		const previousEvalBoundNames = this.#evalBoundNames;
+ 		const previousTransportDemotedNames = this.#transportDemotedNames;
+-		this.#enabledToolNames = new Set([...validToolNames, ...mountNames, ...evalBound]);
++		this.#enabledToolNames = new Set([...validToolNames, ...mountNames, ...evalBound, ...blockedNames]);
+ 		this.#evalBoundNames = evalBound;
+ 		this.#transportDemotedNames = transportDemotedNames;
+ 		this.#setMountedNames(mountNames);
+@@ -1657,6 +1690,7 @@ export class SessionTools {
+ 			this.#host.agent.setTools(tools);
+ 		}
+ 		this.#host.agent.setStandbyTools(standbyTools(this.#toolRegistry, validToolNames));
++		this.#instantToolPolicy = instant;
+ 		// The first primary model call can capture the prompt while the rebuild
+ 		// awaits; that prompt is bound from then on, so an implicit rebuild ends
+ 		// exactly as if it had frozen up front. Before that call, a resumed
+diff --git a/packages/coding-agent/src/session/turn-recovery.ts b/packages/coding-agent/src/session/turn-recovery.ts
+index c814ba3..a079eec 100644
+--- a/packages/coding-agent/src/session/turn-recovery.ts
++++ b/packages/coding-agent/src/session/turn-recovery.ts
+@@ -1677,6 +1677,7 @@ export class TurnRecovery {
+ 	 */
+ 	isRetryableError(message: AssistantMessage): boolean {
+ 		if (message.stopReason !== "error") return false;
++		if (this.#host.model()?.capabilities?.instant === true) return false;
+ 		if (this.#isUsagePreflightBlocked(message)) return false;
+ 		if (AIError.isResponsesRequestBodyReadTimeout(message)) return false;
+ 		const model = this.#host.model();
+diff --git a/packages/coding-agent/src/slash-commands/builtin-lifecycle.ts b/packages/coding-agent/src/slash-commands/builtin-lifecycle.ts
+index 890f326..3e9c7f1 100644
+--- a/packages/coding-agent/src/slash-commands/builtin-lifecycle.ts
++++ b/packages/coding-agent/src/slash-commands/builtin-lifecycle.ts
+@@ -9,6 +9,7 @@ import { continuesConversation } from "../modes/utils/conversation-position";
+ import type { FreshSessionResult } from "../session/agent-session";
+ import { COMPACT_MODES, findCompactMode, type ParsedCompactArgs, parseCompactArgs } from "../session/compact-modes";
+ import { isInterruptReason } from "../session/messages";
++import { isInstant } from "../session/instant";
+ import { resolveResumableSession, resolveResumeTarget } from "../session/session-listing";
+ import { toggleSessionPin, unpinSession } from "../session/session-pins";
+ import {
+@@ -42,7 +43,8 @@ async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandR
+ 	if ("error" in parsed) return usage(parsed.error, runtime);
+ 	let failed = false;
+ 	const run = async (): Promise<void> => {
+-		const before = runtime.session.getContextUsage?.()?.tokens;
++		const instant = isInstant(runtime.session.model);
++		const before = instant ? undefined : runtime.session.getContextUsage?.()?.tokens;
+ 		try {
+ 			const { mode, instructions } = parsed;
+ 			await runtime.session.compact(
+@@ -60,7 +62,7 @@ async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandR
+ 			await runtime.output(`Compaction failed: ${message}`);
+ 			return;
+ 		}
+-		const after = runtime.session.getContextUsage?.()?.tokens;
++		const after = instant ? undefined : runtime.session.getContextUsage?.()?.tokens;
+ 		await runtime.output(
+ 			before == null || after == null
+ 				? "Compaction complete."
+diff --git a/packages/coding-agent/src/task/agent-model-settings.ts b/packages/coding-agent/src/task/agent-model-settings.ts
+index e37829c..830739d 100644
+--- a/packages/coding-agent/src/task/agent-model-settings.ts
++++ b/packages/coding-agent/src/task/agent-model-settings.ts
+@@ -9,6 +9,7 @@
+  * to one role does not silently discard the rest.
+  */
+ import type { Settings } from "../config/settings";
++import { INSTANT_SUBAGENT_MODEL_ERROR, isInstantSubagentSelector } from "./cgs-instant-policy";
+ import { cfgTaskAgentModelOverrides } from "./settings";
+ 
+ export type AgentModelWriteScope = "session" | "default";
+@@ -32,6 +33,7 @@ export function writeAgentModelOverride(
+ 	scope: AgentModelWriteScope,
+ ): void {
+ 	const selection = normalized(value);
++	if (selection?.split(",").some(isInstantSubagentSelector)) throw new Error(INSTANT_SUBAGENT_MODEL_ERROR);
+ 	if (scope === "session") {
+ 		const active = cfgTaskAgentModelOverrides.get(settings);
+ 		const next: Record<string, string | string[]> = { ...active };
+diff --git a/packages/coding-agent/src/task/executor.ts b/packages/coding-agent/src/task/executor.ts
+index 41f324a..eeb37c0 100644
+--- a/packages/coding-agent/src/task/executor.ts
++++ b/packages/coding-agent/src/task/executor.ts
+@@ -109,6 +109,7 @@ import { type ConfiguredThinkingLevel } from "../utils/render-utils";
+ import type { ContextFileEntry, ToolSession } from "../tools";
+ import { resolveEvalBackends } from "../tools/eval-backends";
+ import { cfgToolsApprovalMode } from "../tools/settings";
++import { assertSubagentModel, INSTANT_SUBAGENT_MODEL_ERROR, isInstantModel, isInstantSubagentSelector } from "./cgs-instant-policy";
+ import { isIrcEnabled } from "../irc/messaging";
+ import { LIST_STATUS_ORDER } from "../irc/irc-types";
+ import { DEFAULT_PEER_ROSTER_LIMIT } from "../irc/irc-types";
+@@ -319,7 +320,7 @@ function resolveSubagentRetryFallbackCandidates(
+ 	const disabledProviders = new Set(cfgDisabledProviders.get(settings));
+ 	for (const pattern of modelPatterns) {
+ 		const resolved = resolveModelOverride([pattern], modelRegistry, settings);
+-		if (!resolved.model) continue;
++		if (!resolved.model || isInstantModel(resolved.model)) continue;
+ 		if (disabledProviders.has(resolved.model.provider)) continue;
+ 		const selector = resolved.explicitThinkingLevel
+ 			? formatModelSelectorValue(formatModelStringWithRouting(resolved.model), resolved.thinkingLevel)
+@@ -362,7 +363,8 @@ function resolveSubagentInheritedRetryFallbackChain(
+ 	const disabledProviders = new Set(cfgDisabledProviders.get(settings));
+ 	return fallbackChain.filter(entry => {
+ 		const resolved = resolveModelOverride([entry], modelRegistry, settings);
+-		return !resolved.model || !disabledProviders.has(resolved.model.provider);
++		return !isInstantSubagentSelector(entry) &&
++			(!resolved.model || (!isInstantModel(resolved.model) && !disabledProviders.has(resolved.model.provider)));
+ 	});
+ }
+ 
+@@ -4994,6 +4996,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+ 					null)
+ 				: undefined;
+ 			const configuredModelPatterns = resolveConfiguredModelPatterns(modelPatterns, settings);
++			for (const pattern of configuredModelPatterns) {
++				if (isInstantSubagentSelector(pattern)) throw new Error(INSTANT_SUBAGENT_MODEL_ERROR);
++				assertSubagentModel(resolveModelOverride([pattern], modelRegistry, settings).model);
++			}
+ 			const inheritedRetryFallbackChain =
+ 				configuredModelPatterns.length === 1
+ 					? resolveSubagentInheritedRetryFallbackChain(
+@@ -5021,6 +5027,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+ 			if (cfgOffline.get(settings) && !model) {
+ 				throw new Error("Offline mode: no subagent model is available on the active parent provider.");
+ 			}
++			assertSubagentModel(model);
+ 			if (options.perCallModelGrants && !model) {
+ 				throw new PerCallModelError(
+ 					`Requested exact model ${JSON.stringify(modelPatterns)} is unavailable. Use an exact provider/model[:level] selector; do not substitute another model.`,
+@@ -5191,6 +5198,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
+ 			if (prewalkPattern) {
+ 				await awaitAbortable(modelRegistry.awaitBackgroundRefresh());
+ 				const resolvedPrewalk = resolveModelOverride([prewalkPattern], modelRegistry, settings);
++				if (isInstantSubagentSelector(prewalkPattern)) throw new Error(INSTANT_SUBAGENT_MODEL_ERROR);
++				assertSubagentModel(resolvedPrewalk.model);
+ 				const target = resolvedPrewalk.model;
+ 				if (!target || !modelRegistry.hasConfiguredAuth(target)) {
+ 					logger.warn("Subagent prewalk target unavailable; skipping prewalk", {
+diff --git a/packages/coding-agent/src/task/model-approval.ts b/packages/coding-agent/src/task/model-approval.ts
+index 175eb50..d34fa6e 100644
+--- a/packages/coding-agent/src/task/model-approval.ts
++++ b/packages/coding-agent/src/task/model-approval.ts
+@@ -16,6 +16,7 @@
+  */
+ import type { Api, Model } from "@oh-my-pi/pi-ai";
+ import type { AgentSource } from "./task-details";
++import { INSTANT_SUBAGENT_MODEL_ERROR, isInstantModel, isInstantSubagentSelector } from "./cgs-instant-policy";
+ import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
+ import type { ModelRegistry } from "../config/model-registry";
+ import {
+@@ -84,6 +85,7 @@ function exactIdentity(entry: string, catalog: Model<Api>[]): string | undefined
+ 
+ /** A parent only grants a route that an exact selector can represent without discarding routing policy. */
+ export function parentModelGrantPattern(model: Model<Api>): string | undefined {
++	if (isInstantModel(model)) return undefined;
+ 	const selector = formatModelStringWithRouting(model);
+ 	const compat = model.compat;
+ 	if (!compat || typeof compat !== "object") return selector;
+@@ -208,7 +210,7 @@ function advertisedGrants(
+ 	const [operatorAllow, liveAllow] = allowlists;
+ 	let models: { chat: Model<Api>[]; catalog: Model<Api>[]; preferences: ModelMatchPreferences } | undefined;
+ 	const advertise = (pattern: string): string | undefined => {
+-		if (/[*?]/.test(pattern)) return undefined;
++		if (isInstantSubagentSelector(pattern) || /[*?]/.test(pattern)) return undefined;
+ 		if (pattern.includes("/")) {
+ 			const base = splitThinkingSuffix(pattern, -1, MAX_THINKING_SUFFIX_OPTIONS).base;
+ 			return allowlistsAdmitIdentity(allowlists, base) || allowlistsAdmitIdentity(allowlists, pattern)
+@@ -222,7 +224,7 @@ function advertisedGrants(
+ 			preferences: getModelMatchPreferences(authority),
+ 		};
+ 		const resolved = resolveGrantPattern(pattern, models.chat, models.catalog, models.preferences);
+-		if (!resolved.model) return undefined;
++		if (!resolved.model || isInstantModel(resolved.model)) return undefined;
+ 		const identity = formatModelStringWithRouting(resolved.model);
+ 		if (!allowlistsAdmitIdentity(allowlists, identity)) return undefined;
+ 		return resolved.explicitThinkingLevel && resolved.thinkingLevel
+@@ -239,7 +241,7 @@ function advertisedGrants(
+ 		catalog: models?.catalog,
+ 		roles,
+ 		allowlist: [...new Set((operatorAllow.length > 0 ? operatorAllow : liveAllow).map(entry => entry.trim()))].filter(
+-			entry => allowlistsAdmitIdentity(allowlists, entry),
++			entry => !isInstantSubagentSelector(entry) && allowlistsAdmitIdentity(allowlists, entry),
+ 		),
+ 		allowlists,
+ 	};
+@@ -324,6 +326,7 @@ export function assertPerCallModelApproved(
+ 	grants: PerCallModelGrants,
+ 	registry: ApprovalRegistry,
+ ): void {
++	if (isInstantModel(model)) throw new PerCallModelError(INSTANT_SUBAGENT_MODEL_ERROR);
+ 	const target = formatModelStringWithRouting(model);
+ 	let cache = decisionCache.get(grants);
+ 	if (!cache || !isCurrent(cache, grants.settings, registry)) {
+diff --git a/packages/coding-agent/src/task/spawn-policy.ts b/packages/coding-agent/src/task/spawn-policy.ts
+index e62b005..f047660 100644
+--- a/packages/coding-agent/src/task/spawn-policy.ts
++++ b/packages/coding-agent/src/task/spawn-policy.ts
+@@ -1,5 +1,6 @@
+ import { $env } from "@oh-my-pi/pi-utils";
+ import type { ToolSession } from "../tools";
++import { INSTANT_SUBAGENT_DISABLED, isInstantModel } from "./cgs-instant-policy";
+ import { cfgTaskMaxRecursionDepth } from "./settings";
+ import { canSpawnAtDepth } from "./types";
+ 
+@@ -64,10 +65,11 @@ export function resolveSpawnPolicy(parentSpawns: string | boolean | null | undef
+ 
+ /** Why a session cannot use an agent kind under its depth, recursion, and spawn policy. */
+ export function spawnDenial(
+-	session: Pick<ToolSession, "settings" | "taskDepth" | "getSessionSpawns">,
++	session: Pick<ToolSession, "settings" | "taskDepth" | "getSessionSpawns" | "getActiveModel">,
+ 	agent: string,
+ 	blockedAgent = $env.PI_BLOCKED_AGENT,
+ ): string | undefined {
++	if (isInstantModel(session.getActiveModel?.())) return INSTANT_SUBAGENT_DISABLED;
+ 	const depth = session.taskDepth ?? 0;
+ 	const maxDepth = cfgTaskMaxRecursionDepth.get(session.settings);
+ 	if (!canSpawnAtDepth(maxDepth, depth)) {
+diff --git a/packages/coding-agent/src/task/structured-subagent.ts b/packages/coding-agent/src/task/structured-subagent.ts
+index daea3a3..7fb35ef 100644
+--- a/packages/coding-agent/src/task/structured-subagent.ts
++++ b/packages/coding-agent/src/task/structured-subagent.ts
+@@ -62,6 +62,7 @@ import { generateTaskName, sanitizeAgentId } from "./name-generator";
+ import { AgentOutputManager } from "./output-manager";
+ import { ovnfsWorkspace } from "./ovnfs";
+ import { resolveSpawnPolicy, spawnDenial } from "./spawn-policy";
++import { INSTANT_SUBAGENT_MODEL_ERROR, isInstantSubagentSelector } from "./cgs-instant-policy";
+ import type { AgentDefinition } from "./types";
+ import type {
+ 	AgentProgress,
+@@ -378,6 +379,7 @@ export function invalidModelSelectorReason(
+ 	if (normalizeModelSelector(model) === undefined) return undefined;
+ 	const disabled = perCallModelDisabledReason(gate.settings, gate.invocationKind);
+ 	if (disabled) return disabled;
++	if (typeof model === "string" && isInstantSubagentSelector(model)) return INSTANT_SUBAGENT_MODEL_ERROR;
+ 	if (
+ 		typeof model !== "string" ||
+ 		!/^[^\s/@,*?[\]{}]+\/[^\s,*?{}]+$/.test(model.trim()) ||
+@@ -596,6 +598,9 @@ export async function resolveEffectiveSubagentPolicy(
+ 	const { patterns: modelOverride, role: modelRole } = perCallModelGrants
+ 		? { patterns: [(perCallSelector as string).trim()], role: undefined }
+ 		: resolveAgentModelSelection(modelResolution);
++	if (modelOverride.some(isInstantSubagentSelector)) {
++		throw new StructuredSubagentError("preflight", INSTANT_SUBAGENT_MODEL_ERROR);
++	}
+ 	const isolationEnabled = cfgTaskIsolationEnabled.get(request.session.settings);
+ 	const isIsolated = request.isolation?.requested === true;
+ 	if (isIsolated && !isolationEnabled) {
+@@ -667,6 +672,9 @@ async function applySpawnHook(
+ 	if (spawnResult?.model === undefined) return policy;
+ 	const replacement = resolveConfiguredModelPatterns(spawnResult.model, request.session.settings);
+ 	if (replacement.length === 0) return policy;
++	if (replacement.some(isInstantSubagentSelector)) {
++		throw new StructuredSubagentError("preflight", INSTANT_SUBAGENT_MODEL_ERROR);
++	}
+ 	return { ...policy, modelOverride: replacement, modelRoute: spawnResult.note };
+ }
+ 
+diff --git a/packages/coding-agent/src/tools/approval.ts b/packages/coding-agent/src/tools/approval.ts
+index 4477b70..d24d217 100644
+--- a/packages/coding-agent/src/tools/approval.ts
++++ b/packages/coding-agent/src/tools/approval.ts
+@@ -106,7 +106,7 @@ export function resolveApprovalFromContext(context?: ApprovalContextSource | nul
+ 	}
+ 	const configured: unknown = cfgToolsApprovalMode.get(settings);
+ 	return {
+-		approvalMode: isApprovalMode(configured) ? configured : "safeguard",
++		approvalMode: isApprovalMode(configured) ? configured : "always-ask",
+ 		userPolicies: asPolicyMap(cfgToolsApproval.get(settings)),
+ 	};
+ }
+diff --git a/packages/coding-agent/src/tools/eval.ts b/packages/coding-agent/src/tools/eval.ts
+index 0d82ef8..2c8f798 100644
+--- a/packages/coding-agent/src/tools/eval.ts
++++ b/packages/coding-agent/src/tools/eval.ts
+@@ -33,6 +33,7 @@ import evalDescription from "../prompts/tools/eval.md" with { type: "text" };
+ import { type EvalToolDescriptionOptions, evalTemplateContext, getEvalDocTopics } from "./eval-doc-topics";
+ import { DEFAULT_MAX_BYTES, findColumnCapped, OutputSink, type OutputSummary, TailBuffer } from "./streaming-output";
+ import { sessionDelegationBias } from "../task/prompt-policy";
++import { isInstantModel } from "../task/cgs-instant-policy";
+ import { canSpawnAtDepth } from "../task/types";
+ import { webpExclusionForModel } from "../utils/image-input";
+ import { formatDimensionNote, resizeImage } from "../utils/image-resize";
+@@ -309,16 +310,15 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
+ 		const session = this.session;
+ 		if (!session) return {};
+ 		const backends = resolveAdvertisedEvalBackends(session);
+-		const depthAllowsSpawning = canSpawnAtDepth(
+-			cfgTaskMaxRecursionDepth.get(session.settings),
+-			session.taskDepth ?? 0,
+-		);
+-		const perCallModel = perCallModelEnabled(session.settings, "eval");
+-		const perCallModelAdvertisement =
+-			session.advertisedPerCallModel?.() ??
+-			(perCallModel
+-				? getPerCallModelAdvertisement(session.settings, session.getActiveModel?.(), session.modelRegistry)
+-				: undefined);
++		const activeModel = session.getActiveModel?.();
++		const instant = isInstantModel(activeModel);
++		const depthAllowsSpawning =
++			!instant && canSpawnAtDepth(cfgTaskMaxRecursionDepth.get(session.settings), session.taskDepth ?? 0);
++		const perCallModel = !instant && perCallModelEnabled(session.settings, "eval");
++		const perCallModelAdvertisement = instant
++			? undefined
++			: session.advertisedPerCallModel?.() ??
++				(perCallModel ? getPerCallModelAdvertisement(session.settings, activeModel, session.modelRegistry) : undefined);
+ 		return {
+ 			py: backends.python,
+ 			js: backends.js,
+diff --git a/packages/coding-agent/src/tools/settings.ts b/packages/coding-agent/src/tools/settings.ts
+index c6231af..e309357 100644
+--- a/packages/coding-agent/src/tools/settings.ts
++++ b/packages/coding-agent/src/tools/settings.ts
+@@ -305,27 +305,27 @@ export const cfgToolsApproval = register({
+ });
+ 
+ // Default tool approval mode (interaction tab, but governs the tool wrapper).
+-//   "safeguard"         — auto-approves read/write tools; Safeguard audits sensitive exec tools (default).
++//   "safeguard"         — auto-approves read/write tools; Safeguard audits sensitive exec tools.
+ //   "write"             — auto-approves read and write-tier tools; prompts for exec.
+-//   "always-ask"        — auto-approves read-only tools; prompts for write and exec.
++//   "always-ask"        — auto-approves read-only tools; prompts for write and exec (default).
+ //   "yolo"              — auto-approves every tier without confirmation or Safeguard execution audit.
+ export const cfgToolsApprovalMode = register({
+ 	id: "tools.approvalMode",
+ 	type: "enum",
+ 	values: ["safeguard", "write", "always-ask", "yolo", "always-ask-cached"] as const,
+-	default: "safeguard",
++	default: "always-ask",
+ 	ui: {
+ 		tab: "interaction",
+ 		group: "Approvals",
+ 		label: "Tool Approval",
+ 		description:
+-			"Default approval behavior for tool calls. 'Safeguard' (default) auto-approves read/write tools and lets Safeguard audit sensitive shell/eval commands. 'Edits only' auto-approves file edits and prompts for exec tools. 'Ask every time' prompts for write and exec tools. 'YOLO' auto-approves all tools without Safeguard execution audit.",
++			"Default approval behavior for tool calls. 'Safeguard' auto-approves read/write tools and lets Safeguard audit sensitive shell/eval commands. 'Edits only' auto-approves file edits and prompts for exec tools. 'Ask every time' (default) prompts for write and exec tools. 'YOLO' auto-approves all tools without Safeguard execution audit.",
+ 		options: [
+ 			{
+ 				value: "safeguard",
+ 				label: "Safeguard",
+ 				description:
+-					"Default; auto-approve read and write tools, with Safeguard pre-execution audit for sensitive shell/eval commands.",
++					"Auto-approve read and write tools, with Safeguard pre-execution audit for sensitive shell/eval commands.",
+ 			},
+ 			{
+ 				value: "write",
+diff --git a/packages/coding-agent/src/ui/overlays/pickers/model-browser-state.ts b/packages/coding-agent/src/ui/overlays/pickers/model-browser-state.ts
+index ab33a0e..47dda78 100644
+--- a/packages/coding-agent/src/ui/overlays/pickers/model-browser-state.ts
++++ b/packages/coding-agent/src/ui/overlays/pickers/model-browser-state.ts
+@@ -799,6 +799,9 @@ export class ModelBrowserState {
+ 		if (model.contextWindow) facts.ctx = model.contextWindow;
+ 		facts.price = pickerPrice(model);
+ 		const badges: { text: string; tone?: "accent" | "warning" | "success"; title?: string }[] = [];
++		if (model.capabilities?.instant === true) {
++			badges.push({ text: "free chat", tone: "success", title: "Web search and model review are billed separately." });
++		}
+ 		if (overContext) {
+ 			badges.push({
+ 				text: `ctx>${tokenCount(model.contextWindow ?? 0)}`,
+@@ -808,7 +811,7 @@ export class ModelBrowserState {
+ 		}
+ 		if (model.isNew) badges.push({ text: "new", tone: "accent" });
+ 		if (model.isBeta) badges.push({ text: "beta", tone: "warning" });
+-		if (isFreeModel(model)) badges.push({ text: "free", tone: "success" });
++		if (model.capabilities?.instant !== true && isFreeModel(model)) badges.push({ text: "free", tone: "success" });
+ 		const chips = (store.held.get(modelIdentityKey(model)) ?? []).map(({ role, assignment }) => {
+ 			const dot = thinkingDotToken(assignment.thinkingLevel);
+ 			return {
+diff --git a/packages/coding-agent/src/ui/overlays/pickers/model-picker.tsx b/packages/coding-agent/src/ui/overlays/pickers/model-picker.tsx
+index 3860130..136f77f 100644
+--- a/packages/coding-agent/src/ui/overlays/pickers/model-picker.tsx
++++ b/packages/coding-agent/src/ui/overlays/pickers/model-picker.tsx
+@@ -468,7 +468,9 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
+ 				? { text: error, tone: "error" }
+ 				: taskMode()
+ 					? { text: TASK_HINT, tone: "error" }
+-					: { text: roleMode() ? QUICK_ROLE_HINT : STATUS_HINT, tone: "muted" },
++					: { text: roleMode() ? QUICK_ROLE_HINT : modelItems().some(item => item.model.capabilities?.instant === true)
++						? "Instant: free chat. Web search and model review are billed separately."
++						: STATUS_HINT, tone: "muted" },
+ 			...(shown
+ 				? {
+ 						thinking: shown.disabled
+diff --git a/packages/coding-agent/src/utils/title-generator.ts b/packages/coding-agent/src/utils/title-generator.ts
+index 7450fa8..8ba42d5 100644
+--- a/packages/coding-agent/src/utils/title-generator.ts
++++ b/packages/coding-agent/src/utils/title-generator.ts
+@@ -152,6 +152,7 @@ const LEADING_PROSE_THINKING_PREAMBLE_RE =
+ 	/^[ \t]*(?:(?:here(?:['’]s| is)[ \t]+(?:a|the|my)[ \t]+)|my[ \t]+)?(?:thinking|thought|reasoning)[ \t]+process[ \t]*:?[ \t]*(?:\r?\n|$)/i;
+ 
+ function getTitleModels(registry: ModelRegistry, settings: Settings, currentModel?: Model<Api>): Model<Api>[] {
++	if (currentModel?.capabilities?.instant === true) return [currentModel];
+ 	const offline = cfgOffline.get(settings);
+ 	if (offline && !currentModel?.provider) return [];
+ 	const availableModels = roleCandidatePool("tiny", settings, registry);
+@@ -275,6 +276,7 @@ export async function generateSessionTitle(
+ 	credentialSourceSessionId?: string,
+ 	onUsage?: TitleUsageReporter,
+ 	titleLanguage?: string | null,
++	headers?: Record<string, string>,
+ ): Promise<string | null> {
+ 	// Defer titling for greetings / acknowledgements / empty input. The default
+ 	// tiny title model can't reliably decline trivial input, so this happens
+@@ -306,6 +308,7 @@ export async function generateSessionTitle(
+ 			credentialSourceSessionId,
+ 			onUsage,
+ 			language,
++			headers,
+ 		);
+ 	}
+ 
+@@ -402,6 +405,7 @@ async function generateTitleOnlineWithModels(
+ 	credentialSourceSessionId?: string,
+ 	onUsage?: TitleUsageReporter,
+ 	language?: string,
++	headers?: Record<string, string>,
+ ): Promise<string | null> {
+ 	const titleSystemPrompt = customSystemPrompt?.trim() || undefined;
+ 	// The model is always asked to wrap the title in `<title>...</title>` and
+@@ -481,6 +485,7 @@ async function generateTitleOnlineWithModels(
+ 						{
+ 							apiKey: registry.resolver(model, sessionId),
+ 							sessionId,
++							headers,
+ 							maxTokens,
+ 							disableReasoning: true,
+ 							// Greedy decode: titling is extraction, not generation. Backends that
+diff --git a/packages/coding-agent/src/vibe/runtime.ts b/packages/coding-agent/src/vibe/runtime.ts
+index e84c995..b49034d 100644
+--- a/packages/coding-agent/src/vibe/runtime.ts
++++ b/packages/coding-agent/src/vibe/runtime.ts
+@@ -37,6 +37,7 @@ import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-r
+ import { SessionManager, SessionPersistenceIndeterminateError } from "../session/session-manager";
+ import { getBundledAgent } from "../task/agents";
+ import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../task/executor";
++import { INSTANT_SUBAGENT_DISABLED, isInstantModel } from "../task/cgs-instant-policy";
+ import { generateTaskName, sanitizeAgentId } from "../task/name-generator";
+ import { AgentOutputManager } from "../task/output-manager";
+ import { type AgentDefinition } from "../task/types";
+@@ -802,6 +803,7 @@ export class VibeSessionRegistry {
+ 
+ 	/** Spawn a persistent worker session and start its first turn in the background. */
+ 	async spawn(session: ToolSession, args: { cli: VibeCli; name?: string; prompt: string }): Promise<VibeSpawnOutcome> {
++		if (isInstantModel(session.getActiveModel?.())) throw new Error(INSTANT_SUBAGENT_DISABLED);
+ 		const scope = this.ownerScope(session);
+ 		return this.#withTerminationLock(scope, () => this.#spawnLocked(session, scope, args));
+ 	}
+@@ -894,6 +896,7 @@ export class VibeSessionRegistry {
+ 	 * background turn immediately.
+ 	 */
+ 	async send(session: ToolSession, args: { session: string; message: string }): Promise<VibeSendOutcome> {
++		if (isInstantModel(session.getActiveModel?.())) throw new Error(INSTANT_SUBAGENT_DISABLED);
+ 		const scope = this.ownerScope(session);
+ 		const record = this.#record(scope, args.session);
+ 		if (record.state === "dead") {
+diff --git a/packages/coding-agent/test/cgs-approval-modes.test.ts b/packages/coding-agent/test/cgs-approval-modes.test.ts
+index 00f6d3f..a64e664 100644
+--- a/packages/coding-agent/test/cgs-approval-modes.test.ts
++++ b/packages/coding-agent/test/cgs-approval-modes.test.ts
+@@ -5,10 +5,10 @@ import { createSubagentSettings } from "../src/task/executor";
+ import { resolveApproval, resolveApprovalFromContext } from "../src/tools/approval";
+ import { cfgToolsApprovalMode } from "../src/tools/settings";
+ 
+-test("tools.approvalMode defaults to safeguard and exposes the four CGS options", () => {
++test("tools.approvalMode defaults to asking and exposes the four CGS options", () => {
+ 	const settings = Settings.isolated({});
+-	expect(cfgToolsApprovalMode.get(settings)).toBe("safeguard");
+-	expect(resolveApprovalFromContext({ settings }).approvalMode).toBe("safeguard");
++	expect(cfgToolsApprovalMode.get(settings)).toBe("always-ask");
++	expect(resolveApprovalFromContext({ settings }).approvalMode).toBe("always-ask");
+ 	expect(cfgToolsApprovalMode.ui?.options?.map(option => option.value)).toEqual([
+ 		"safeguard",
+ 		"write",
+diff --git a/packages/coding-agent/test/sdk-tool-activation.test.ts b/packages/coding-agent/test/sdk-tool-activation.test.ts
+index fce4624..324135f 100644
+--- a/packages/coding-agent/test/sdk-tool-activation.test.ts
++++ b/packages/coding-agent/test/sdk-tool-activation.test.ts
+@@ -137,7 +137,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
+ 		agentDir: tempDir,
+ 		modelRegistry,
+ 		sessionManager: SessionManager.inMemory(),
+-		settings: Settings.isolated(),
++		settings: Settings.isolated({ "tools.approvalMode": "yolo" }),
+ 		model: getBundledModel("openai", "gpt-4o-mini"),
+ 		disableExtensionDiscovery: true,
+ 		skills: [],
+@@ -171,6 +171,32 @@ describe("createAgentSession defaultInactive tool activation", () => {
+ 		removeSyncWithRetries(registryAuthDir);
+ 	});
+ 
++	it("hides Instant delegation tools from the roster and eval and restores them after a model switch", async () => {
++		const paid = requireBundledModel("openai", "gpt-4o-mini");
++		const instant = { ...paid, id: "test-instant", capabilities: { ...paid.capabilities, instant: true } };
++		modelRegistry.authStorage.keys.setRuntime("openai", "test-key");
++		const { session } = await createAgentSession({
++			...baseOptions(makeTempDir()),
++			model: instant,
++			toolNames: ["read", "task", "eval"],
++		});
++		try {
++			expect(session.getEnabledToolNames()).toContain("eval");
++			expect(session.getEnabledToolNames()).not.toContain("task");
++			expect(session.getAllToolNames()).not.toContain("task");
++			expect(session.getEvalBridgeToolNames()).not.toContain("task");
++			expect(session.getToolForEvalBridge("task")).toBeUndefined();
++			await session.setActiveToolsByName(session.getEnabledToolNames());
++			await session.setModel(paid);
++			expect(session.getEnabledToolNames()).toContain("task");
++			await session.setModel(instant);
++			expect(session.getEnabledToolNames()).not.toContain("task");
++		} finally {
++			await session.dispose();
++			modelRegistry.authStorage.keys.removeRuntime("openai");
++		}
++	});
++
+ 	it("excludes defaultInactive extension tools from the initial active set unless explicitly requested", async () => {
+ 		const tempDir = makeTempDir();
+ 
+@@ -2524,7 +2550,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
+ 		// Driven through the real SDK session rather than a fabricated ToolCommandState,
+ 		// because the absence of that state is precisely what is under test.
+ 		const tempDir = makeTempDir();
+-		const settings = Settings.isolated();
++		const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+ 		cfgToolsCommands.set(settings, false);
+ 
+ 		await withProviderAuth(["openai"], async () => {
+diff --git a/packages/coding-agent/test/task/structured-subagent.test.ts b/packages/coding-agent/test/task/structured-subagent.test.ts
+index 453a0b3..21c2aa9 100644
+--- a/packages/coding-agent/test/task/structured-subagent.test.ts
++++ b/packages/coding-agent/test/task/structured-subagent.test.ts
+@@ -148,6 +148,29 @@ afterEach(() => {
+ });
+ 
+ describe("structured subagent primitive", () => {
++	it("rejects task and eval launches from an Instant session", async () => {
++		const instantSession = session();
++		const instant = { ...createMockModel(), capabilities: { instant: true } };
++		instantSession.getActiveModel = () => instant;
++		for (const invocationKind of ["task", "eval"] as const) {
++			await expect(
++				resolveEffectiveSubagentPolicy(request({ session: instantSession, invocationKind })),
++			).rejects.toThrow("Subagents are unavailable in CGS Instant sessions.");
++		}
++	});
++
++	it("rejects an Instant role override even with a paid fallback", async () => {
++		mockDiscovery();
++		const configured = session({
++			settings: Settings.isolated({
++				"task.agentModelOverrides": { worker: ["cgs-openai/cgs-instant", "mock/paid"] },
++			}),
++		});
++		await expect(resolveEffectiveSubagentPolicy(request({ session: configured }))).rejects.toThrow(
++			"CGS Instant cannot run subagents. Choose a different subagent model.",
++		);
++	});
++
+ 	it("resolves user-tagged model agents for task and eval but rejects untagged names", async () => {
+ 		mockDiscovery();
+ 		const taggedSession = session();
+@@ -1606,7 +1629,11 @@ describe("session upstream routing inheritance", () => {
+ 		using dir = TempDir.createSync("@omp-subagent-upstream-");
+ 		const authStorage = await AuthStorage.create(dir.join("auth.db"));
+ 		authStorage.keys.setRuntime("openrouter", "test-key");
+-		const settings = Settings.isolated({ "task.isolation.enabled": false, "async.enabled": false });
++		const settings = Settings.isolated({
++			"task.isolation.enabled": false,
++			"async.enabled": false,
++			"tools.approvalMode": "yolo",
++		});
+ 		const { session: parentSession } = await sdkModule.createAgentSession({
+ 			cwd: dir.path(),
+ 			authStorage,
+diff --git a/sdk/go/omp-rpc/wire.go b/sdk/go/omp-rpc/wire.go
+index f630742..18b0e92 100644
+--- a/sdk/go/omp-rpc/wire.go
++++ b/sdk/go/omp-rpc/wire.go
+@@ -2532,6 +2532,74 @@ func (v *UsageLimitState) decodeFrom(raw map[string]json.RawMessage) error {
+ 	return nil
+ }
+ 
++type InstantTarget struct {
++	Provider string `json:"provider"`
++	ModelID  string `json:"modelId"`
++}
++
++func (v *InstantTarget) UnmarshalJSON(data []byte) error {
++	return decodeWith(data, "InstantTarget", v.decodeFrom)
++}
++
++func (v *InstantTarget) decodeFrom(raw map[string]json.RawMessage) error {
++	var out InstantTarget
++	d := fieldDecoder{raw: raw, owner: "InstantTarget"}
++	d.required("provider", &out.Provider)
++	d.required("modelId", &out.ModelID)
++	if d.err != nil {
++		return d.err
++	}
++	*v = out
++	return nil
++}
++
++type InstantState struct {
++	Status        InstantStateStatus `json:"status"`
++	NextRefreshAt *float64           `json:"nextRefreshAt,omitempty"`
++	MainAgent     *InstantTarget     `json:"mainAgent,omitempty"`
++}
++
++func (v *InstantState) UnmarshalJSON(data []byte) error {
++	return decodeWith(data, "InstantState", v.decodeFrom)
++}
++
++func (v *InstantState) decodeFrom(raw map[string]json.RawMessage) error {
++	var out InstantState
++	d := fieldDecoder{raw: raw, owner: "InstantState"}
++	d.required("status", &out.Status)
++	d.optional("nextRefreshAt", &out.NextRefreshAt)
++	d.optional("mainAgent", &out.MainAgent)
++	if d.err != nil {
++		return d.err
++	}
++	*v = out
++	return nil
++}
++
++type InstantStateStatus string
++
++const (
++	InstantStateStatusAvailable        InstantStateStatus = "available"
++	InstantStateStatusExhausted        InstantStateStatus = "exhausted"
++	InstantStateStatusRechargeRequired InstantStateStatus = "recharge_required"
++	InstantStateStatusSuspended        InstantStateStatus = "suspended"
++	InstantStateStatusBudgetPaused     InstantStateStatus = "budget_paused"
++	InstantStateStatusUnknown          InstantStateStatus = "unknown"
++)
++
++func (v *InstantStateStatus) UnmarshalJSON(data []byte) error {
++	s, err := decodeString(data, "InstantStateStatus")
++	if err != nil {
++		return err
++	}
++	switch value := InstantStateStatus(s); value {
++	case InstantStateStatusAvailable, InstantStateStatusExhausted, InstantStateStatusRechargeRequired, InstantStateStatusSuspended, InstantStateStatusBudgetPaused, InstantStateStatusUnknown:
++		*v = value
++		return nil
++	}
++	return unknownValue("InstantStateStatus", s)
++}
++
+ type SessionState struct {
+ 	SessionID     string         `json:"sessionId"`
+ 	Model         *ModelInfo     `json:"model,omitempty"`
+@@ -2819,11 +2887,31 @@ func (v *ModelPickerRole) decodeFrom(raw map[string]json.RawMessage) error {
+ 	return nil
+ }
+ 
++type InstantModelPickerCapability struct {
++	Instant bool `json:"instant"`
++}
++
++func (v *InstantModelPickerCapability) UnmarshalJSON(data []byte) error {
++	return decodeWith(data, "InstantModelPickerCapability", v.decodeFrom)
++}
++
++func (v *InstantModelPickerCapability) decodeFrom(raw map[string]json.RawMessage) error {
++	var out InstantModelPickerCapability
++	d := fieldDecoder{raw: raw, owner: "InstantModelPickerCapability"}
++	d.required("instant", &out.Instant)
++	if d.err != nil {
++		return d.err
++	}
++	*v = out
++	return nil
++}
++
+ // One row of omp's session model picker.
+ type ModelPickerRow struct {
+-	Provider string `json:"provider"`
+-	ID       string `json:"id"`
+-	Name     string `json:"name"`
++	Provider     string                        `json:"provider"`
++	ID           string                        `json:"id"`
++	Name         string                        `json:"name"`
++	Capabilities *InstantModelPickerCapability `json:"capabilities,omitempty"`
+ 	// The quick role this row applies (`@` search); pass it to `set_model`.
+ 	Role *string `json:"role,omitempty"`
+ 	// Visible roles the model holds, built-in order first.
+@@ -2848,6 +2936,7 @@ func (v *ModelPickerRow) decodeFrom(raw map[string]json.RawMessage) error {
+ 	d.required("provider", &out.Provider)
+ 	d.required("id", &out.ID)
+ 	d.required("name", &out.Name)
++	d.optional("capabilities", &out.Capabilities)
+ 	d.optional("role", &out.Role)
+ 	d.optional("roles", &out.Roles)
+ 	d.optional("thinking", &out.Thinking)
+@@ -4450,6 +4539,34 @@ func (v ModelChangedEvent) MarshalJSON() ([]byte, error) {
+ 	return encodeObject(plain(v), `"type":"model_changed"`, nil)
+ }
+ 
++type InstantQuotaExhaustedEvent struct {
++	NextRefreshAt *float64       `json:"nextRefreshAt,omitempty"`
++	MainAgent     *InstantTarget `json:"mainAgent,omitempty"`
++}
++
++func (v *InstantQuotaExhaustedEvent) UnmarshalJSON(data []byte) error {
++	return decodeWith(data, "InstantQuotaExhaustedEvent", v.decodeFrom)
++}
++
++func (v *InstantQuotaExhaustedEvent) decodeFrom(raw map[string]json.RawMessage) error {
++	var out InstantQuotaExhaustedEvent
++	d := fieldDecoder{raw: raw, owner: "InstantQuotaExhaustedEvent"}
++	d.constant("type", "instant_quota_exhausted")
++	d.constant("status", "exhausted")
++	d.optional("nextRefreshAt", &out.NextRefreshAt)
++	d.optional("mainAgent", &out.MainAgent)
++	if d.err != nil {
++		return d.err
++	}
++	*v = out
++	return nil
++}
++
++func (v InstantQuotaExhaustedEvent) MarshalJSON() ([]byte, error) {
++	type plain InstantQuotaExhaustedEvent
++	return encodeObject(plain(v), `"type":"instant_quota_exhausted","status":"exhausted"`, nil)
++}
++
+ type ConfigWarningsChangedEvent struct{}
+ 
+ func (v *ConfigWarningsChangedEvent) UnmarshalJSON(data []byte) error {
+@@ -4772,6 +4889,7 @@ func (CacheWarmingEndEvent) isRpcAgentEvent()        {}
+ func (RetryFallbackAppliedEvent) isRpcAgentEvent()   {}
+ func (RetryFallbackSucceededEvent) isRpcAgentEvent() {}
+ func (ModelChangedEvent) isRpcAgentEvent()           {}
++func (InstantQuotaExhaustedEvent) isRpcAgentEvent()  {}
+ func (ConfigWarningsChangedEvent) isRpcAgentEvent()  {}
+ func (AdvisorCostChangedEvent) isRpcAgentEvent()     {}
+ func (AdvisorYieldedEvent) isRpcAgentEvent()         {}
+@@ -4848,6 +4966,8 @@ func (v *RpcAgentEvent) decodeFrom(raw map[string]json.RawMessage) error {
+ 		value, err = decodeVariant[RetryFallbackSucceededEvent](raw)
+ 	case "model_changed":
+ 		value, err = decodeVariant[ModelChangedEvent](raw)
++	case "instant_quota_exhausted":
++		value, err = decodeVariant[InstantQuotaExhaustedEvent](raw)
+ 	case "config_warnings_changed":
+ 		value, err = decodeVariant[ConfigWarningsChangedEvent](raw)
+ 	case "advisor_cost_changed":
+@@ -7048,6 +7168,7 @@ func (CacheWarmingEndEvent) isRpcNotification()         {}
+ func (RetryFallbackAppliedEvent) isRpcNotification()    {}
+ func (RetryFallbackSucceededEvent) isRpcNotification()  {}
+ func (ModelChangedEvent) isRpcNotification()            {}
++func (InstantQuotaExhaustedEvent) isRpcNotification()   {}
+ func (ConfigWarningsChangedEvent) isRpcNotification()   {}
+ func (AdvisorCostChangedEvent) isRpcNotification()      {}
+ func (AdvisorYieldedEvent) isRpcNotification()          {}
+@@ -7161,6 +7282,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
+ 		value, err = decodeVariant[RetryFallbackSucceededEvent](raw)
+ 	case "model_changed":
+ 		value, err = decodeVariant[ModelChangedEvent](raw)
++	case "instant_quota_exhausted":
++		value, err = decodeVariant[InstantQuotaExhaustedEvent](raw)
+ 	case "config_warnings_changed":
+ 		value, err = decodeVariant[ConfigWarningsChangedEvent](raw)
+ 	case "advisor_cost_changed":
+@@ -7253,6 +7376,7 @@ func (CacheWarmingEndEvent) isRpcServerFrame()         {}
+ func (RetryFallbackAppliedEvent) isRpcServerFrame()    {}
+ func (RetryFallbackSucceededEvent) isRpcServerFrame()  {}
+ func (ModelChangedEvent) isRpcServerFrame()            {}
++func (InstantQuotaExhaustedEvent) isRpcServerFrame()   {}
+ func (ConfigWarningsChangedEvent) isRpcServerFrame()   {}
+ func (AdvisorCostChangedEvent) isRpcServerFrame()      {}
+ func (AdvisorYieldedEvent) isRpcServerFrame()          {}
+@@ -7376,6 +7500,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
+ 		value, err = decodeVariant[RetryFallbackSucceededEvent](raw)
+ 	case "model_changed":
+ 		value, err = decodeVariant[ModelChangedEvent](raw)
++	case "instant_quota_exhausted":
++		value, err = decodeVariant[InstantQuotaExhaustedEvent](raw)
+ 	case "config_warnings_changed":
+ 		value, err = decodeVariant[ConfigWarningsChangedEvent](raw)
+ 	case "advisor_cost_changed":
+@@ -8207,6 +8333,31 @@ func (c Commands) GetState(ctx context.Context) (SessionState, error) {
+ 	return out, err
+ }
+ 
++// GetInstantStateCommand holds the parameters of "get_instant_state".
++type GetInstantStateCommand struct {
++	Refresh *bool `json:"refresh,omitempty"`
++}
++
++// GetInstantState sends "get_instant_state": Read this session's Instant quota state.
++func (c Commands) GetInstantState(ctx context.Context, p GetInstantStateCommand) (InstantState, error) {
++	var out InstantState
++	err := c.call(ctx, "get_instant_state", p, 0, &out)
++	return out, err
++}
++
++// SwitchInstantToMainCommand holds the parameters of "switch_instant_to_main".
++type SwitchInstantToMainCommand struct {
++	Provider string `json:"provider"`
++	ModelID  string `json:"modelId"`
++}
++
++// SwitchInstantToMain sends "switch_instant_to_main": Switch this exhausted session to the explicitly confirmed Main Agent.
++func (c Commands) SwitchInstantToMain(ctx context.Context, p SwitchInstantToMainCommand) (InstantTarget, error) {
++	var out InstantTarget
++	err := c.call(ctx, "switch_instant_to_main", p, 0, &out)
++	return out, err
++}
++
+ // SetFastModeCommand holds the parameters of "set_fast_mode".
+ type SetFastModeCommand struct {
+ 	Enabled bool `json:"enabled"`
+diff --git a/sdk/python/omp-rpc/src/omp_rpc/_wire.py b/sdk/python/omp-rpc/src/omp_rpc/_wire.py
+index b74fa9b..753bad2 100644
+--- a/sdk/python/omp-rpc/src/omp_rpc/_wire.py
++++ b/sdk/python/omp-rpc/src/omp_rpc/_wire.py
+@@ -646,6 +646,19 @@ class UsageLimitWrapUp:
+     """Epoch seconds when the limit that was hit resets, if reported."""
+ 
+ 
++@dataclass(slots=True, frozen=True, kw_only=True)
++class InstantTarget:
++    provider: str
++    model_id: str
++
++
++@dataclass(slots=True, frozen=True, kw_only=True)
++class InstantState:
++    status: Literal["available", "exhausted", "recharge_required", "suspended", "budget_paused", "unknown"]
++    next_refresh_at: float | None = None
++    main_agent: InstantTarget | None = None
++
++
+ @dataclass(slots=True, frozen=True, kw_only=True)
+ class SessionState:
+     session_id: str
+@@ -770,12 +783,18 @@ class ModelPickerRole:
+     """Auto-selected: the role has no configured model."""
+ 
+ 
++@dataclass(slots=True, frozen=True, kw_only=True)
++class InstantModelPickerCapability:
++    instant: bool
++
++
+ @dataclass(slots=True, frozen=True, kw_only=True)
+ class ModelPickerRow:
+     """One row of omp's session model picker."""
+     provider: str
+     id: str
+     name: str
++    capabilities: InstantModelPickerCapability | None = None
+     role: str | None = None
+     """The quick role this row applies (`@` search); pass it to `set_model`."""
+     roles: tuple[ModelPickerRole, ...] | None = None
+@@ -1249,6 +1268,14 @@ class ModelChangedEvent:
+     type: Literal["model_changed"] = "model_changed"
+ 
+ 
++@dataclass(slots=True, frozen=True, kw_only=True)
++class InstantQuotaExhaustedEvent:
++    type: Literal["instant_quota_exhausted"] = "instant_quota_exhausted"
++    status: Literal["exhausted"] = "exhausted"
++    next_refresh_at: float | None = None
++    main_agent: InstantTarget | None = None
++
++
+ @dataclass(slots=True, frozen=True, kw_only=True)
+ class ConfigWarningsChangedEvent:
+     type: Literal["config_warnings_changed"] = "config_warnings_changed"
+@@ -1816,7 +1843,7 @@ UsageLimitState: TypeAlias = UsageLimitLowPriority | UsageLimitWrapUp
+ """Provider-neutral state of an account past its usage limit, discriminated by `stage`."""
+ 
+ 
+-RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
++RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | InstantQuotaExhaustedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
+ """A session event, discriminated by `type`; `set_event_filter` selects which are sent."""
+ 
+ 
+@@ -2133,6 +2160,23 @@ def parse_usage_limit_wrap_up(value: object, path: str = "UsageLimitWrapUp") ->
+     )
+ 
+ 
++def parse_instant_target(value: object, path: str = "InstantTarget") -> InstantTarget:
++    payload = expect_object(value, path)
++    return InstantTarget(
++        provider=required(payload, "provider", decode_str, path),
++        model_id=required(payload, "modelId", decode_str, path),
++    )
++
++
++def parse_instant_state(value: object, path: str = "InstantState") -> InstantState:
++    payload = expect_object(value, path)
++    return InstantState(
++        status=required(payload, "status", cast('Decoder[Literal["available", "exhausted", "recharge_required", "suspended", "budget_paused", "unknown"]]', literal(frozenset({"available", "exhausted", "recharge_required", "suspended", "budget_paused", "unknown"}))), path),
++        next_refresh_at=optional(payload, "nextRefreshAt", decode_float, path),
++        main_agent=optional(payload, "mainAgent", parse_instant_target, path),
++    )
++
++
+ def parse_session_state(value: object, path: str = "SessionState") -> SessionState:
+     payload = expect_object(value, path)
+     return SessionState(
+@@ -2246,12 +2290,20 @@ def parse_model_picker_role(value: object, path: str = "ModelPickerRole") -> Mod
+     )
+ 
+ 
++def parse_instant_model_picker_capability(value: object, path: str = "InstantModelPickerCapability") -> InstantModelPickerCapability:
++    payload = expect_object(value, path)
++    return InstantModelPickerCapability(
++        instant=required(payload, "instant", decode_bool, path),
++    )
++
++
+ def parse_model_picker_row(value: object, path: str = "ModelPickerRow") -> ModelPickerRow:
+     payload = expect_object(value, path)
+     return ModelPickerRow(
+         provider=required(payload, "provider", decode_str, path),
+         id=required(payload, "id", decode_str, path),
+         name=required(payload, "name", decode_str, path),
++        capabilities=optional(payload, "capabilities", parse_instant_model_picker_capability, path),
+         role=optional(payload, "role", decode_str, path),
+         roles=optional(payload, "roles", array(parse_model_picker_role), path),
+         thinking=optional(payload, "thinking", array(_decode_configured_thinking_level), path),
+@@ -2776,6 +2828,16 @@ def parse_model_changed_event(value: object, path: str = "ModelChangedEvent") ->
+     )
+ 
+ 
++def parse_instant_quota_exhausted_event(value: object, path: str = "InstantQuotaExhaustedEvent") -> InstantQuotaExhaustedEvent:
++    payload = expect_object(value, path)
++    required(payload, "type", cast('Decoder[Literal["instant_quota_exhausted"]]', literal(frozenset({"instant_quota_exhausted"}))), path)
++    required(payload, "status", cast('Decoder[Literal["exhausted"]]', literal(frozenset({"exhausted"}))), path)
++    return InstantQuotaExhaustedEvent(
++        next_refresh_at=optional(payload, "nextRefreshAt", decode_float, path),
++        main_agent=optional(payload, "mainAgent", parse_instant_target, path),
++    )
++
++
+ def parse_config_warnings_changed_event(value: object, path: str = "ConfigWarningsChangedEvent") -> ConfigWarningsChangedEvent:
+     payload = expect_object(value, path)
+     required(payload, "type", cast('Decoder[Literal["config_warnings_changed"]]', literal(frozenset({"config_warnings_changed"}))), path)
+@@ -3445,6 +3507,7 @@ _RPC_AGENT_EVENT_CASES: Final[dict[str, Decoder[RpcAgentEvent]]] = {
+         "retry_fallback_applied": parse_retry_fallback_applied_event,
+         "retry_fallback_succeeded": parse_retry_fallback_succeeded_event,
+         "model_changed": parse_model_changed_event,
++        "instant_quota_exhausted": parse_instant_quota_exhausted_event,
+         "config_warnings_changed": parse_config_warnings_changed_event,
+         "advisor_cost_changed": parse_advisor_cost_changed_event,
+         "advisor_yielded": parse_advisor_yielded_event,
+@@ -3504,6 +3567,7 @@ _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
+         "retry_fallback_applied": parse_rpc_agent_event,
+         "retry_fallback_succeeded": parse_rpc_agent_event,
+         "model_changed": parse_rpc_agent_event,
++        "instant_quota_exhausted": parse_rpc_agent_event,
+         "config_warnings_changed": parse_rpc_agent_event,
+         "advisor_cost_changed": parse_rpc_agent_event,
+         "advisor_yielded": parse_rpc_agent_event,
+@@ -3600,6 +3664,20 @@ class WireClient:
+         params: dict[str, object] = {}
+         return parse_session_state(self._command("get_state", params), "get_state")
+ 
++    def get_instant_state(self, refresh: bool | None = None) -> InstantState:
++        """Read this session's Instant quota state."""
++        params: dict[str, object] = {}
++        if refresh is not None:
++            params["refresh"] = refresh
++        return parse_instant_state(self._command("get_instant_state", params), "get_instant_state")
++
++    def switch_instant_to_main(self, provider: str, model_id: str) -> InstantTarget:
++        """Switch this exhausted session to the explicitly confirmed Main Agent."""
++        params: dict[str, object] = {}
++        params["provider"] = provider
++        params["modelId"] = model_id
++        return parse_instant_target(self._command("switch_instant_to_main", params), "switch_instant_to_main")
++
+     def set_fast_mode(self, enabled: bool) -> FastModeResult:
+         """Enable or disable fast mode for the session."""
+         params: dict[str, object] = {}
+@@ -4182,6 +4260,10 @@ class WireClient:
+         """Subscribe to `model_changed` frames."""
+         return self._listen("model_changed", listener)
+ 
++    def on_instant_quota_exhausted(self, listener: Callable[[InstantQuotaExhaustedEvent], None]) -> Callable[[], None]:
++        """Subscribe to `instant_quota_exhausted` frames."""
++        return self._listen("instant_quota_exhausted", listener)
++
+     def on_config_warnings_changed(self, listener: Callable[[ConfigWarningsChangedEvent], None]) -> Callable[[], None]:
+         """Subscribe to `config_warnings_changed` frames."""
+         return self._listen("config_warnings_changed", listener)
+@@ -4320,6 +4402,10 @@ __all__ = [
+     "HostUriSchemeDefinition",
+     "ImageContent",
+     "InputUiRequest",
++    "InstantModelPickerCapability",
++    "InstantQuotaExhaustedEvent",
++    "InstantState",
++    "InstantTarget",
+     "InterruptMode",
+     "IrcMessageEvent",
+     "LineRange",
+@@ -4517,6 +4603,10 @@ __all__ = [
+     "parse_host_uri_scheme_definition",
+     "parse_image_content",
+     "parse_input_ui_request",
++    "parse_instant_model_picker_capability",
++    "parse_instant_quota_exhausted_event",
++    "parse_instant_state",
++    "parse_instant_target",
+     "parse_irc_message_event",
+     "parse_line_range",
+     "parse_live_connect_result",
+diff --git a/sdk/rust/omp-rpc/src/wire.rs b/sdk/rust/omp-rpc/src/wire.rs
+index e5a8e51..af51108 100644
+--- a/sdk/rust/omp-rpc/src/wire.rs
++++ b/sdk/rust/omp-rpc/src/wire.rs
+@@ -3096,6 +3096,22 @@ impl<'de> Deserialize<'de> for UsageLimitState {
+ 	}
+ }
+ 
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct InstantTarget {
++	pub provider: String,
++	#[serde(rename = "modelId")]
++	pub model_id: String,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct InstantState {
++	pub status: InstantStateStatus,
++	#[serde(rename = "nextRefreshAt", default, skip_serializing_if = "Option::is_none")]
++	pub next_refresh_at: Option<f64>,
++	#[serde(rename = "mainAgent", default, skip_serializing_if = "Option::is_none")]
++	pub main_agent: Option<InstantTarget>,
++}
++
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+ pub struct SessionState {
+ 	#[serde(rename = "sessionId")]
+@@ -3279,12 +3295,19 @@ pub struct ModelPickerRole {
+ 	pub auto: Option<bool>,
+ }
+ 
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct InstantModelPickerCapability {
++	pub instant: bool,
++}
++
+ /// One row of omp's session model picker.
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+ pub struct ModelPickerRow {
+ 	pub provider: String,
+ 	pub id: String,
+ 	pub name: String,
++	#[serde(default, skip_serializing_if = "Option::is_none")]
++	pub capabilities: Option<InstantModelPickerCapability>,
+ 	/// The quick role this row applies (`@` search); pass it to `set_model`.
+ 	#[serde(default, skip_serializing_if = "Option::is_none")]
+ 	pub role: Option<String>,
+@@ -4009,6 +4032,15 @@ pub struct RetryFallbackSucceededEvent {
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+ pub struct ModelChangedEvent {}
+ 
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct InstantQuotaExhaustedEvent {
++	pub status: LitExhausted,
++	#[serde(rename = "nextRefreshAt", default, skip_serializing_if = "Option::is_none")]
++	pub next_refresh_at: Option<f64>,
++	#[serde(rename = "mainAgent", default, skip_serializing_if = "Option::is_none")]
++	pub main_agent: Option<InstantTarget>,
++}
++
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+ pub struct ConfigWarningsChangedEvent {}
+ 
+@@ -4110,6 +4142,7 @@ pub enum RpcAgentEvent {
+ 	RetryFallbackApplied(RetryFallbackAppliedEvent),
+ 	RetryFallbackSucceeded(RetryFallbackSucceededEvent),
+ 	ModelChanged(ModelChangedEvent),
++	InstantQuotaExhausted(InstantQuotaExhaustedEvent),
+ 	ConfigWarningsChanged(ConfigWarningsChangedEvent),
+ 	AdvisorCostChanged(AdvisorCostChangedEvent),
+ 	AdvisorYielded(AdvisorYieldedEvent),
+@@ -4153,6 +4186,7 @@ impl RpcAgentEvent {
+ 			Some("retry_fallback_applied") => |value| serde_json::from_value(value).map(Self::RetryFallbackApplied),
+ 			Some("retry_fallback_succeeded") => |value| serde_json::from_value(value).map(Self::RetryFallbackSucceeded),
+ 			Some("model_changed") => |value| serde_json::from_value(value).map(Self::ModelChanged),
++			Some("instant_quota_exhausted") => |value| serde_json::from_value(value).map(Self::InstantQuotaExhausted),
+ 			Some("config_warnings_changed") => |value| serde_json::from_value(value).map(Self::ConfigWarningsChanged),
+ 			Some("advisor_cost_changed") => |value| serde_json::from_value(value).map(Self::AdvisorCostChanged),
+ 			Some("advisor_yielded") => |value| serde_json::from_value(value).map(Self::AdvisorYielded),
+@@ -4197,6 +4231,7 @@ impl Serialize for RpcAgentEvent {
+ 			Self::RetryFallbackApplied(member) => serialize_tagged(member, &[("type", "retry_fallback_applied")], serializer),
+ 			Self::RetryFallbackSucceeded(member) => serialize_tagged(member, &[("type", "retry_fallback_succeeded")], serializer),
+ 			Self::ModelChanged(member) => serialize_tagged(member, &[("type", "model_changed")], serializer),
++			Self::InstantQuotaExhausted(member) => serialize_tagged(member, &[("type", "instant_quota_exhausted")], serializer),
+ 			Self::ConfigWarningsChanged(member) => serialize_tagged(member, &[("type", "config_warnings_changed")], serializer),
+ 			Self::AdvisorCostChanged(member) => serialize_tagged(member, &[("type", "advisor_cost_changed")], serializer),
+ 			Self::AdvisorYielded(member) => serialize_tagged(member, &[("type", "advisor_yielded")], serializer),
+@@ -5265,7 +5300,7 @@ impl RpcNotification {
+ 			Some("session_info_update") => |value| serde_json::from_value(value).map(Self::SessionInfoUpdate),
+ 			Some("config_update") => |value| serde_json::from_value(value).map(Self::ConfigUpdate),
+ 			Some("rpc_frame_error") => |value| serde_json::from_value(value).map(Self::RpcFrameError),
+-			Some("agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcAgentEvent),
++			Some("agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "instant_quota_exhausted" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcAgentEvent),
+ 			_ => |value| Ok(Self::Unknown(value)),
+ 		};
+ 		decode(value)
+@@ -5328,7 +5363,7 @@ impl RpcServerFrame {
+ 		let decode: fn(Value) -> Result<Self, serde_json::Error> = match value.get("type").and_then(Value::as_str) {
+ 			Some("response") => |value| serde_json::from_value(value).map(Self::Response),
+ 			Some("host_tool_call" | "host_tool_cancel" | "host_uri_request" | "host_uri_cancel") => |value| serde_json::from_value(value).map(Self::RpcHostRequest),
+-			Some("ready" | "prompt_result" | "session_settled" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_end" | "btw_delta" | "btw_record" | "command_output" | "session_info_update" | "config_update" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
++			Some("ready" | "prompt_result" | "session_settled" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_end" | "btw_delta" | "btw_record" | "command_output" | "session_info_update" | "config_update" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "instant_quota_exhausted" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
+ 			_ => |value| Ok(Self::Unknown(value)),
+ 		};
+ 		decode(value)
+@@ -5430,6 +5465,19 @@ pub struct OpenSessionParams {
+ 	pub model_id: Option<String>,
+ }
+ 
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct GetInstantStateParams {
++	#[serde(default, skip_serializing_if = "Option::is_none")]
++	pub refresh: Option<bool>,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct SwitchInstantToMainParams {
++	pub provider: String,
++	#[serde(rename = "modelId")]
++	pub model_id: String,
++}
++
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+ pub struct SetFastModeParams {
+ 	pub enabled: bool,
+@@ -6144,6 +6192,36 @@ impl<'de> Deserialize<'de> for LitCompleted {
+ 	}
+ }
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
++pub enum InstantStateStatus {
++	#[serde(rename = "available")]
++	Available,
++	#[serde(rename = "exhausted")]
++	Exhausted,
++	#[serde(rename = "recharge_required")]
++	RechargeRequired,
++	#[serde(rename = "suspended")]
++	Suspended,
++	#[serde(rename = "budget_paused")]
++	BudgetPaused,
++	#[serde(rename = "unknown")]
++	Unknown,
++}
++
++impl InstantStateStatus {
++	/// Wire value.
++	pub fn as_str(self) -> &'static str {
++		match self {
++			Self::Available => "available",
++			Self::Exhausted => "exhausted",
++			Self::RechargeRequired => "recharge_required",
++			Self::Suspended => "suspended",
++			Self::BudgetPaused => "budget_paused",
++			Self::Unknown => "unknown",
++		}
++	}
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+ pub enum LogoutAccountType {
+ 	#[serde(rename = "api_key")]
+@@ -6162,6 +6240,27 @@ impl LogoutAccountType {
+ 	}
+ }
+ 
++/// The constant `"exhausted"`.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
++pub struct LitExhausted;
++
++impl Serialize for LitExhausted {
++	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++		serializer.serialize_str("exhausted")
++	}
++}
++
++impl<'de> Deserialize<'de> for LitExhausted {
++	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
++		let value = Value::deserialize(deserializer)?;
++		if value.as_str() == Some("exhausted") {
++			Ok(Self)
++		} else {
++			Err(D::Error::custom(format!("expected \"exhausted\", got {value}")))
++		}
++	}
++}
++
+ /// The constant `"cost_cap"`.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+ pub struct LitCostCap;
+@@ -6632,6 +6731,41 @@ impl Command for GetStateCommand {
+ 	}
+ }
+ 
++/// Read this session's Instant quota state.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
++pub struct GetInstantStateCommand {
++	#[serde(default, skip_serializing_if = "Option::is_none")]
++	pub refresh: Option<bool>,
++}
++
++impl Command for GetInstantStateCommand {
++	const NAME: &'static str = "get_instant_state";
++	const TIMEOUT_MS: Option<u64> = None;
++	type Output = InstantState;
++
++	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
++		serde_json::from_value::<InstantState>(data.unwrap_or_else(|| Value::Object(Map::new())))
++	}
++}
++
++/// Switch this exhausted session to the explicitly confirmed Main Agent.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct SwitchInstantToMainCommand {
++	pub provider: String,
++	#[serde(rename = "modelId")]
++	pub model_id: String,
++}
++
++impl Command for SwitchInstantToMainCommand {
++	const NAME: &'static str = "switch_instant_to_main";
++	const TIMEOUT_MS: Option<u64> = None;
++	type Output = InstantTarget;
++
++	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
++		serde_json::from_value::<InstantTarget>(data.unwrap_or_else(|| Value::Object(Map::new())))
++	}
++}
++
+ /// Enable or disable fast mode for the session.
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+ pub struct SetFastModeCommand {
+diff --git a/packages/coding-agent/src/session/instant.ts b/packages/coding-agent/src/session/instant.ts
+new file mode 100644
+index 0000000..08048c6
+--- /dev/null
++++ b/packages/coding-agent/src/session/instant.ts
+@@ -0,0 +1,30 @@
++import type { Model } from "@oh-my-pi/pi-ai";
++
++export interface InstantTarget { provider: string; modelId: string }
++export interface InstantState {
++	status: "available" | "exhausted" | "recharge_required" | "suspended" | "budget_paused" | "unknown";
++	nextRefreshAt?: number;
++	mainAgent?: InstantTarget;
++}
++interface InstantHost {
++	initial(explicit: boolean): "new" | "instant" | "existing";
++	choice(instant: boolean): void;
++	mainAgent(): string | undefined;
++	snapshot(refresh: boolean): Promise<InstantState | null>;
++	exhausted(id: string, state: InstantState, confirm: (target: InstantTarget) => Promise<unknown>): Promise<void>;
++}
++export const INSTANT_SELECTOR = "cgs-openai/cgs-instant";
++export function instantHost(): InstantHost | undefined {
++	return Reflect.get(globalThis, Symbol.for("cgscli.instant"));
++}
++export function isInstant(model: Model | undefined): boolean {
++	return model?.provider === "cgs-openai" && model.id === "cgs-instant" && model.capabilities?.instant === true;
++}
++export function instantHeaders(segment: string, headers?: Record<string, string>): Record<string, string> {
++	return { ...headers, "X-CGS-Instant-Session": segment };
++}
++export class InstantError extends Error {
++	constructor(readonly code: `instant_${string}`, message: string) {
++		super(message);
++	}
++}
+diff --git a/packages/coding-agent/src/task/cgs-instant-policy.ts b/packages/coding-agent/src/task/cgs-instant-policy.ts
+new file mode 100644
+index 0000000..4e97515
+--- /dev/null
++++ b/packages/coding-agent/src/task/cgs-instant-policy.ts
+@@ -0,0 +1,21 @@
++export const INSTANT_SUBAGENT_DISABLED = "Subagents are unavailable in CGS Instant sessions.";
++export const INSTANT_SUBAGENT_MODEL_ERROR = "CGS Instant cannot run subagents. Choose a different subagent model.";
++
++export function isInstantModel(model: { capabilities?: { instant?: boolean } } | undefined): boolean {
++	return model?.capabilities?.instant === true;
++}
++
++export function isInstantSubagentSelector(selector: string): boolean {
++	const value = selector.trim().split(":", 1)[0]?.toLowerCase();
++	return value === "cgs-instant" || value === "cgs-openai/cgs-instant";
++}
++
++export function assertSubagentModel(model: Parameters<typeof isInstantModel>[0]): void {
++	if (isInstantModel(model)) throw new Error(INSTANT_SUBAGENT_MODEL_ERROR);
++}
++
++export function isSubagentToolName(name: string): boolean {
++	return name === "task" || name === "agent_hub" || name === "set_agent_model" ||
++		name === "vibe_spawn" || name === "vibe_send" || name === "vibe_wait" ||
++		name === "vibe_kill" || name === "vibe_list";
++}
+-- 
+2.47.3

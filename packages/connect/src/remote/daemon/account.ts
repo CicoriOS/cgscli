@@ -12,6 +12,8 @@ import {
   TokenRevokedError,
   writeAccount,
   type Currency,
+  type InstantQuota,
+  type SubscriptionQuotaPool,
   type TokenManager,
 } from "../../account.ts";
 import type { ThirdPartyQuotaSnapshot } from "../../providers/third-party.ts";
@@ -31,6 +33,9 @@ export interface AccountWalletSummary {
 
 /** `GET /api/account` and `invoke("account")`: the account as the desktop renders it, with no credential in it. */
 export interface AccountSnapshot {
+  instant?: InstantQuota | null;
+  subscriptionPools?: SubscriptionQuotaPool[];
+  safeguardEligible?: boolean;
   /** Absent for a quota-only snapshot: third-party quotas exist even when no CGS account is signed in. */
   displayName?: string;
   email?: string;
@@ -102,6 +107,9 @@ export class AccountPoller {
   #avatarUrl: string | undefined;
   #balance = "";
   #wallet: AccountWalletSummary | undefined;
+  #instant: InstantQuota | null | undefined;
+  #subscriptionPools: SubscriptionQuotaPool[] | undefined;
+  #safeguardEligible: boolean | undefined;
   #currency: Currency | null = null;
   #bootstrapEtag: string | undefined;
   #stale = false;
@@ -130,6 +138,9 @@ export class AccountPoller {
       siteUrl: credentials.baseUrl.replace(/\/+$/, ""),
       balance: this.#balance,
       ...(this.#wallet ? { wallet: this.#wallet } : {}),
+      ...(this.#instant !== undefined ? { instant: this.#instant } : {}),
+      ...(this.#subscriptionPools ? { subscriptionPools: this.#subscriptionPools } : {}),
+      ...(this.#safeguardEligible !== undefined ? { safeguardEligible: this.#safeguardEligible } : {}),
       stale: this.#stale,
       fetchedAt: this.#fetchedAt,
     };
@@ -314,6 +325,7 @@ export class AccountPoller {
     const client = this.#o.client ?? { os: osVersion() };
     const reply = await this.#withAuth("wallet", (creds) =>
       fetchClientAccount(f, creds.baseUrl, creds.accessToken, {
+        includeSubscriptionQuotas: true,
         clientOs: client.os,
         clientVersion: client.version,
       }),
@@ -340,6 +352,9 @@ export class AccountPoller {
         : rawAvatar.startsWith("/") && siteUrl ? `${siteUrl}${rawAvatar}` : undefined)
       : undefined;
     this.#balance = formatNanoAmount(acct.wallet.availableNano, currency);
+    this.#instant = acct.instant;
+    this.#subscriptionPools = acct.subscriptionPools;
+    this.#safeguardEligible = acct.safeguardEligible;
     this.#wallet = {
       balance: formatNanoAmount(acct.wallet.balanceNano, currency),
       bonus: formatNanoAmount(acct.wallet.bonusNano, currency),
@@ -358,20 +373,17 @@ export class AccountPoller {
     this.#avatarUrl = undefined;
     this.#balance = "";
     this.#wallet = undefined;
+    this.#instant = undefined;
+    this.#subscriptionPools = undefined;
+    this.#safeguardEligible = undefined;
     this.#stale = false;
     this.#emit();
   }
 
   #revoke(): void {
     this.#revoked = true;
-    this.#displayName = "";
-    this.#email = undefined;
-    this.#avatarUrl = undefined;
-    this.#balance = "";
-    this.#wallet = undefined;
-    this.#stale = false;
     this.stop();
-    this.#emit();
+    this.#signOut();
   }
 
   #emit(): void {

@@ -29,6 +29,7 @@ afterEach(() => {
 });
 
 function createHarness(options: {
+  safeguardEligible?: boolean;
   safeguard?: SafeguardConfig | null;
   safeguardRules?: SafeguardRulesConfig | null;
   getSafeguardLanguage?: () => string | null;
@@ -81,10 +82,12 @@ function createHarness(options: {
         modelFamilies: { "claude-haiku-5-5": "anthropic" },
         pricing: {},
         capabilities: {},
+        safeguardEligible: options.safeguardEligible ?? true,
         safeguard: options.safeguard ?? null,
         ...(options.safeguardRules ? { safeguardRules: options.safeguardRules } : {}),
       }),
       getSafeguardConfig: () => options.safeguard ?? null,
+      getApprovalMode: () => "safeguard",
       getSafeguardRules: () => options.safeguardRules ?? null,
       getSafeguardLanguage: options.getSafeguardLanguage,
       vault,
@@ -118,6 +121,30 @@ const reportRuleFixtures = {
   },
 } satisfies { safeguard: SafeguardConfig; safeguardRules: SafeguardRulesConfig };
 const keywordCall = { toolName: "bash", approvalMode: "safeguard", input: { command: "printf fixture-marker private-command-text" } };
+
+test("ineligible accounts and an Instant reviewer go to human confirmation without dispatch", async () => {
+  for (const [safeguardEligible, model] of [
+    [false, "cgs-claude/claude-haiku-5-5"],
+    [true, "cgs-openai/cgs-instant"],
+  ] as const) {
+    let confirmations = 0;
+    const completeSimple = vi.fn(async () => ({ content: [] }));
+    const h = createHarness({
+      ...reportRuleFixtures,
+      safeguard: { enabled: true, model },
+      safeguardEligible,
+      completeSimple,
+      ui: {
+        confirm: async () => ++confirmations === 2,
+        input: async () => undefined,
+        notify: () => {},
+      },
+    });
+    expect(await h.emit("tool_call", keywordCall)).toMatchObject({ block: true });
+    expect(await h.emit("tool_call", keywordCall)).toBeUndefined();
+    expect(completeSimple).not.toHaveBeenCalled();
+  }
+});
 const approveReportFixture: CompleteSimpleFn = async () => ({
   content: [{ type: "toolCall", name: "output_result", arguments: { verdict: "approve", reason: "fixture approval" } }],
 });

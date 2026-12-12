@@ -64,12 +64,15 @@ export function buildManifest(
     const ch = channelForModel(id, families[id]);
     if (!ch) continue;
     const declared = capabilities[id];
+    // Never resurrect the legacy Google entry from a cached bootstrap.
+    if (id === "cgs-instant" && (!declared?.instant || families[id] !== "openai")) continue;
     const levels = declared?.thinking_levels;
     const reasoning = declared?.reasoning ?? (levels ? true : undefined);
     const price = manifestPrice(pricing[id]);
     const list = by.get(ch) ?? [];
     list.push({
       id,
+      ...(declared?.instant ? { capabilities: declared } : {}),
       name: displayNames[id]?.trim() || displayName(id),
       ...(declared?.context_window ? { contextWindow: declared.context_window } : {}),
       ...(declared?.max_output_tokens ? { maxTokens: declared.max_output_tokens } : {}),
@@ -78,6 +81,7 @@ export function buildManifest(
       ...(declared?.input ? { input: declared.input } : {}),
       ...(price ? { price } : {}),
     });
+    if (declared?.instant && list.length > 1) list.unshift(list.pop()!);
     by.set(ch, list);
   }
   return {

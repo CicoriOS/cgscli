@@ -61,7 +61,7 @@ const USAGE = {
     {
       provider: "openai-codex",
       fetchedAt: 333,
-      metadata: { accountId: "acct_1", subscriptionPlan: "Plus" },
+      metadata: { accountId: "acct_1", planType: "Plus" },
       limits: [{ id: "requests", label: "Requests", amount: { usedFraction: 1.2 }, unit: "percent" }],
     },
   ],

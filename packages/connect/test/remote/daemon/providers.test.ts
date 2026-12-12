@@ -1,5 +1,5 @@
 // ADR 0073 daemon wiring: provider methods on the unit, quota snapshots on the account channel even while the CGS
-// account is signed out, and a local tunnel receiving the same redacted view the desktop sees.
+// account is signed out, and individual identities visible only through the local desktop tunnel.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -247,10 +247,31 @@ test("quota-only account snapshots reach GET /api/account and the local event st
   await eventually(() => w.tunnel.messages().some((message) => message.type === "res" && message.id === "account"), "the account response");
   expect(w.tunnel.messages().find((message) => message.type === "res" && message.id === "account")).toMatchObject({
     status: 200,
-    body: { providerQuotas: [{ providerId: "anthropic" }] },
+    body: { providerQuotas: [{ providerId: "anthropic", email: "alice@example.com", plan: "Max 20x" }] },
   });
   const events = w.tunnel.messages().filter((message) => message.type === "event" && message.name === "account");
-  expect(events.some((message) => (message.data as { providerQuotas?: unknown[] }).providerQuotas?.length === 1)).toBe(true);
+  expect(events.at(-1)?.data).toMatchObject({ providerQuotas: [{ email: "alice@example.com", plan: "Max 20x" }] });
+});
+
+test("desktop refresh keeps two subscriptions separate without exposing either email on the shared account", async () => {
+  const w = await world();
+  w.commands.responses.set(USAGE_ARGV, { code: 0, stderr: "", stdout: JSON.stringify({
+    reports: [...USAGE.reports, {
+      provider: "anthropic", metadata: { email: "bob@example.org", subscriptionPlan: "Pro" },
+      limits: [{ id: "5h", label: "5h", amount: { usedFraction: 0.8 } }],
+    }],
+  }) });
+  await w.unit.configure(CFG(w.agentDir));
+  await eventually(() => !!w.unit.account()?.providerQuotas, "the shared snapshot");
+  expect(w.unit.account()?.providerQuotas).toMatchObject([{ windows: [{ remainingPercent: 20 }] }]);
+  expect(JSON.stringify(w.unit.account())).not.toContain("@");
+  w.tunnel.push({ type: "req", id: "refresh", method: "POST", path: "/api/account/refresh" });
+  const reply = () => w.tunnel.messages().find((message) => message.id === "refresh");
+  await eventually(() => !!reply(), "desktop account refresh");
+  expect(reply()?.body).toMatchObject({ providerQuotas: [
+    { email: "alice@example.com", plan: "Max 20x", windows: [{ remainingPercent: 60 }] },
+    { email: "bob@example.org", plan: "Pro", windows: [{ remainingPercent: 20 }] },
+  ] });
 });
 
 test("provider methods write models.yml and never return the API key", async () => {

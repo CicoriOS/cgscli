@@ -182,6 +182,7 @@ interface PromptPayloadController {
 
 export function applyPromptPayloadTransform(payload: unknown, ctx: PromptContext | undefined, controller: PromptPayloadController): unknown {
   const provider = ctx?.model?.provider;
+  if (provider === "cgs-openai" && ctx?.model?.id === "cgs-instant") return undefined;
   if (!provider?.startsWith("cgs-") || !Object.hasOwn(CHANNEL_API, provider)) return undefined;
   const slot = systemTextContainer(provider as Channel, payload, (text) =>
     (provider !== "cgs-claude" || text.startsWith(OMP_IDENTITY_LINE)) && codingIdentityIndex(text) !== -1

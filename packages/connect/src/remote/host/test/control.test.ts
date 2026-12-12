@@ -95,6 +95,8 @@ describe("one controller per conversation", () => {
 
     // A read frame goes through to omp.
     expect((await call(host, "r1", viewer, { type: "get_state" })).success).toBe(true);
+    const denied = await call(host, "r1", viewer, { type: "switch_instant_to_main", provider: "cgs-openai", modelId: "paid" });
+    expect(denied).toMatchObject({ success: false, error: expect.stringMatching(/controlled/) });
 
     // A write with an id is refused for that id, so a pending call in the page does not wait for its timeout.
     sendFrame(host, "r1", { type: "set_thinking_level", level: "low", id: "w1" });
@@ -109,6 +111,7 @@ describe("one controller per conversation", () => {
     const log = await call(host, "d1", owner, { type: "get_log" });
     const types: string[] = log.data.commands.map((c: Frame) => c.type);
     expect(types).not.toContain("set_thinking_level");
+    expect(types).not.toContain("switch_instant_to_main");
     expect(types).not.toContain("abort");
     expect(types).not.toContain("extension_ui_response");
     expect(await controllerOf(host, id)).toMatchObject({ kind: "desktop", name: "CGS Desktop" });

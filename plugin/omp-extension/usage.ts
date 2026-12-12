@@ -16,6 +16,7 @@ import {
 } from "./account.ts";
 
 export interface DeviceUsage {
+  instant?: ClientAccountInfo["instant"];
   displayName: string;
   email: string | null;
   currency: Currency | null;
@@ -37,6 +38,7 @@ export function fromClientAccount(info: ClientAccountInfo, currency: Currency | 
       requestCount: info.wallet.requestCount,
     },
     generatedAt: info.generatedAt,
+    instant: info.instant,
     subscriptionPools: info.subscriptionPools,
   };
 }
@@ -140,6 +142,22 @@ export function buildUsageReport(provider: string, u: DeviceUsage, now = Date.no
       status: "ok",
     },
   ];
+  if (u.instant) {
+    const { quotaPercent, nextRefreshAt, status } = u.instant;
+    const resetsAt = nextRefreshAt * 1000;
+    const state = {
+      available: "", exhausted: "exhausted", suspended: "suspended",
+      budget_paused: "service paused", recharge_required: "recharge required",
+    }[status];
+    limits.push({
+      id: "instant",
+      label: `Instant ${quotaPercent.toFixed(1)}% left${state ? ` (${state})` : ""}`,
+      scope,
+      window: { id: "instant", label: "Free", resetsAt, resetLabel: `Refresh ${new Date(resetsAt).toLocaleString()}` },
+      amount: { unit: "percent", remainingFraction: quotaPercent / 100 },
+      status: status === "exhausted" ? "exhausted" : status === "available" ? "ok" : "warning",
+    });
+  }
   for (const pool of u.subscriptionPools ?? []) {
     const windows = pool.windows.length > 0 ? pool.windows : [{ id: "general", status: "unknown" as const }];
     for (const window of windows) {
@@ -170,7 +188,7 @@ export function buildUsageReport(provider: string, u: DeviceUsage, now = Date.no
     fetchedAt: u.generatedAt > 0 ? u.generatedAt * 1000 : now,
     limits,
     notes: [`Account ${u.displayName || u.email || "-"}`],
-    metadata: { currency: u.currency?.code ?? null, balance: u.balance.amount, subscriptionPools: u.subscriptionPools },
+    metadata: { currency: u.currency?.code ?? null, balance: u.balance.amount, subscriptionPools: u.subscriptionPools, instant: u.instant },
   };
 }
 
