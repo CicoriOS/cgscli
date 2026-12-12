@@ -1,0 +1,118 @@
+From 520bbb98026f331cc6805da853c08c9b4c1d7c96 Mon Sep 17 00:00:00 2001
+From: Creeper23456 <Creeper23456@outlook.com>
+Date: Sat, 12 Dec 2026 16:32:43 +0800
+Subject: [PATCH] P28: Respect an explicit title model without foreground forks
+
+Reason: ADR 0102 requires automatic titles to stay on the configured model even if unavailable. Extension configuration cannot intercept the foreground fork.
+Upstream: not submitted; generic support for a dedicated title role.
+Remove-when: upstream honors an exclusive title role across title generation and refresh.
+---
+ .../coding-agent/src/session/agent-session.ts |  6 +++++-
+ .../coding-agent/src/utils/title-generator.ts |  9 ++++++++-
+ .../test/agent-session-title-fork.test.ts     | 15 +++++++++++++++
+ .../coding-agent/test/title-generator.test.ts | 19 +++++++++++++++++++
+ 4 files changed, 47 insertions(+), 2 deletions(-)
+
+diff --git a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
+index 03ea77e..2488233 100644
+--- a/packages/coding-agent/src/session/agent-session.ts
++++ b/packages/coding-agent/src/session/agent-session.ts
+@@ -12451,7 +12451,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
+ 	 * TITLE_SYSTEM.md override. `tiny` and an override name plain titles.
+ 	 */
+ 	#cardsAutoTitles(): boolean {
+-		return cfgTitleGenerator.get(this.settings) === "fork" && this.#titleSystemPrompt === undefined;
++		return (
++			!this.settings.getModelRole("title")?.trim() &&
++			cfgTitleGenerator.get(this.settings) === "fork" &&
++			this.#titleSystemPrompt === undefined
++		);
+ 	}
+ 
+ 	/** The icons a new card may show: `title.icons`, an emoji where Nerd Fonts glyphs do not render, no card when boring. */
+diff --git a/packages/coding-agent/src/utils/title-generator.ts b/packages/coding-agent/src/utils/title-generator.ts
+index 91eee6d..7450fa8 100644
+--- a/packages/coding-agent/src/utils/title-generator.ts
++++ b/packages/coding-agent/src/utils/title-generator.ts
+@@ -19,7 +19,7 @@ import { $env, isTerminalHeadless, isWsl, logger, prompt } from "@oh-my-pi/pi-ut
+ import { cfgOffline } from "../config/auxiliary-model-policy";
+ import type { ModelRegistry } from "../config/model-registry";
+ import { roleCandidatePool } from "../config/model-roles";
+-import { formatModelStringWithRouting } from "../config/model-resolver";
++import { formatModelStringWithRouting, resolveExactModelIdentity } from "../config/model-resolver";
+ import { collectOnlineTinyCandidates, expandOnlineTinyModelFallbacks } from "../tiny/online-candidates";
+ import type { Settings } from "../config/settings";
+ import titleMarkerInstruction from "../prompts/system/title-marker-instruction.md" with { type: "text" };
+@@ -157,6 +157,13 @@ function getTitleModels(registry: ModelRegistry, settings: Settings, currentMode
+ 	const availableModels = roleCandidatePool("tiny", settings, registry);
+ 	if (availableModels.length === 0) return [];
+ 
++	// An explicit title role is exclusive, including when unavailable or blocked by offline policy.
++	const title = settings.getModelRole("title")?.trim();
++	if (title) {
++		const model = resolveExactModelIdentity(title, { getAvailable: () => availableModels });
++		return model && (!offline || model.provider === currentModel?.provider) ? [model] : [];
++	}
++
+ 	const models = collectOnlineTinyCandidates(["tiny", "commit", "smol"], settings, availableModels).map(
+ 		candidate => candidate.model,
+ 	);
+diff --git a/packages/coding-agent/test/agent-session-title-fork.test.ts b/packages/coding-agent/test/agent-session-title-fork.test.ts
+index 4d12590..7f3869b 100644
+--- a/packages/coding-agent/test/agent-session-title-fork.test.ts
++++ b/packages/coding-agent/test/agent-session-title-fork.test.ts
+@@ -106,6 +106,21 @@ function nextTitle(target: AgentSession): Promise<void> {
+ }
+ 
+ describe("AgentSession title fork", () => {
++	it("uses the explicit title model instead of forking the foreground reply or generating a card", async () => {
++		const main = createMockModel({ responses: [{ content: ["Reading the park tests first."] }] });
++		const side = createMockModel({ handler: { content: [CARD_REPLY] } });
++		const target = await createSession(main, side, {
++			modelRoles: { tiny: "anthropic/claude-sonnet-4-5", title: "anthropic/claude-haiku-4-5" },
++		});
++		const complete = vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage("<title>Park tests</title>"));
++		const titled = nextTitle(target);
++		await target.prompt(FIRST_MESSAGE);
++		await titled;
++		expect(target.sessionName).toBe("Park tests");
++		expect(complete.mock.calls.map(([model]) => model.id)).toEqual(["claude-haiku-4-5"]);
++		expect(side.calls).toHaveLength(0);
++	});
++
+ 	it("titles the session from a fork of the first reply, sharing the main request's prefix and cache key", async () => {
+ 		const main = createMockModel({ responses: [{ content: ["Reading the park tests first."] }] });
+ 		const side = createMockModel({ handler: { content: [CARD_REPLY] } });
+diff --git a/packages/coding-agent/test/title-generator.test.ts b/packages/coding-agent/test/title-generator.test.ts
+index 25bf1a4..38a8cba 100644
+--- a/packages/coding-agent/test/title-generator.test.ts
++++ b/packages/coding-agent/test/title-generator.test.ts
+@@ -55,6 +55,25 @@ afterEach(() => {
+ });
+ 
+ describe("title generator", () => {
++	it("does not substitute another model for a missing or failing title role", async () => {
++		const main = getModelOrThrow("claude-sonnet-4-5");
++		const title = getModelOrThrow("claude-haiku-4-5");
++		const settings = Settings.isolated({
++			modelRoles: { title: `anthropic/${title.id}`, tiny: `anthropic/${main.id}` },
++			"retry.fallbackChains": { title: [`anthropic/${main.id}`] },
++		});
++		const complete = vi.spyOn(ai, "completeSimple").mockResolvedValue({
++			stopReason: "error", errorMessage: "invalid request", content: [],
++		} as never);
++		for (const available of [[main], [main, title]]) {
++			const result = await generateSessionTitle(
++				"Investigate the resolver", createRegistry(main, available), settings, undefined, main,
++			);
++			expect(result).toBeNull();
++		}
++		expect(complete.mock.calls.map(([model]) => model.id)).toEqual([title.id]);
++	});
++
+ 	it("returns the marker-wrapped title without forcing a tool call", async () => {
+ 		const model = getModelOrThrow("claude-sonnet-4-5");
+ 		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockResolvedValue({
+-- 
+2.47.3
+

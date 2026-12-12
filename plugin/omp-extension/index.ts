@@ -462,6 +462,7 @@ const LAYOUT_SYNC_REPORT: Record<LayoutResult, [string, string, "info" | "warnin
   updated: ["Layout synced from the cloud; future updates will follow again.", "已从云端同步布局，今后将继续跟随云端更新。", "info"],
   "up-to-date": ["Layout already matches the cloud.", "本地布局已与云端一致。", "info"],
   "user-managed": ["Layout is user-managed.", "布局由用户管理。", "warning"],
+  "fixed-only": ["Synced fixed model roles only. The agent layout was unavailable.", "仅同步了固定模型，未获取到可用的 Agent 布局。", "warning"],
   unavailable: ["Could not fetch the layout from the cloud; nothing was changed.", "无法获取云端布局，未进行任何修改。", "error"],
 };
 

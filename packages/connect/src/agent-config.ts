@@ -1,6 +1,6 @@
 // Everything cgs writes into omp's config.yml: the distribution defaults (seeded once, only where a key is absent) and the
-// server default layout (followed until the user edits a layout-managed role, ADR 0028). Neither overrides a user's own
-// edits made through omp's settings UI (/settings, /agents, /model), which write the same file.
+// server default layout (followed until takeover, ADR 0028). Fixed web and title roles follow the server even after
+// takeover (ADR 0102).
 // Ported from the legacy src/cgs/config-writer.js (ompweb-desktop); YAML comments and unrelated keys are preserved.
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -132,7 +132,7 @@ export function seedDistributionDefaults(agentDir: string, extensionPath?: strin
 const THINKING = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"];
 const AGENT_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 
-export interface Layout { orchestrator: string; agents: { name: string; selector: string }[]; webModel: string }
+export interface Layout { orchestrator: string; agents: { name: string; selector: string }[]; webModel: string; titleModel?: string }
 
 function selector(entry: unknown, what: string): string {
   if (typeof entry === "string") {
@@ -154,7 +154,8 @@ function selector(entry: unknown, what: string): string {
  * `task.agentModelOverrides`, and `layoutTakeover`.
  */
 export function normalizeLayout(data: unknown): Layout | null {
-  if (!data || typeof data !== "object") return null;
+  const fixed = normalizeFixedModels(data);
+  if (!fixed) return null;
   const d = data as Record<string, unknown>;
   try {
     const orchestrator = selector(d.orchestrator, "orchestrator");
@@ -168,9 +169,7 @@ export function normalizeLayout(data: unknown): Layout | null {
       const sel = selector(a, name);
       if (sel) agents.push({ name, selector: sel });
     }
-    const webModel = typeof d.web_model === "string" ? d.web_model.trim() : "";
-    if (/[\s:]/.test(webModel)) return null;
-    return { orchestrator, agents, webModel };
+    return { orchestrator, agents, ...fixed };
   } catch { return null; }
 }
 /**
@@ -180,25 +179,51 @@ export function normalizeLayout(data: unknown): Layout | null {
  * With `previous` (the layout this client wrote last), what the cloud has since dropped is removed again.
  */
 export function applyLayoutToDocument(doc: YAML.Document, l: Layout, previous?: Layout): void {
+  applyOrchestration(doc, l, previous);
+  applyFixedModels(doc, l, previous);
+}
+
+function applyOrchestration(doc: YAML.Document, l: Layout, previous?: Layout): void {
   doc.setIn(["modelRoles", "default"], l.orchestrator);
   for (const a of l.agents) doc.setIn(["task", "agentModelOverrides", a.name], a.selector);
   for (const a of previous?.agents ?? []) if (!l.agents.some((n) => n.name === a.name)) doc.deleteIn(["task", "agentModelOverrides", a.name]);
-  if (l.webModel) {
-    doc.setIn(["modelRoles", "web"], l.webModel);
-    doc.setIn(["retry", "fallbackChains", "web"], [l.webModel]);
-  } else if (previous?.webModel) {
-    doc.deleteIn(["modelRoles", "web"]);
-    doc.deleteIn(["retry", "fallbackChains", "web"]);
+}
+
+type FixedModels = Pick<Layout, "webModel" | "titleModel">;
+
+function normalizeFixedModels(data: unknown): FixedModels | null {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const d = data as Record<string, unknown>;
+  const webModel = typeof d.web_model === "string" ? d.web_model.trim() : "";
+  const titleModel = typeof d.title_model === "string" ? d.title_model.trim() : "";
+  if (/[\s:]/.test(webModel) || (d.title_model !== undefined && (!titleModel || /[\s:]/.test(titleModel)))) return null;
+  return { webModel, ...(titleModel ? { titleModel } : {}) };
+}
+
+function applyFixedModels(doc: YAML.Document, next: FixedModels, previous?: FixedModels): void {
+  for (const [role, key] of [["web", "webModel"], ["title", "titleModel"]] as const) {
+    const model = next[key];
+    if (model) {
+      doc.setIn(["modelRoles", role], model);
+      doc.setIn(["retry", "fallbackChains", role], [model]);
+    } else if (previous?.[key]) {
+      doc.deleteIn(["modelRoles", role]);
+      doc.deleteIn(["retry", "fallbackChains", role]);
+    }
   }
 }
 
-/** What the layout manages in config.yml: every model role, every agent override and the web fallback chain. */
-export interface Managed { roles: Record<string, unknown>; agents: Record<string, unknown>; webFallback: unknown }
+/** Snapshot of the local roles subject to takeover, including user-added roles. */
+export interface Managed { roles: Record<string, unknown>; agents: Record<string, unknown> }
+
+function takeoverSnapshot({ roles: { web: _web, title: _title, ...roles }, agents }: Managed): Managed {
+  return { roles, agents };
+}
 
 function managedOf(doc: YAML.Document): Managed {
   const js = (doc.toJS() ?? {}) as Record<string, any>;
   const map = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
-  return { roles: map(js.modelRoles), agents: map(js.task?.agentModelOverrides), webFallback: js.retry?.fallbackChains?.web ?? null };
+  return takeoverSnapshot({ roles: map(js.modelRoles), agents: map(js.task?.agentModelOverrides) });
 }
 
 /** JSON with sorted keys, so two values compare equal whatever order their keys were written in. */
@@ -220,11 +245,11 @@ function writeState(agentDir: string, patch: Record<string, unknown>): void {
 
 interface LayoutState { hash: string; applied: Layout; snapshot: Managed }
 
-async function fetchLayout(o: ApplyLayoutOptions): Promise<Layout | null> {
-  if (o.layout !== undefined) return normalizeLayout(o.layout);
+async function fetchLayout(o: ApplyLayoutOptions): Promise<unknown> {
+  if (o.layout !== undefined) return o.layout;
   try {
     const boot = await fetchBootstrap(o.fetch, o.baseUrl, o.accessToken, { signal: o.signal, allowEmpty: true });
-    return normalizeLayout(boot.layout);
+    return boot.layout;
   } catch {
     return null;
   }
@@ -242,18 +267,16 @@ export interface ApplyLayoutOptions {
   force?: boolean;
 }
 
-export type LayoutResult = "applied" | "updated" | "up-to-date" | "user-managed" | "unavailable";
+export type LayoutResult = "applied" | "updated" | "up-to-date" | "user-managed" | "fixed-only" | "unavailable";
 /**
  * Keep the config's model layout in step with the server's (ADR 0028). Until the user changes any layout-managed role in
- * config.yml (a model role, an agent override, the web fallback chain) every login or start applies what the cloud now
- * says. The first difference from what this client last wrote marks the agent dir `layoutTakeover` in state.json, for good:
- * from then on nothing is fetched and nothing is rewritten. The check reads only local files, so it works offline.
- * A failed fetch or an unusable layout changes nothing; the next login or start tries again. With `force` the user's edits
+ * config.yml, every login or start applies what the cloud now says. Takeover freezes orchestration, but
+ * configured web/title models still follow the cloud. Takeover detection also works offline.
+ * A failed fetch leaves the configured models unchanged; the next login or start tries again. With `force` the user's edits
  * are overwritten and the takeover is cleared, so the dir follows the cloud again.
  */
 export async function applyDefaultLayout(o: ApplyLayoutOptions): Promise<LayoutResult> {
   const state = readState(o.agentDir);
-  if (state.layoutTakeover && !o.force) return "user-managed";
   const file = configFile(o.agentDir);
   const prior = state.layout as LayoutState | undefined;
   const takeOver = (reason: string): LayoutResult => {
@@ -261,11 +284,30 @@ export async function applyDefaultLayout(o: ApplyLayoutOptions): Promise<LayoutR
     return "user-managed";
   };
 
-  if (!o.force && prior && stable(managedOf(loadDoc(file).doc)) !== stable(prior.snapshot)) return takeOver("a layout-managed role was changed in config.yml");
-  const layout = await fetchLayout(o);
-  if (!layout) return "unavailable";
-  const hash = createHash("sha256").update(stable(layout)).digest("hex");
+  const raw = await fetchLayout(o);
+  const layout = normalizeLayout(raw);
   const { doc, text } = loadDoc(file);
+  let taken = !o.force && Boolean(state.layoutTakeover);
+  if (!taken && !o.force && prior && stable(managedOf(doc)) !== stable(takeoverSnapshot(prior.snapshot))) {
+    takeOver("a layout-managed role was changed in config.yml");
+    taken = true;
+  }
+  const fixed = layout ?? (raw && typeof raw === "object" && ("web_model" in raw || "title_model" in raw)
+    ? normalizeFixedModels(raw) : null);
+  const previousFixed = (state.fixedModels as FixedModels | undefined) ?? prior?.applied;
+  if (fixed && (fixed.webModel || fixed.titleModel || previousFixed?.webModel || previousFixed?.titleModel)) {
+    const { webModel, titleModel } = fixed;
+    const models: FixedModels = { webModel, ...(titleModel ? { titleModel } : {}) };
+    applyFixedModels(doc, models, previousFixed);
+    saveDoc(file, doc, text);
+    if (stable(state.fixedModels) !== stable(models)) writeState(o.agentDir, { fixedModels: models });
+    if (!layout && !taken) return "fixed-only";
+  }
+  if (!layout) return taken ? "user-managed" : "unavailable";
+  if (taken) {
+    return "user-managed";
+  }
+  const hash = createHash("sha256").update(stable({ orchestrator: layout.orchestrator, agents: layout.agents })).digest("hex");
 
   if (!o.force && !prior && state.defaultsApplied === true) {
     // Installed before ADR 0028: follow only when the config is exactly what this layout writes.
@@ -275,9 +317,12 @@ export async function applyDefaultLayout(o: ApplyLayoutOptions): Promise<LayoutR
     writeState(o.agentDir, { defaultsApplied: undefined, layout: { hash, applied: layout, snapshot: managedOf(doc) } satisfies LayoutState });
     return "up-to-date";
   }
-  if (!o.force && prior?.hash === hash) return "up-to-date";
+  if (!o.force && prior?.hash === hash) {
+    return "up-to-date";
+  }
 
-  applyLayoutToDocument(doc, layout, prior?.applied);
+  // Fixed roles already used their own last snapshot above. The orchestration snapshot can be older.
+  applyOrchestration(doc, layout, prior?.applied);
   saveDoc(file, doc, text);
   writeState(o.agentDir, { defaultsApplied: undefined, layoutTakeover: undefined, layout: { hash, applied: layout, snapshot: managedOf(doc) } satisfies LayoutState });
   return prior ? "updated" : "applied";

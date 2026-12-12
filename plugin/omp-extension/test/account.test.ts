@@ -194,20 +194,46 @@ test("layout: follows the cloud while the user changes nothing; comments and unr
   expect(fs.readFileSync(file, "utf8")).toContain("# mine");
 });
 
-test("layout: changing even one role locks it for good, with no further fetch, even offline", async () => {
+test("layout: takeover preserves orchestration while web and title keep syncing", async () => {
   const agentDir = tmp(), { file, state } = layoutOf(agentDir);
   let calls = 0;
   const at = (layout: unknown) => ({ agentDir, baseUrl: "https://x", accessToken: "k", fetch: async () => { calls++; return Response.json({ models: {}, layout }); } });
-  expect(await applyDefaultLayout(at(LAYOUT))).toBe("applied");
+  const fixed = { ...LAYOUT, title_model: "cgs-antigravity/title-one" };
+  expect(await applyDefaultLayout(at(fixed))).toBe("applied");
+  const editFixed = (text: string) => text.replaceAll("cgs-antigravity/gemini-w", "other/web").replaceAll("cgs-antigravity/title-one", "other/title");
+  fs.writeFileSync(file, editFixed(fs.readFileSync(file, "utf8")));
+  expect(await applyDefaultLayout(at(fixed))).toBe("up-to-date");
+  expect(YAML.parse(fs.readFileSync(file, "utf8"))).toMatchObject({
+    modelRoles: { web: LAYOUT.web_model, title: fixed.title_model },
+    retry: { fallbackChains: { web: [LAYOUT.web_model], title: [fixed.title_model] } },
+  });
   fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("cgs-openai/deepseek-x:max", "cgs-openai/mine"));
   calls = 0;
-  expect(await applyDefaultLayout(at(NEXT))).toBe("user-managed");
-  expect(calls).toBe(0);
+  const next = { ...NEXT, web_model: "cgs-antigravity/web-two", title_model: "cgs-antigravity/title-two" };
+  expect(await applyDefaultLayout(at(next))).toBe("user-managed");
+  expect(calls).toBe(1);
   expect(JSON.parse(fs.readFileSync(state, "utf8")).layoutTakeover.at).toBeString();
-  expect(await applyDefaultLayout(at(NEXT))).toBe("user-managed");
+  expect(await applyDefaultLayout(at(next))).toBe("user-managed");
   expect(await applyDefaultLayout({ agentDir, baseUrl: "https://x", accessToken: "k", fetch: async () => { throw new Error("offline"); } })).toBe("user-managed");
-  expect(YAML.parse(fs.readFileSync(file, "utf8")).task.agentModelOverrides.task).toBe("cgs-openai/mine");
-  expect(calls).toBe(0);
+  expect(YAML.parse(fs.readFileSync(file, "utf8"))).toMatchObject({
+    modelRoles: { default: "cgs-claude/claude-a:off", web: next.web_model, title: next.title_model },
+    task: { agentModelOverrides: { task: "cgs-openai/mine" } },
+  });
+  expect(await applyDefaultLayout(at(NEXT))).toBe("user-managed");
+  expect(YAML.parse(fs.readFileSync(file, "utf8")).modelRoles).toEqual({ default: "cgs-claude/claude-a:off" });
+  expect(await applyDefaultLayout(at({ title_model: fixed.title_model }))).toBe("user-managed");
+  expect(YAML.parse(fs.readFileSync(file, "utf8")).modelRoles.title).toBe(fixed.title_model);
+});
+
+test("layout: partial sync reports fixed roles without resetting orchestration or clearing them on malformed data", async () => {
+  const agentDir = tmp(), { file } = layoutOf(agentDir);
+  const sync = (layout: unknown) => applyDefaultLayout({ agentDir, baseUrl: "https://x", accessToken: "k", force: true, layout, fetch: async () => Response.error() });
+  await sync(LAYOUT);
+  expect(await sync({ title_model: "cgs-antigravity/title" })).toBe("fixed-only");
+  expect(await sync({})).toBe("unavailable");
+  const cfg = YAML.parse(fs.readFileSync(file, "utf8"));
+  expect(cfg.modelRoles).toEqual({ default: "cgs-claude/claude-a:off", title: "cgs-antigravity/title" });
+  expect(cfg.retry.fallbackChains.title).toEqual(["cgs-antigravity/title"]);
 });
 
 test("layout: any added, removed or edited role counts as taking over", async () => {
@@ -215,7 +241,6 @@ test("layout: any added, removed or edited role counts as taking over", async ()
     (t: string) => t.replace("agentModelOverrides:\n    task:", "agentModelOverrides:\n    mine: a/b\n    task:"),
     (t: string) => t.replace(/\n {4}task: .*/, ""),
     (t: string) => t.replace("default: cgs-claude/claude-a:off", "default: other/model"),
-    (t: string) => t.replace("web: cgs-antigravity/gemini-w", "web: other/web"),
   ]) {
     const agentDir = tmp(), { file } = layoutOf(agentDir);
     const at = { agentDir, baseUrl: "https://x", accessToken: "k", fetch: async () => Response.json({ models: {}, layout: LAYOUT }) };
