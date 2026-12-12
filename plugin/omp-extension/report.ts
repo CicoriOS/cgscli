@@ -152,7 +152,7 @@ async function desktopSession(root: string, sessionPath?: string, sessionId?: st
   throw new Error("report_invalid_session");
 }
 
-const LOG_NAME = /^(?:omp(?:[.-][\w.-]+)?|cgsconnect(?:[.-][\w.-]+)?|daemon(?:[.-][\w.-]+)?)\.log(?:\.\d+)?$/i;
+const LOG_NAME = /^(?:cgs\.\d{4}-\d{2}-\d{2}\.\d+|(?:omp|cgsconnect|daemon)(?:[.-][\w.-]+)?)\.log(?:\.\d+)?$/i;
 
 async function recentLogs(roots: readonly string[]): Promise<string[]> {
   const candidates = new Map<string, number>();

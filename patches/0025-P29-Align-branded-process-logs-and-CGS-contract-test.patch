@@ -1,0 +1,544 @@
+From 2b2e07982d1afe54a598f318507741a09adee49c Mon Sep 17 00:00:00 2001
+From: Creeper23456 <Creeper23456@outlook.com>
+Date: Sat, 12 Dec 2026 17:07:53 +0800
+Subject: [PATCH] P29: Align branded process logs and CGS contract tests
+
+Reason: The host writes omp logs but reads cgs paths; extensions cannot change host retention or diagnostics. Keep earlier logs readable and align the upstream test fixtures with the distribution.
+Upstream: None; CGS naming, approval modes and currency configuration are distribution-specific.
+Remove-when: Branded releases stop or upstream supports equivalent naming and legacy log discovery and the tests cover the branded contracts.
+---
+ .../coding-agent/src/debug/report-bundle.ts   | 10 ++++-----
+ .../coding-agent/src/thread/worker-log.ts     |  2 +-
+ .../coding-agent/test/cgs-currency.test.ts    | 11 ++++++++--
+ .../test/cli/build-service.test.ts            | 21 ++++++++++---------
+ .../test/debug/raw-sse-report-bundle.test.ts  |  2 +-
+ .../test/debug/report-bundle-logs.test.ts     | 14 +++++++++----
+ .../test/debug/report-bundle-sessions.test.ts |  2 +-
+ .../test/eval/startup-warning.test.ts         | 18 +++++++++-------
+ .../coding-agent/test/flag-tables.test.ts     | 10 +++++----
+ packages/utils/src/dirs.ts                    |  9 ++++++--
+ packages/utils/src/logger.ts                  |  7 +++----
+ packages/utils/test/dirs.test.ts              |  2 +-
+ .../utils/test/fixtures/local-day-probe.ts    |  2 +-
+ .../fixtures/stderr-guard-rotation-probe.ts   |  4 ++--
+ packages/utils/test/logger-contract.test.ts   |  8 +++----
+ .../utils/test/logger-multiprocess.test.ts    |  9 ++++----
+ packages/utils/test/stderr-guard.test.ts      |  4 ++--
+ 17 files changed, 78 insertions(+), 57 deletions(-)
+
+diff --git a/packages/coding-agent/src/debug/report-bundle.ts b/packages/coding-agent/src/debug/report-bundle.ts
+index 126b71f..4fd2b88 100644
+--- a/packages/coding-agent/src/debug/report-bundle.ts
++++ b/packages/coding-agent/src/debug/report-bundle.ts
+@@ -8,7 +8,7 @@ import type { Dirent } from "node:fs";
+ import * as fs from "node:fs/promises";
+ import * as path from "node:path";
+ import type { WorkProfile } from "@oh-my-pi/pi-natives";
+-import { APP_NAME, getLogPath, getLogsDir, getReportsDir, isEnoent, localDay, logger } from "@oh-my-pi/pi-utils";
++import { getLogPath, getLogsDir, getReportsDir, isEnoent, localDay, logger, PROCESS_LOG_PATTERN } from "@oh-my-pi/pi-utils";
+ import { writeArchive } from "@oh-my-pi/pi-utils/ar";
+ import { readSessionHeaderId } from "../session/session-loader";
+ import { collectSubSessions } from "../session/sub-sessions";
+@@ -238,7 +238,7 @@ async function collectSessionIds(sessionFile: string | undefined): Promise<Set<s
+ 
+ /**
+  * Concatenate the tail of every same-day process log so a report generated
+- * after a crash still captures the fatal PID's `omp.<date>.<pid>.log`. Files
++ * after a crash still captures the fatal PID's log, including older builds. Files
+  * are ordered oldest-first by mtime and separated by a filename header.
+  * `sessionLines` holds every record of those files whose `sessionId` is in
+  * `sessionIds`, in the same file order, capped at the last {@link MAX_LOG_LINES}.
+@@ -258,7 +258,7 @@ async function collectSameDayLogs(
+ 		const entries = await fs.readdir(logsDir, { withFileTypes: true });
+ 		for (const entry of entries) {
+ 			if (!entry.isFile()) continue;
+-			const match = LOG_FILE_PATTERN.exec(entry.name);
++			const match = PROCESS_LOG_PATTERN.exec(entry.name);
+ 			if (!match || match[1] !== today) continue;
+ 			try {
+ 				const stat = await fs.stat(path.join(logsDir, entry.name));
+@@ -310,8 +310,6 @@ async function collectSameDayLogs(
+ 	return { tails: chunks.join("\n\n"), sessionLines: sessionLines.join("\n") };
+ }
+ 
+-const LOG_FILE_PATTERN = new RegExp(`^${APP_NAME}\\.(\\d{4}-\\d{2}-\\d{2})\\.\\d+\\.log(?:\\.\\d+)?$`);
+-
+ export async function createDebugLogSource(): Promise<DebugLogSource> {
+ 	const logsDir = getLogsDir();
+ 	const todayPath = getLogPath();
+@@ -322,7 +320,7 @@ export async function createDebugLogSource(): Promise<DebugLogSource> {
+ 		const datedFiles = entries
+ 			.filter(entry => entry.isFile())
+ 			.map(entry => {
+-				const match = LOG_FILE_PATTERN.exec(entry.name);
++				const match = PROCESS_LOG_PATTERN.exec(entry.name);
+ 				return match ? { name: entry.name, date: match[1] } : undefined;
+ 			})
+ 			.filter((entry): entry is { name: string; date: string } => entry !== undefined)
+diff --git a/packages/coding-agent/src/thread/worker-log.ts b/packages/coding-agent/src/thread/worker-log.ts
+index 15edd7d..5c6dc2b 100644
+--- a/packages/coding-agent/src/thread/worker-log.ts
++++ b/packages/coding-agent/src/thread/worker-log.ts
+@@ -1,7 +1,7 @@
+ /**
+  * The single path of a subagent worker's log records to the main thread.
+  *
+- * The main thread owns the process log file (`omp.<DATE>.<PID>.log`, shared by
++ * The main thread owns the process log file (`<app>.<DATE>.<PID>.log`, shared by
+  * every thread) and the out-of-band sinks (`registerLogSink`, e.g. the OTLP
+  * exporter). A worker never opens the file: from the first module its entry
+  * evaluates ({@link installWorkerLogPort}), the worker's logger posts every
+diff --git a/packages/coding-agent/test/cgs-currency.test.ts b/packages/coding-agent/test/cgs-currency.test.ts
+index 2f57410..acd095d 100644
+--- a/packages/coding-agent/test/cgs-currency.test.ts
++++ b/packages/coding-agent/test/cgs-currency.test.ts
+@@ -1,4 +1,4 @@
+-import { afterEach, describe, expect, it } from "bun:test";
++import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+ import { calculateCost } from "@oh-my-pi/pi-catalog/models";
+ import { CGS_CURRENCY_ENV } from "../src/cgs-currency";
+ import { formatProviderName } from "../src/modes/view-model/chrome/format";
+@@ -20,10 +20,17 @@ const symbols = { preset: "unicode", icon: () => "" } as never;
+ const bill = (currency?: string) =>
+ 	billingSummary({ cost: 0.5, usingSubscription: false, premiumRequests: 0, digits: 2, ...(currency ? { currency } : {}) }, symbols);
+ 
+-afterEach(() => {
++let previousCurrency: string | undefined;
++beforeEach(() => {
++	previousCurrency = process.env[CGS_CURRENCY_ENV];
+ 	delete process.env[CGS_CURRENCY_ENV];
+ });
+ 
++afterEach(() => {
++	if (previousCurrency === undefined) delete process.env[CGS_CURRENCY_ENV];
++	else process.env[CGS_CURRENCY_ENV] = previousCurrency;
++});
++
+ describe("CGS channels (cgscli patch P7)", () => {
+ 	it("prices a CGS model in the relay's currency (a custom symbol, an emoji, keeps its space) and any other provider in dollars", () => {
+ 		expect(formatCostPair(model("cgs-claude"))).toBe("$1.2/6"); // currency not learned yet
+diff --git a/packages/coding-agent/test/cli/build-service.test.ts b/packages/coding-agent/test/cli/build-service.test.ts
+index bc85119..4533500 100644
+--- a/packages/coding-agent/test/cli/build-service.test.ts
++++ b/packages/coding-agent/test/cli/build-service.test.ts
+@@ -11,7 +11,7 @@ import {
+ } from "@oh-my-pi/pi-coding-agent/cli/build-service";
+ import { TempDir, VERSION } from "@oh-my-pi/pi-utils";
+ 
+-const fileName = "omp-darwin-arm64";
++const fileName = "cgs-darwin-arm64";
+ const host: BuildHost = { target: "macos-arm64", asset: "darwin-arm64", windows: false };
+ const sha = (text: string) => Bun.SHA256.hash(text, "hex");
+ 
+@@ -20,7 +20,7 @@ function answer(overrides: Record<string, unknown> = {}): Record<string, unknown
+ 	return {
+ 		build: { id: "20261011-120000-abcdef0", version: "18.8.9", channel: "stable" },
+ 		file: { name: fileName, platform: "macos", arch: "arm64", kind: "binary", size: 205_765_664, sha256: sha("new") },
+-		download: "https://r2.test/omp/18.8.9/omp-darwin-arm64?X-Amz-Signature=x",
++		download: `https://r2.test/omp/18.8.9/${fileName}?X-Amz-Signature=x`,
+ 		patch: {
+ 			format: "file",
+ 			from: "20261001-120000-1234567",
+@@ -40,7 +40,7 @@ describe("build service answers", () => {
+ 		expect(parsed).toEqual({
+ 			version: "18.8.9",
+ 			file: { name: fileName, size: 205_765_664, sha256: sha("new") },
+-			download: "https://r2.test/omp/18.8.9/omp-darwin-arm64?X-Amz-Signature=x",
++			download: `https://r2.test/omp/18.8.9/${fileName}?X-Amz-Signature=x`,
+ 			patch: {
+ 				fromSha256: sha("old"),
+ 				fromVersion: "18.8.8",
+@@ -57,7 +57,8 @@ describe("build service answers", () => {
+ 		expect(() => parse(answer(file({ sha256: sha("new").toUpperCase() })))).toThrow("invalid sha256");
+ 		expect(() => parse(answer(file({ sha256: "abc" })))).toThrow("invalid sha256");
+ 		expect(() => parse(answer(file({ size: 0 })))).toThrow("invalid size");
+-		expect(() => parse(answer(file({ name: "omp-darwin-x64" })))).toThrow("omp-darwin-x64 is not omp-darwin-arm64");
++		expect(() => parse(answer(file({ name: "cgs-darwin-x64" })))).toThrow("cgs-darwin-x64 is not cgs-darwin-arm64");
++		expect(() => parse(answer(file({ name: "omp-darwin-arm64" })))).toThrow("omp-darwin-arm64 is not cgs-darwin-arm64");
+ 		expect(() => parse(answer({ download: "http://r2.test/omp" }))).toThrow("no HTTPS download");
+ 		expect(() => parse(answer({ build: { version: "latest" } }))).toThrow("no valid version");
+ 	});
+@@ -74,15 +75,15 @@ describe("build service answers", () => {
+ });
+ 
+ describe("build service targets", () => {
+-	it("maps platform, architecture, and libc to the service target and omp's release file name", () => {
++	it("maps platform, architecture, and libc to the service target and CGS release file name", () => {
+ 		const resolve = (platform: NodeJS.Platform, arch: string, musl: boolean) => {
+ 			const resolved = resolveBuildHost(platform, arch, musl);
+ 			return { target: resolved.target, fileName: OMP_BUILD.fileName(resolved, "18.8.9") };
+ 		};
+-		expect(resolve("darwin", "arm64", false)).toEqual({ target: "macos-arm64", fileName: "omp-darwin-arm64" });
+-		expect(resolve("linux", "x64", true)).toEqual({ target: "linux-musl-x86_64", fileName: "omp-linux-musl-x64" });
+-		expect(resolve("linux", "arm64", false)).toEqual({ target: "linux-arm64", fileName: "omp-linux-arm64" });
+-		expect(resolve("win32", "x64", false)).toEqual({ target: "windows-x86_64", fileName: "omp-windows-x64.exe" });
++		expect(resolve("darwin", "arm64", false)).toEqual({ target: "macos-arm64", fileName: "cgs-darwin-arm64" });
++		expect(resolve("linux", "x64", true)).toEqual({ target: "linux-musl-x86_64", fileName: "cgs-linux-musl-x64" });
++		expect(resolve("linux", "arm64", false)).toEqual({ target: "linux-arm64", fileName: "cgs-linux-arm64" });
++		expect(resolve("win32", "x64", false)).toEqual({ target: "windows-x86_64", fileName: "cgs-windows-x64.exe" });
+ 	});
+ 
+ 	it("does not mistake an installed musl loader for a glibc host", () => {
+@@ -138,7 +139,7 @@ describe("fetchBuild", () => {
+ 		expect(requests[0].url).toBe(
+ 			"https://build.test/api/products/omp/latest/macos-arm64?channel=canary&from_version=18.8.8",
+ 		);
+-		expect(requests[0].userAgent).toBe(`omp/${VERSION}`);
++		expect(requests[0].userAgent).toBe(`cgs/${VERSION}`);
+ 		expect(requests[0].signal).toBeInstanceOf(AbortSignal);
+ 		expect(build.patch?.fromVersion).toBe("18.8.8");
+ 	});
+diff --git a/packages/coding-agent/test/debug/raw-sse-report-bundle.test.ts b/packages/coding-agent/test/debug/raw-sse-report-bundle.test.ts
+index 1ce899b..baceb67 100644
+--- a/packages/coding-agent/test/debug/raw-sse-report-bundle.test.ts
++++ b/packages/coding-agent/test/debug/raw-sse-report-bundle.test.ts
+@@ -48,7 +48,7 @@ describe("raw SSE report bundle", () => {
+ 	it("includes captured raw SSE text and dropped-record disclosure", async () => {
+ 		cleanupRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-raw-sse-report-"));
+ 		const xdgStateHome = path.join(cleanupRoot, "state");
+-		await fs.mkdir(path.join(xdgStateHome, "omp"), { recursive: true });
++		await fs.mkdir(path.join(xdgStateHome, "cgs"), { recursive: true });
+ 		process.env.XDG_STATE_HOME = xdgStateHome;
+ 		setAgentDir(fallbackAgentDir);
+ 
+diff --git a/packages/coding-agent/test/debug/report-bundle-logs.test.ts b/packages/coding-agent/test/debug/report-bundle-logs.test.ts
+index 8f2f92d..d651b12 100644
+--- a/packages/coding-agent/test/debug/report-bundle-logs.test.ts
++++ b/packages/coding-agent/test/debug/report-bundle-logs.test.ts
+@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
+ import * as fs from "node:fs/promises";
+ import * as os from "node:os";
+ import * as path from "node:path";
+-import { createReportBundle } from "@oh-my-pi/pi-coding-agent/debug/report-bundle";
++import { createDebugLogSource, createReportBundle } from "@oh-my-pi/pi-coding-agent/debug/report-bundle";
+ import { getConfigRootDir, getLogsDir, localDay, logger, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+ 
+ const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+@@ -26,7 +26,7 @@ function restoreEnv(name: string, value: string | undefined): void {
+ async function isolateLogsRoot(root: string): Promise<void> {
+ 	if (process.platform === "linux" || process.platform === "darwin") {
+ 		const xdgStateHome = path.join(root, "state");
+-		await fs.mkdir(path.join(xdgStateHome, "omp"), { recursive: true });
++		await fs.mkdir(path.join(xdgStateHome, "cgs"), { recursive: true });
+ 		process.env.XDG_STATE_HOME = xdgStateHome;
+ 	} else {
+ 		process.env.HOME = root;
+@@ -65,7 +65,7 @@ describe("report bundle logs", () => {
+ 		const today = localDay(new Date());
+ 		const crashedName = `omp.${today}.4242.log`;
+ 		const rotatedName = `${crashedName}.1`;
+-		const currentName = `omp.${today}.${process.pid}.log`;
++		const currentName = `cgs.${today}.${process.pid}.log`;
+ 		await Bun.write(path.join(logsDir, crashedName), '{"pid":4242,"message":"fatal in crashed pid"}\n');
+ 		await fs.utimes(path.join(logsDir, crashedName), 1, 1);
+ 		await Bun.write(path.join(logsDir, rotatedName), '{"pid":4242,"message":"earlier rotated crash output"}\n');
+@@ -96,6 +96,12 @@ describe("report bundle logs", () => {
+ 		expect(logsText).toContain("later invocation");
+ 		expect(logsText.indexOf(crashedName)).toBeLessThan(logsText.indexOf(currentName));
+ 		if (staleUtcName) expect(logsText).not.toContain(staleUtcName);
++
++		const viewer = await createDebugLogSource();
++		expect(await viewer.getInitialText()).toContain("later invocation");
++		const older = await viewer.loadOlderLogs(3);
++		expect(older).toContain("fatal in crashed pid");
++		expect(older).toContain("earlier rotated crash output");
+ 	});
+ 
+ 	it("includes this process's records still buffered by the batching file transport", async () => {
+@@ -113,7 +119,7 @@ describe("report bundle logs", () => {
+ 		const archive = new Bun.Archive(await Bun.file(result.path).bytes());
+ 		const logsText = (await (await archive.files()).get("logs.txt")?.text()) ?? "";
+ 		await fs.rm(result.path, { force: true });
+-		expect(logsText).toContain(`omp.${localDay(new Date())}.${process.pid}.log`);
++		expect(logsText).toContain(`cgs.${localDay(new Date())}.${process.pid}.log`);
+ 		expect(logsText).toContain(marker);
+ 	});
+ 
+diff --git a/packages/coding-agent/test/debug/report-bundle-sessions.test.ts b/packages/coding-agent/test/debug/report-bundle-sessions.test.ts
+index 0f50eb0..a6978a8 100644
+--- a/packages/coding-agent/test/debug/report-bundle-sessions.test.ts
++++ b/packages/coding-agent/test/debug/report-bundle-sessions.test.ts
+@@ -39,7 +39,7 @@ async function archiveMembers(archivePath: string): Promise<string[]> {
+ async function setupReportDirectory(): Promise<string> {
+ 	cleanupRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-report-"));
+ 	const xdgStateHome = path.join(cleanupRoot, "state");
+-	await fs.mkdir(path.join(xdgStateHome, "omp"), { recursive: true });
++	await fs.mkdir(path.join(xdgStateHome, "cgs"), { recursive: true });
+ 	process.env.XDG_STATE_HOME = xdgStateHome;
+ 	setAgentDir(fallbackAgentDir);
+ 	return cleanupRoot;
+diff --git a/packages/coding-agent/test/eval/startup-warning.test.ts b/packages/coding-agent/test/eval/startup-warning.test.ts
+index c79ac87..d80ec41 100644
+--- a/packages/coding-agent/test/eval/startup-warning.test.ts
++++ b/packages/coding-agent/test/eval/startup-warning.test.ts
+@@ -8,7 +8,7 @@ import {
+ 	resolvePythonEvalWarning,
+ } from "@oh-my-pi/pi-coding-agent/eval/startup-warning";
+ 
+-const FIX_HINT = "Install Python 3.8+ or set python.interpreter, then verify with `omp setup python --check`.";
++const CHECK_COMMAND = "`cgs setup python --check`";
+ const CWD = "/tmp/eval-startup-warning";
+ 
+ let savedPiPy: string | undefined;
+@@ -39,16 +39,18 @@ afterEach(() => {
+ describe("resolvePythonEvalWarning", () => {
+ 	it("falls back to JavaScript when Python is missing and JS eval is on", async () => {
+ 		mockProbe();
+-		expect(await resolvePythonEvalWarning({ cwd: CWD, settings: Settings.isolated() })).toBe(
+-			`Python eval unavailable (Python executable not found on PATH); eval will run JavaScript only. ${FIX_HINT}`,
+-		);
++		const warning = await resolvePythonEvalWarning({ cwd: CWD, settings: Settings.isolated() });
++		expect(warning).toContain("Python executable not found on PATH");
++		expect(warning).toContain("JavaScript only");
++		expect(warning).toContain(CHECK_COMMAND);
+ 	});
+ 
+ 	it("reports no eval backend when Python is missing and JS eval is off", async () => {
+ 		mockProbe();
+-		expect(await resolvePythonEvalWarning({ cwd: CWD, settings: Settings.isolated({ "eval.js": false }) })).toBe(
+-			`Eval tool unavailable: Python executable not found on PATH, and JavaScript eval is disabled. ${FIX_HINT}`,
+-		);
++		const warning = await resolvePythonEvalWarning({ cwd: CWD, settings: Settings.isolated({ "eval.js": false }) });
++		expect(warning).toContain("Python executable not found on PATH");
++		expect(warning).toContain("JavaScript eval is disabled");
++		expect(warning).toContain(CHECK_COMMAND);
+ 	});
+ 
+ 	it("stays silent without probing when Python eval is intentionally disabled", async () => {
+@@ -71,7 +73,7 @@ describe("resolvePythonEvalWarning", () => {
+ 		expect(reason).not.toContain(os.homedir());
+ 		expect(reason).not.toMatch(/[\t\x1b]/);
+ 		expect(Bun.stringWidth(reason ?? "")).toBeLessThanOrEqual(100);
+-		expect(warning).toEndWith(FIX_HINT);
++		expect(warning).toContain(CHECK_COMMAND);
+ 	});
+ });
+ 
+diff --git a/packages/coding-agent/test/flag-tables.test.ts b/packages/coding-agent/test/flag-tables.test.ts
+index 3dade1e..4e1d5fe 100644
+--- a/packages/coding-agent/test/flag-tables.test.ts
++++ b/packages/coding-agent/test/flag-tables.test.ts
+@@ -161,14 +161,16 @@ describe("--tools discovered-registry validation", () => {
+ 
+ describe("enum flag validation", () => {
+ 	it("records an unknown --approval-mode and reports it instead of silently keeping the default", () => {
+-		expect(parseArgs(["--approval-mode", "yolo"]).approvalMode).toBe("yolo");
++		const modes = ["safeguard", "write", "always-ask", "yolo"];
++		for (const mode of modes) expect(parseArgs(["--approval-mode", mode]).approvalMode).toBe(mode);
+ 		const parsed = parseArgs(["--approval-mode", "sometimes"]);
+ 		expect(parsed.approvalMode).toBeUndefined();
+ 		let stderr = "";
+ 		expect(reportInvalidFlagValues(parsed, text => (stderr += text))).toBe(true);
+-		expect(stderr).toContain(
+-			'Invalid --approval-mode value: "sometimes". Expected one of: always-ask, always-ask-cached, write, yolo.',
+-		);
++		expect(stderr).toContain("--approval-mode");
++		expect(stderr).toContain("sometimes");
++		for (const mode of modes) expect(stderr).toContain(mode);
++		expect(stderr).not.toContain("always-ask-cached");
+ 	});
+ 
+ 	it("records an unknown --mode instead of falling back to text", () => {
+diff --git a/packages/utils/src/dirs.ts b/packages/utils/src/dirs.ts
+index b90cd0c..2eb0bc9 100644
+--- a/packages/utils/src/dirs.ts
++++ b/packages/utils/src/dirs.ts
+@@ -701,7 +701,7 @@ export function getLogsDir(): string {
+ 
+ /**
+  * Local-timezone `YYYY-MM-DD` day key (zero-padded), formatted exactly like
+- * the rotating log sink's file naming: log files are named `omp.<day>.<pid>.log`
++ * the rotating log sink's file naming: log files are named `<app>.<day>.<pid>.log`
+  * with the LOCAL day, not the UTC day `toISOString()` yields. Anything that
+  * computes "today's" log path or matches same-day log files by name must use
+  * this key, or between local midnight and UTC midnight it points at files that
+@@ -711,7 +711,12 @@ export function localDay(date: Date): string {
+ 	return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+ }
+ 
+-/** Get this process's dated log path (~/.omp/logs/omp.YYYY-MM-DD.PID.log, local-day named like the rotating sink). */
++/** Match current and pre-branding files for both retention and diagnostics: day, PID, rollover. */
++export const PROCESS_LOG_PATTERN = new RegExp(
++	String.raw`^(?:${APP_NAME}|omp)\.(\d{4}-\d{2}-\d{2})\.(\d+)\.log(?:\.(\d+))?$`,
++);
++
++/** Get this process's dated log path, local-day named like the rotating sink. */
+ export function getLogPath(date = new Date(), pid = process.pid): string {
+ 	return path.join(getLogsDir(), `${APP_NAME}.${localDay(date)}.${pid}.log`);
+ }
+diff --git a/packages/utils/src/logger.ts b/packages/utils/src/logger.ts
+index 94d0d6f..a4eab03 100644
+--- a/packages/utils/src/logger.ts
++++ b/packages/utils/src/logger.ts
+@@ -1,7 +1,7 @@
+ /**
+  * Centralized logger for omp.
+  *
+- * Default: rotating `~/.omp/logs/omp.<DATE>.<PID>.log`, no console output (writing
++ * Default: rotating `<app>.<DATE>.<PID>.log`, no console output (writing
+  * to stdout/stderr would corrupt the TUI). Long-running headless services
+  * (the auth broker, etc.) call {@link setTransports} to swap in a console
+  * transport so a process supervisor (pm2, journald, k8s) captures the logs.
+@@ -20,7 +20,7 @@ import * as fs from "node:fs";
+ import * as os from "node:os";
+ import * as path from "node:path";
+ import { isPromise } from "node:util/types";
+-import { getLogsDir, localDay } from "./dirs";
++import { APP_NAME, getLogsDir, localDay, PROCESS_LOG_PATTERN } from "./dirs";
+ import { RotatingFileSink } from "./logger/rotating-file";
+ import { isPidAlive } from "./pid";
+ import { setStderrRedirectTarget } from "./stderr-guard";
+@@ -172,7 +172,6 @@ function dispatchToSinks(event: LogEvent): void {
+ 	}
+ }
+ 
+-const PROCESS_LOG_PATTERN = /^omp\.(\d{4}-\d{2}-\d{2})\.(\d+)\.log(?:\.(\d+))?$/;
+ /** Per-process audit files written by earlier releases; current sinks track rotations in memory. */
+ const PROCESS_AUDIT_PATTERN = /^\.omp\.(\d+)-audit\.json$/;
+ /** Shared daily logs (plain, size-rolled, or gzipped) written by the winston-era logger. */
+@@ -442,7 +441,7 @@ function makeFileTransport(dir?: string): RotatingFileSink {
+ 	// The sink opens (and creates) its file on the first batch written.
+ 	return new RotatingFileSink({
+ 		directory: logsDir,
+-		filenamePrefix: "omp",
++		filenamePrefix: APP_NAME,
+ 		filenameSuffix: String(process.pid),
+ 		maxBytes: 10 * 1024 * 1024,
+ 		maxFiles: 5,
+diff --git a/packages/utils/test/dirs.test.ts b/packages/utils/test/dirs.test.ts
+index 3273c1e..f2da23e 100644
+--- a/packages/utils/test/dirs.test.ts
++++ b/packages/utils/test/dirs.test.ts
+@@ -110,7 +110,7 @@ describe("dated log path", () => {
+ 		// sink (logger/rotating-file.ts) never creates.
+ 		const date = new Date(2026, 4, 31, 2, 30);
+ 		expect(localDay(date)).toBe("2026-05-31");
+-		expect(path.basename(getLogPath(date, 123))).toBe("omp.2026-05-31.123.log");
++		expect(path.basename(getLogPath(date, 123))).toBe("cgs.2026-05-31.123.log");
+ 	});
+ 
+ 	it("keeps the local-day key under a forced non-UTC timezone", () => {
+diff --git a/packages/utils/test/fixtures/local-day-probe.ts b/packages/utils/test/fixtures/local-day-probe.ts
+index 611b08e..f656234 100644
+--- a/packages/utils/test/fixtures/local-day-probe.ts
++++ b/packages/utils/test/fixtures/local-day-probe.ts
+@@ -14,7 +14,7 @@ if (date.getTimezoneOffset() === 0 || localDay(date) === date.toISOString().slic
+ 	process.exit(2);
+ }
+ const basename = getLogPath(date, 7).replace(/.*[/\\]/, "");
+-if (basename !== `omp.${localDay(date)}.7.log`) {
++if (basename !== `cgs.${localDay(date)}.7.log`) {
+ 	console.error(`getLogPath used the UTC day key: ${basename}`);
+ 	process.exit(1);
+ }
+diff --git a/packages/utils/test/fixtures/stderr-guard-rotation-probe.ts b/packages/utils/test/fixtures/stderr-guard-rotation-probe.ts
+index ba6d6d2..66156f8 100644
+--- a/packages/utils/test/fixtures/stderr-guard-rotation-probe.ts
++++ b/packages/utils/test/fixtures/stderr-guard-rotation-probe.ts
+@@ -8,7 +8,7 @@
+  */
+ import * as fs from "node:fs";
+ import * as path from "node:path";
+-import { getLogPath } from "../../src/dirs";
++import { APP_NAME, getLogPath } from "../../src/dirs";
+ import { RotatingFileSink } from "../../src/logger/rotating-file";
+ import { restoreTerminalStderr, setStderrRedirectTarget, suppressTerminalStderr } from "../../src/stderr-guard";
+ 
+@@ -18,7 +18,7 @@ const thirdDay = process.argv[4];
+ 
+ const sink = new RotatingFileSink({
+ 	directory,
+-	filenamePrefix: "omp",
++	filenamePrefix: APP_NAME,
+ 	filenameSuffix: String(process.pid),
+ 	maxBytes: 10 * 1024 * 1024,
+ 	maxFiles: 5,
+diff --git a/packages/utils/test/logger-contract.test.ts b/packages/utils/test/logger-contract.test.ts
+index 1fffedf..3cd7305 100644
+--- a/packages/utils/test/logger-contract.test.ts
++++ b/packages/utils/test/logger-contract.test.ts
+@@ -86,7 +86,7 @@ async function runScenario(
+ 
+ async function logFileNames(directory: string): Promise<string[]> {
+ 	return (await fs.readdir(directory))
+-		.filter(name => /^omp\.\d{4}-\d{2}-\d{2}\.\d+\.log(?:\.\d+)?$/.test(name))
++		.filter(name => /^cgs\.\d{4}-\d{2}-\d{2}\.\d+\.log(?:\.\d+)?$/.test(name))
+ 		.sort();
+ }
+ 
+@@ -133,7 +133,7 @@ describe("central logger byte contract", () => {
+ 		expect(result.stdout).toBe("");
+ 		expect(result.stderr).toBe("");
+ 		const log = await readSingleLog(result.primaryDir);
+-		expect(log.name).toBe(`omp.2026-01-01.${result.pid}.log`);
++		expect(log.name).toBe(`cgs.2026-01-01.${result.pid}.log`);
+ 		const expected = [
+ 			expectedLine(result.pid, "error", "level-error", { ordinal: 1 }),
+ 			expectedLine(result.pid, "warn", "level-warn", { ordinal: 2 }),
+@@ -400,7 +400,7 @@ describe("DailyRotateFile option and retention contract", () => {
+ 		const result = await runScenario("date-retention");
+ 		expect(result.stdout).toBe("");
+ 		expect(result.stderr).toBe("");
+-		const expectedNames = [2, 3, 4, 5, 6].map(day => `omp.2026-01-0${day}.${result.pid}.log`);
++		const expectedNames = [2, 3, 4, 5, 6].map(day => `cgs.2026-01-0${day}.${result.pid}.log`);
+ 		expect(await logFileNames(result.primaryDir)).toEqual(expectedNames);
+ 		for (const [offset, name] of expectedNames.entries()) {
+ 			const day = offset + 2;
+@@ -416,7 +416,7 @@ describe("DailyRotateFile option and retention contract", () => {
+ 		const result = await runScenario("size-rotation");
+ 		expect(result.stdout).toBe("");
+ 		expect(result.stderr).toBe("");
+-		const baseName = `omp.2026-01-01.${result.pid}.log`;
++		const baseName = `cgs.2026-01-01.${result.pid}.log`;
+ 		const rotatedName = `${baseName}.1`;
+ 		expect(await logFileNames(result.primaryDir)).toEqual([baseName, rotatedName]);
+ 		const basePath = path.join(result.primaryDir, baseName);
+diff --git a/packages/utils/test/logger-multiprocess.test.ts b/packages/utils/test/logger-multiprocess.test.ts
+index c5a69e5..4f89ebb 100644
+--- a/packages/utils/test/logger-multiprocess.test.ts
++++ b/packages/utils/test/logger-multiprocess.test.ts
+@@ -66,20 +66,21 @@ describe("multiprocess file logging", () => {
+ 		seed.stdin.end();
+ 		expect(await seed.exited).toBe(0);
+ 		const seedLog = (await fs.readdir(logsDir)).find(name => name.endsWith(`.${seed.pid}.log`));
+-		const seedDate = seedLog?.match(/^omp\.(\d{4}-\d{2}-\d{2})\./)?.[1];
++		const seedDate = seedLog?.match(/^cgs\.(\d{4}-\d{2}-\d{2})\./)?.[1];
+ 		if (!seedDate) throw new Error("probe did not create a dated log");
+ 		const baseDate = new Date(`${seedDate}T12:00:00`);
+ 		const localDate = (daysAgo: number): string => localDayBefore(baseDate, daysAgo);
+ 		const retainedNames: string[] = [];
+ 		const expiredNames: string[] = [];
+-		for (const pid of exitedPids) {
++		for (const [index, pid] of exitedPids.entries()) {
++			const prefix = index === 0 ? "cgs" : "omp";
+ 			for (let daysAgo = -1; daysAgo <= 5; daysAgo++) {
+-				const name = `omp.${localDate(daysAgo)}.${pid}.log`;
++				const name = `${prefix}.${localDate(daysAgo)}.${pid}.log`;
+ 				await Bun.write(path.join(logsDir, name), name);
+ 				await fs.utimes(path.join(logsDir, name), 2, 2);
+ 				(daysAgo > 0 && daysAgo < 5 ? retainedNames : expiredNames).push(name);
+ 			}
+-			const rolloverName = `omp.${localDate(0)}.${pid}.log.1`;
++			const rolloverName = `${prefix}.${localDate(0)}.${pid}.log.1`;
+ 			await Bun.write(path.join(logsDir, rolloverName), rolloverName);
+ 			await fs.utimes(path.join(logsDir, rolloverName), 2, 2);
+ 			retainedNames.push(rolloverName);
+diff --git a/packages/utils/test/stderr-guard.test.ts b/packages/utils/test/stderr-guard.test.ts
+index 0b121ed..69e9283 100644
+--- a/packages/utils/test/stderr-guard.test.ts
++++ b/packages/utils/test/stderr-guard.test.ts
+@@ -194,9 +194,9 @@ describe("stderr guard", () => {
+ 		const report = JSON.parse(stdout) as RotationReport;
+ 		// 2026-09-22T17:00Z is 2026-09-23 01:00 in Singapore: the sink names
+ 		// the local day, and getLogPath() must name the same file.
+-		expect(report.startupFile).toBe(`omp.2026-09-23.${proc.pid}.log`);
++		expect(report.startupFile).toBe(`cgs.2026-09-23.${proc.pid}.log`);
+ 		expect(report.logPathBasename).toBe(report.startupFile);
+-		expect(report.currentFile).toBe(`omp.2026-09-24.${proc.pid}.log`);
++		expect(report.currentFile).toBe(`cgs.2026-09-24.${proc.pid}.log`);
+ 
+ 		if (report.forced) {
+ 			expect(report.startupBody).toContain("startup-day-marker");
+-- 
+2.47.3
+

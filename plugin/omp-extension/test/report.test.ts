@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -52,6 +52,12 @@ test.each(["header first", "title slot first"] as const)("shows the active sessi
       ? JSON.stringify({ ...title, pad: " ".repeat(255 - Buffer.byteLength(JSON.stringify(title))) }) + "\n"
       : "";
     await writeFile(session, `${slot}{"type":"session","id":"active"}\n`);
+    const logs = join(home, "logs");
+    await mkdir(logs);
+    await writeFile(join(logs, "omp.2026-12-12.12.log"), "older process");
+    await writeFile(join(logs, "cgs.2026-12-12.34.log.1"), "rotated");
+    await writeFile(join(logs, "cgs.2026-12-12.34.log"), "current");
+    await writeFile(join(logs, "cgs-private.log"), "unrelated");
     let confirmation: string | undefined;
     let calls = 0;
     let notified = false;
@@ -75,6 +81,8 @@ test.each(["header first", "title slot first"] as const)("shows the active sessi
       },
     });
     expect(confirmation).toMatch(/session\.jsonl +\d+/);
+    expect(confirmation?.match(/logs\/\d+-cgs\.log/g)).toHaveLength(2);
+    expect(confirmation).toMatch(/logs\/\d+-omp\.log/);
     expect(confirmation).toMatch(/system-summary\.json +\d+/);
     expect(calls).toBe(0);
     expect(notified).toBe(false);
