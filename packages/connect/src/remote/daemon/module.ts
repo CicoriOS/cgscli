@@ -46,12 +46,16 @@ function configureFrom(params: unknown): Configure {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(record(p.env))) if (typeof v === "string") env[k] = v;
   const deviceId = typeof p.deviceId === "number" && Number.isSafeInteger(p.deviceId) && p.deviceId > 0 ? p.deviceId : undefined;
+  const userId = typeof p.userId === "number" && Number.isSafeInteger(p.userId) && p.userId > 0 ? p.userId : undefined;
+  const logicalSite = typeof p.logicalSite === "string" && p.logicalSite ? p.logicalSite : undefined;
   const warmCwd = typeof p.warmCwd === "string" && path.isAbsolute(p.warmCwd) ? p.warmCwd : undefined;
   const deviceKind = typeof p.deviceKind === "string" && p.deviceKind !== "" ? p.deviceKind : undefined;
   return {
     baseUrl: text(p, "baseUrl"),
     accessToken: text(p, "accessToken"),
     ...(deviceId !== undefined ? { deviceId } : {}),
+    ...(userId !== undefined ? { userId } : {}),
+    ...(logicalSite ? { logicalSite } : {}),
     deviceName: text(p, "deviceName"),
     agentDir: text(p, "agentDir"),
     command,

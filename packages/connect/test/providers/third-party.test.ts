@@ -100,9 +100,9 @@ class FakeCommands implements ProviderCommandPort {
 
   constructor() {
     this.responses.set("auth-broker list --json", { code: 0, stdout: JSON.stringify(CATALOG), stderr: "" });
-    this.responses.set("usage accounts --json", { code: 0, stdout: JSON.stringify(ACCOUNTS), stderr: "" });
-    this.responses.set("--no-extensions usage --json", { code: 0, stdout: JSON.stringify(USAGE), stderr: "" });
-    this.responses.set("--no-extensions auth-broker logout anthropic", { code: 0, stdout: "Logged out", stderr: "" });
+    this.responses.set("usage accounts --no-extensions --json", { code: 0, stdout: JSON.stringify(ACCOUNTS), stderr: "" });
+    this.responses.set("usage --no-extensions --json", { code: 0, stdout: JSON.stringify(USAGE), stderr: "" });
+    this.responses.set("auth-broker logout anthropic", { code: 0, stdout: "Logged out", stderr: "" });
   }
 
   fail(prefix: string): void {
@@ -273,7 +273,7 @@ describe("ProviderService", () => {
     expect(view.presets).toEqual([...PROVIDER_PRESETS]);
     expect(view.accounts).toHaveLength(2);
     expect(view.quotas).toHaveLength(2);
-    expect(commands.runs.some((argv) => argv.join(" ") === "--no-extensions usage --json")).toBe(true);
+    expect(commands.runs.some((argv) => argv.join(" ") === "usage --no-extensions --json")).toBe(true);
   });
 
   test("a failed quota probe serves the last cache marked stale", async () => {
@@ -281,7 +281,7 @@ describe("ProviderService", () => {
     const svc = service(commands, () => 7_000);
     const fresh = await svc.refreshQuotas();
     expect(fresh.every((snapshot) => snapshot.stale === false)).toBe(true);
-    commands.fail("--no-extensions usage");
+    commands.fail("usage --no-extensions");
     commands.fail("usage accounts");
     const stale = await svc.refreshQuotas();
     expect(stale).toHaveLength(2);
@@ -346,7 +346,7 @@ describe("ProviderService", () => {
     const commands = new FakeCommands();
     const svc = service(commands);
     const view = await svc.logout("anthropic");
-    expect(commands.runs.some((argv) => argv.join(" ") === "--no-extensions auth-broker logout anthropic")).toBe(true);
+    expect(commands.runs.some((argv) => argv.join(" ") === "auth-broker logout anthropic")).toBe(true);
     expect(view.accounts).toHaveLength(2);
   });
 });

@@ -72,7 +72,7 @@ test("the unit is configured with the origin the router selected, not the accoun
   const unit = fakeUnit(status());
   const c = createConnect({ agentDir: agentDir(), openUnit: async () => unit.port, env: {}, origin: async () => "https://reachable.example" });
   await c.run("", ui(["pw pw pw pw", "pw pw pw pw"]).ctx);
-  expect(unit.calls[0]!.params).toMatchObject({ baseUrl: "https://reachable.example", accessToken: "secret", deviceId: 7 });
+  expect(unit.calls[0]!.params).toMatchObject({ baseUrl: "https://reachable.example", logicalSite: "https://cgs.example", accessToken: "secret", deviceId: 7 });
 });
 
 test("an account without the entitlement gets a refusal and no password prompt", async () => {
@@ -343,4 +343,36 @@ test("stopTui closes the opened unit port so its daemon lease is released", asyn
   c.stopTui();
   await Promise.resolve();
   expect(closed).toBe(1);
+});
+
+test("shutdown during origin selection releases the lease and blocks late configuration and resume", async () => {
+  const unit = fakeUnit(status());
+  const opened = Promise.withResolvers<void>();
+  const origin = Promise.withResolvers<string>();
+  unit.port.close = vi.fn();
+  const openUnit = vi.fn(async () => unit.port);
+  const c = createConnect({ agentDir: agentDir(), openUnit, env: {}, origin: () => { opened.resolve(); return origin.promise; } });
+  const u = ui([]);
+  const configuring = c.run("status", u.ctx);
+  await opened.promise;
+  c.stopTui();
+  origin.resolve("https://reachable.example");
+  await configuring;
+  await c.resume();
+  await c.run("status", u.ctx);
+  expect(openUnit).toHaveBeenCalledTimes(1);
+  expect(unit.port.close).toHaveBeenCalledTimes(1);
+  expect(unit.calls).toEqual([]);
+});
+
+test("internal provider commands cannot read credentials or start a daemon lease", async () => {
+  const readAccount = vi.fn(() => null);
+  const openUnit = vi.fn(async () => fakeUnit(status()).port);
+  const c = createConnect({ agentDir: agentDir(), readAccount, openUnit, env: { CGS_INTERNAL_PROVIDER_COMMAND: "1" } });
+  const u = ui([]);
+  c.tuiAttach({ session: () => ({ cwd: "/test" }), attach: () => ({ receive() {}, close() {} }) }, u.ctx);
+  await c.resume();
+  await c.run("status", u.ctx);
+  expect(readAccount).not.toHaveBeenCalled();
+  expect(openUnit).not.toHaveBeenCalled();
 });

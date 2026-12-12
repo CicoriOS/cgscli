@@ -172,7 +172,7 @@ export class DeviceRelay {
   async #dial(): Promise<void> {
     const gen = ++this.#gen;
     this.#log(`dial path=/cgi/relay attempt=${this.#attempt}`);
-    let token = this.#lastToken;
+    let token = this.#account.accessToken;
     if (this.#account.tokenManager) {
       try {
         const fresh = await this.#account.tokenManager.getAccount();

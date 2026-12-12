@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import * as YAML from "yaml";
+import type { DiagnosticSink } from "../diagnostics.ts";
 
 export type ProviderApi =
   | "openai-completions"
@@ -578,6 +579,13 @@ export interface ProviderCommandResult {
 
 export interface ProviderCommandOptions {
   timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+const INTERNAL_PROVIDER_COMMAND = "CGS_INTERNAL_PROVIDER_COMMAND";
+
+export function isInternalProviderCommand(env = process.env): boolean {
+  return env[INTERNAL_PROVIDER_COMMAND] === "1";
 }
 
 /** The long-running `login` child: its stdout is line-split, its stdin carries pasted codes. */
@@ -610,28 +618,39 @@ export class CliProviderCommands implements ProviderCommandPort {
   }
 
   async run(argv: string[], options: ProviderCommandOptions = {}): Promise<ProviderCommandResult> {
+    const signal = options.signal;
+    signal?.throwIfAborted();
     const proc = Bun.spawn(this.#argv(argv), {
       cwd: this.#cwd,
-      env: { ...process.env, ...this.#env },
+      env: this.#childEnv(),
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
       windowsHide: true,
     });
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    if (options.timeoutMs) timer = setTimeout(() => proc.kill(), options.timeoutMs);
+    const kill = () => proc.kill("SIGKILL");
+    signal?.addEventListener("abort", kill, { once: true });
+    const timer = options.timeoutMs ? setTimeout(kill, options.timeoutMs) : undefined;
     try {
       const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+      signal?.throwIfAborted();
       return { code, stdout, stderr };
     } finally {
       if (timer) clearTimeout(timer);
+      signal?.removeEventListener("abort", kill);
+      if (proc.exitCode === null && proc.signalCode === null) kill();
+      await proc.exited;
     }
+  }
+
+  #childEnv(): Record<string, string | undefined> {
+    return { ...process.env, ...this.#env, PI_CODING_AGENT_DIR: this.#cwd, [INTERNAL_PROVIDER_COMMAND]: "1" };
   }
 
   login(argv: string[]): ProviderLoginProcess {
     const proc = Bun.spawn(this.#argv(argv), {
       cwd: this.#cwd,
-      env: { ...process.env, ...this.#env },
+      env: this.#childEnv(),
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
@@ -702,8 +721,15 @@ export interface ProviderServiceOptions {
   now?: () => number;
   /** Last-good usage cache, in the agent dir's cgs subdirectory; never contains credentials. */
   cacheFile?: string;
+  /** Resolves after the previous generation has reaped its queries. */
+  ready?: Promise<void>;
+  warn?: DiagnosticSink;
+  generation?: number;
   onEvent?(event: ProviderServiceEvent): void;
 }
+
+type QuotaSource = "start" | "interval" | "manual" | "settings" | "provider_change";
+type QuotaInputs = [PromiseSettledResult<unknown>, PromiseSettledResult<unknown>, PromiseSettledResult<unknown>];
 
 interface CacheFile {
   fetchedAt: number;
@@ -769,9 +795,15 @@ export class ProviderService {
   readonly #now: () => number;
   readonly #cacheFile: string;
   readonly #onEvent: ((event: ProviderServiceEvent) => void) | undefined;
+  readonly #ready: Promise<void> | undefined;
+  readonly #warn: DiagnosticSink | undefined;
+  readonly #generation: number | undefined;
+  readonly #lifetime = new AbortController();
+  readonly #running = new Set<Promise<ProviderCommandResult>>();
   #flow: ActiveFlow | null = null;
   #finishedFlow: string | null = null;
   #flowSeq = 0;
+  #queryInflight: Promise<QuotaInputs> | null = null;
   #quotaInflight: Promise<ThirdPartyQuotaSnapshot[]> | null = null;
 
   constructor(options: ProviderServiceOptions) {
@@ -780,15 +812,15 @@ export class ProviderService {
     this.#now = options.now ?? Date.now;
     this.#cacheFile = options.cacheFile ?? path.join(options.agentDir, "cgs", "provider-quotas.json");
     this.#onEvent = options.onEvent;
+    this.#ready = options.ready;
+    this.#warn = options.warn;
+    this.#generation = options.generation;
   }
 
   /** The settings page: what omp can log in to, what is stored, and what models.yml declares. Failures degrade to cache. */
-  async read(): Promise<ProvidersView> {
-    const [catalogResult, accountsResult, usageResult] = await Promise.allSettled([
-      this.#runJson(["auth-broker", "list", "--json"]),
-      this.#runJson(["usage", "accounts", "--json"]),
-      this.#runJson(["--no-extensions", "usage", "--json"]),
-    ]);
+  async read(source: QuotaSource = "settings"): Promise<ProvidersView> {
+    const [catalogResult, accountsResult, usageResult] = await this.#query(source);
+    this.#lifetime.signal.throwIfAborted();
     let catalog = catalogResult.status === "fulfilled" ? parseOAuthCatalog(catalogResult.value) : [];
     if (catalog.length === 0) {
       const cachedCatalog = this.#readCache()?.catalog;
@@ -817,27 +849,50 @@ export class ProviderService {
   }
 
   /** One quota probe now, cached for the next failed read; concurrent callers share the probe. */
-  refreshQuotas(): Promise<ThirdPartyQuotaSnapshot[]> {
-    if (this.#quotaInflight) return this.#quotaInflight;
-    const guarded = this.#probeQuotas().finally(() => {
+  refreshQuotas(source: QuotaSource = "manual"): Promise<ThirdPartyQuotaSnapshot[]> {
+    if (this.#quotaInflight) {
+      this.#quotaLog(source, "merged");
+      return this.#quotaInflight;
+    }
+    const guarded = this.#probeQuotas(source).finally(() => {
       if (this.#quotaInflight === guarded) this.#quotaInflight = null;
     });
     this.#quotaInflight = guarded;
     return guarded;
   }
 
-  async #probeQuotas(): Promise<ThirdPartyQuotaSnapshot[]> {
-    let catalogJson: unknown;
-    let usage: unknown;
-    let accountsJson: unknown;
-    try {
-      [catalogJson, usage, accountsJson] = await Promise.all([
+  #query(source: QuotaSource): Promise<QuotaInputs> {
+    if (this.#queryInflight) {
+      this.#quotaLog(source, "merged");
+      return this.#queryInflight;
+    }
+    const query = (async (): Promise<QuotaInputs> => {
+      if (this.#ready) await this.#ready;
+      if (this.#lifetime.signal.aborted) this.#quotaLog(source, "skipped_disposed");
+      this.#lifetime.signal.throwIfAborted();
+      this.#quotaLog(source, "started");
+      return Promise.allSettled([
         this.#runJson(["auth-broker", "list", "--json"]),
-        this.#runJson(["--no-extensions", "usage", "--json"]),
-        this.#runJson(["usage", "accounts", "--json"]),
+        this.#runJson(["usage", "accounts", "--no-extensions", "--json"]),
+        this.#runJson(["usage", "--no-extensions", "--json"]),
       ]);
-    } catch {
+    })().finally(() => {
+      if (this.#queryInflight === query) this.#queryInflight = null;
+    });
+    this.#queryInflight = query;
+    return query;
+  }
+
+  #quotaLog(source: QuotaSource, outcome: string): void {
+    this.#warn?.(`CGS Connect: provider quota query generation=${this.#generation} source=${source} outcome=${outcome}`);
+  }
+
+  async #probeQuotas(source: QuotaSource): Promise<ThirdPartyQuotaSnapshot[]> {
+    const [catalogResult, accountsResult, usageResult] = await this.#query(source);
+    this.#lifetime.signal.throwIfAborted();
+    if (catalogResult.status !== "fulfilled" || accountsResult.status !== "fulfilled" || usageResult.status !== "fulfilled") {
       const cached = this.#readCache();
+      this.#quotaLog(source, cached ? "stale_cache" : "fetch_failed");
       if (!cached) throw new ProviderError("quota_fetch_failed");
       const parsed = parseUsagePayload(cached.usage);
       const accounts = buildProviderAccounts(parseOAuthCatalog(cached.catalog), parseUsageAccountsPayload(cached.accounts), parsed.reports);
@@ -846,6 +901,9 @@ export class ProviderService {
       this.#emit({ type: "providerQuotas", data: quotas });
       return quotas;
     }
+    const { value: catalogJson } = catalogResult;
+    const { value: accountsJson } = accountsResult;
+    const { value: usage } = usageResult;
     this.#writeCache({ fetchedAt: this.#now(), catalog: catalogJson, usage, accounts: accountsJson });
     const parsed = parseUsagePayload(usage);
     const accounts = buildProviderAccounts(parseOAuthCatalog(catalogJson), parseUsageAccountsPayload(accountsJson), parsed.reports);
@@ -863,7 +921,9 @@ export class ProviderService {
     if (!catalog.some((provider) => provider.id === id)) throw new ProviderError("provider_unknown");
     // A second Start supersedes the first: the page has one modal, and two children would race for the same credential.
     if (this.#flow) this.#finish(this.#flow, "cancelled");
-    const proc = this.#commands.login(["--no-extensions", "login", id]);
+    // Login discovers OAuth providers and has no no-extensions flag; the child context guards CGS startup.
+    this.#lifetime.signal.throwIfAborted();
+    const proc = this.#commands.login(["login", id]);
     const started = new Deferred<OAuthStartResult>();
     const flow: ActiveFlow = {
       id: `oauth-${++this.#flowSeq}-${randomUUID()}`,
@@ -926,7 +986,8 @@ export class ProviderService {
     if (!id || !PROVIDER_ID.test(id)) throw new ProviderError("invalid_params");
     if (CGS_SET[id]) throw new ProviderError("provider_unknown");
     if (this.#flow?.providerId === id) this.#finish(this.#flow, "cancelled");
-    const result = await this.#commands.run(["--no-extensions", "auth-broker", "logout", id], { timeoutMs: COMMAND_TIMEOUT_MS });
+    const result = await this.#run(["auth-broker", "logout", id]);
+    this.#lifetime.signal.throwIfAborted();
     if (result.code !== 0) throw new ProviderError("logout_failed");
     // The cached snapshot still contains the account that was just removed; never serve it as a stale fallback.
     try {
@@ -950,9 +1011,11 @@ export class ProviderService {
     return view;
   }
 
-  /** Stop the running login child (unit shutdown) without waiting for the page. */
-  dispose(): void {
+  /** Cancel this generation and wait until its command subprocesses have been reaped. */
+  async dispose(): Promise<void> {
+    this.#lifetime.abort();
     if (this.#flow) this.#finish(this.#flow, "cancelled");
+    await Promise.allSettled(this.#running);
   }
 
   #customProviders(): CustomProviderView[] {
@@ -972,19 +1035,32 @@ export class ProviderService {
   async #afterChange(): Promise<ProvidersView> {
     let refreshed: ThirdPartyQuotaSnapshot[] | null = null;
     try {
-      refreshed = await this.refreshQuotas();
+      refreshed = await this.refreshQuotas("provider_change");
     } catch {
       // A provider change does not fail because its usage endpoint is down. The accounts view below is still the
       // source of truth for what remains after a logout, so publish its (possibly empty) quotas explicitly.
     }
-    const view = await this.read();
+    const view = await this.read("provider_change");
     if (refreshed === null) this.#emit({ type: "providerQuotas", data: view.quotas });
     this.#emit({ type: "providers", data: view });
     return view;
   }
 
+  async #run(argv: string[]): Promise<ProviderCommandResult> {
+    if (this.#ready) await this.#ready;
+    const signal = this.#lifetime.signal;
+    signal.throwIfAborted();
+    const task = this.#commands.run(argv, { timeoutMs: COMMAND_TIMEOUT_MS, signal });
+    this.#running.add(task);
+    try {
+      return await task;
+    } finally {
+      this.#running.delete(task);
+    }
+  }
+
   async #runJson(argv: string[]): Promise<unknown> {
-    const result = await this.#commands.run(argv, { timeoutMs: COMMAND_TIMEOUT_MS });
+    const result = await this.#run(argv);
     if (result.code !== 0) throw new ProviderError(argv[0] === "auth-broker" ? "provider_unknown" : "quota_fetch_failed");
     // A CLI may print a notice before its JSON; the machine payload is still the bracketed value.
     const text = result.stdout.trim();
@@ -1107,7 +1183,7 @@ export class ProviderService {
   }
 
   #emit(event: ProviderServiceEvent): void {
-    this.#onEvent?.(event);
+    if (!this.#lifetime.signal.aborted) this.#onEvent?.(event);
   }
 
   #readCache(): CacheFile | null {

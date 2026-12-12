@@ -53,6 +53,9 @@ export interface ProviderConfigure {
 /** What the omp process knows and the daemon must not guess: the account, the device and how to launch a session. */
 export interface Configure {
   baseUrl: string;
+  /** Site the credential belongs to, independent of the current API entry. */
+  logicalSite?: string;
+  userId?: number;
   accessToken: string;
   deviceId?: number;
   deviceName: string;
@@ -168,6 +171,7 @@ export class RemoteUnit {
   readonly #deps: UnitDeps;
   readonly #file: RemoteStateFile;
   #cfg: Configure | null = null;
+  #identity: { agentDir: string; site: string; userId?: number; deviceId?: number } | null = null;
   #reportsRequireStoredAccount = false;
   #providerCfg: ProviderConfigure | null = null;
   #link: Link | null = null;
@@ -186,7 +190,8 @@ export class RemoteUnit {
   #providers: ProviderService | null = null;
   #providerQuotas: ThirdPartyQuotaSnapshot[] = [];
   #providerTimer: unknown = null;
-  #providerPolling: Promise<void> | null = null;
+  #providerGeneration = 0;
+  #providerDrain: Promise<void> | undefined;
   constructor(deps: UnitDeps) {
     this.#deps = deps;
     this.#live = deps.live?.() ?? new LiveRegistry(() => this.#cfg?.deviceName ?? "this computer", {
@@ -228,14 +233,21 @@ export class RemoteUnit {
   }
 
   async configure(cfg: Configure): Promise<UnitStatus> {
+    const stored = readAccount(cfg.agentDir);
+    const logicalSite = cfg.logicalSite ?? cfg.baseUrl;
+    const site = URL.parse(logicalSite)?.origin ?? logicalSite;
+    const matchesStored = stored !== null && (URL.parse(stored.baseUrl)?.origin ?? stored.baseUrl) === site &&
+      (cfg.accessToken === stored.accessToken || (cfg.deviceId !== undefined && cfg.deviceId === stored.deviceId));
+    const prior = this.#identity;
+    const sameSite = prior?.site === site && prior.agentDir === cfg.agentDir;
+    const userId = cfg.userId ?? (matchesStored ? stored.userId : undefined);
+    const deviceId = cfg.deviceId ?? (matchesStored ? stored.deviceId : undefined);
     const sameIdentity =
-      this.#cfg !== null &&
-      this.#cfg.baseUrl === cfg.baseUrl &&
-      this.#cfg.agentDir === cfg.agentDir &&
-      (cfg.deviceId !== undefined && this.#cfg.deviceId !== undefined
-        ? cfg.deviceId === this.#cfg.deviceId
-        : this.#cfg.accessToken === cfg.accessToken);
-    this.#reportsRequireStoredAccount = (sameIdentity && this.#reportsRequireStoredAccount) || readAccount(cfg.agentDir) !== null;
+      sameSite &&
+      (userId === undefined || prior.userId === undefined || prior.userId === userId) &&
+      (deviceId === undefined || prior.deviceId === undefined || prior.deviceId === deviceId);
+    this.#identity = { agentDir: cfg.agentDir, site, userId: userId ?? (sameIdentity ? prior.userId : undefined), deviceId: deviceId ?? (sameIdentity ? prior.deviceId : undefined) };
+    this.#reportsRequireStoredAccount = (sameIdentity && this.#reportsRequireStoredAccount) || stored !== null;
     this.#cfg = cfg;
     this.#bench.setDeviceKind(cfg.deviceKind ?? this.#deps.deviceKind);
     this.#providerCfg = { agentDir: cfg.agentDir, command: cfg.command, env: cfg.env };
@@ -249,10 +261,10 @@ export class RemoteUnit {
       this.#stopLink();
       // New credentials: the old poller's last value and revoked flag belong to the old account.
       this.#stopAccount();
-      this.#stopProviders();
+      this.#stopProviders("identity_change");
       this.#providerQuotas = [];
     }
-    await this.#syncLink();
+    this.#syncLink();
     this.#startAccount();
     this.#startProviders();
     return this.status();
@@ -263,7 +275,7 @@ export class RemoteUnit {
     const same = this.#providerCfg !== null && this.#providerCfg.agentDir === cfg.agentDir && this.#providerCfg.command.join("\u0000") === cfg.command.join("\u0000");
     this.#providerCfg = cfg;
     if (!same) {
-      this.#stopProviders();
+      this.#stopProviders("provider_config_change");
       this.#providerQuotas = [];
     }
     this.#startProviders();
@@ -283,7 +295,7 @@ export class RemoteUnit {
       s.enabled = true;
     });
     this.#refused = null;
-    await this.#syncLink();
+    this.#syncLink();
     return this.status();
   }
 
@@ -438,17 +450,23 @@ export class RemoteUnit {
   /** Signing out: stop polling and the children started with the old credential; the host is recreated on next use. */
   async unconfigure(): Promise<void> {
     this.#cfg = null;
+    this.#identity = null;
     this.#refused = null;
     this.#stopLink();
     this.#stopAccount();
     this.#stopGateways();
-    await this.#host?.shutdown();
-    if (!this.#host) this.#pluginAdaptor.hostExtension.onShutdown?.();
+    const drain = this.#stopProviders("sign_out");
+    const host = this.#host;
     this.#host = null;
+    try {
+      if (host) await host.shutdown();
+      else this.#pluginAdaptor.hostExtension.onShutdown?.();
+    } finally {
+      await drain;
+    }
     // Third-party accounts are independent of the CGS login: keep their last snapshots and let settings open a
     // fresh provider service, but stop the background probe until a device is configured again.
-    this.#stopProviders();
-    this.#broadcastAccount(null);
+    if (!this.#cfg) this.#broadcastAccount(null);
   }
 
   /**
@@ -467,18 +485,26 @@ export class RemoteUnit {
   }
 
   async stop(): Promise<void> {
+    this.#cfg = null;
+    this.#identity = null;
+    this.#providerCfg = null;
     this.#stopLink();
     this.#stopAccount();
-    this.#stopProviders();
+    const drain = this.#stopProviders("stop");
     this.#providerQuotas = [];
     for (const channel of [...this.#locals]) channel.shutdown();
     this.#stopGateways();
     // The registration is local (ADR 0047 section 6), so only the unit stopping ends it.
     this.#live.closeAll();
-    await this.#bench.dispose();
-    await this.#host?.shutdown();
-    if (!this.#host) this.#pluginAdaptor.hostExtension.onShutdown?.();
+    const host = this.#host;
     this.#host = null;
+    try {
+      await this.#bench.dispose();
+      if (host) await host.shutdown();
+      else this.#pluginAdaptor.hostExtension.onShutdown?.();
+    } finally {
+      await drain;
+    }
   }
 
   #current(): RemoteState {
@@ -494,16 +520,17 @@ export class RemoteUnit {
     return createTokenManager({
       agentDir: cfg.agentDir,
       via,
-      trafficBase: cfg.baseUrl,
     });
   }
 
   #account(): RelayAccount {
-    if (!this.#cfg) throw new Error("not_configured");
+    const cfg = this.#cfg;
+    if (!cfg) throw new Error("not_configured");
     const tm = this.#tokenManager();
+    const unit = this;
     return {
-      baseUrl: this.#cfg.baseUrl,
-      accessToken: this.#cfg.accessToken,
+      baseUrl: cfg.baseUrl,
+      get accessToken() { return unit.#cfg?.accessToken ?? cfg.accessToken; },
       ...(tm ? { tokenManager: tm } : {}),
     };
   }
@@ -792,15 +819,22 @@ export class RemoteUnit {
   #providerService(): ProviderService {
     const cfg = this.#providerCfg;
     if (!cfg) throw new Error("not_configured");
-    this.#providers ??= new ProviderService({
+    if (this.#providers) return this.#providers;
+    const service = new ProviderService({
       agentDir: cfg.agentDir,
       commands:
         this.#deps.providerCommands ??
         new CliProviderCommands(cliBase(cfg.command), { cwd: cfg.agentDir, env: cfg.env }),
       now: this.#deps.now,
-      onEvent: (event) => this.#providerEvent(event),
+      ready: this.#providerDrain,
+      warn: this.#deps.warn,
+      generation: ++this.#providerGeneration,
+      onEvent: (event) => {
+        if (this.#providers === service) this.#providerEvent(event);
+      },
     });
-    return this.#providers;
+    this.#providers = service;
+    return service;
   }
 
   #providerEvent(event: ProviderServiceEvent): void {
@@ -821,9 +855,16 @@ export class RemoteUnit {
 
   #startProviders(): void {
     if (!this.#providerCfg || this.#providerTimer !== null) return;
-    void this.#refreshProviderQuotas();
+    const service = this.#providerService();
+    const generation = this.#providerGeneration;
     const interval = this.#deps.providerQuotaIntervalMs ?? 5 * 60_000;
-    const handler = (): void => void this.#refreshProviderQuotas();
+    const handler = (): void => {
+      if (this.#providers !== service) {
+        this.#deps.warn?.(`CGS Connect: provider quota query generation=${generation} source=interval outcome=skipped_old_timer`);
+        return;
+      }
+      void service.refreshQuotas("interval").catch(() => {});
+    };
     if (this.#deps.timers) {
       this.#providerTimer = this.#deps.timers.setInterval(handler, interval);
     } else {
@@ -831,37 +872,28 @@ export class RemoteUnit {
       timer.unref?.();
       this.#providerTimer = timer;
     }
-  }
-
-  #refreshProviderQuotas(): Promise<void> {
-    if (this.#providerPolling) return this.#providerPolling;
-    const run = (async (): Promise<void> => {
-      try {
-        await this.#providerService().refreshQuotas();
-      } catch {
-        // No quota endpoint, no credentials or an offline machine: the last snapshot (if any) stays as it is.
-      }
-    })();
-    const polling = run.finally(() => {
-      this.#providerPolling = null;
-    });
-    this.#providerPolling = polling;
-    return polling;
+    void service.refreshQuotas("start").catch(() => {});
   }
 
   /** Stops polling and any login child; the last quota snapshots stay unless the caller clears them. */
-  #stopProviders(): void {
+  #stopProviders(reason: "identity_change" | "provider_config_change" | "sign_out" | "stop"): Promise<void> | undefined {
     if (this.#providerTimer !== null) {
       if (this.#deps.timers) this.#deps.timers.clearInterval(this.#providerTimer);
       else clearInterval(this.#providerTimer as ReturnType<typeof setInterval>);
       this.#providerTimer = null;
     }
-    this.#providers?.dispose();
+    const service = this.#providers;
     this.#providers = null;
-    this.#providerPolling = null;
+    if (!service) return this.#providerDrain;
+    this.#deps.warn?.(`CGS Connect: provider quota generation=${this.#providerGeneration} stopped reason=${reason}`);
+    const drain = Promise.all([this.#providerDrain, service.dispose()]).then(() => {
+      if (this.#providerDrain === drain) this.#providerDrain = undefined;
+    });
+    this.#providerDrain = drain;
+    return drain;
   }
 
-  async #syncLink(): Promise<void> {
+  #syncLink(): void {
     const s = this.#current();
     const want = this.#cfg !== null && s.enabled && s.credentials.verifier !== null && this.#refused === null;
     if (!want) {

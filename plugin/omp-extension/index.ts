@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isInternalProviderCommand } from "../../packages/connect/src/providers/third-party.ts";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -495,6 +496,8 @@ export function registerAgentLayoutCommand(
 const SESSION_IDENTITY_HOOK = Symbol.for("cgscli.sessionIdentity");
 
 export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionApi & SafeguardExtensionApi & ClaudeToolsExtensionApi & { logger: { warn: DiagnosticSink } }): Promise<void> {
+  // Internal provider commands must not acquire a daemon lease even if omp loads this extension explicitly.
+  if (isInternalProviderCommand()) return;
   const home = process.env.CGSCLI_HOME?.trim() || path.join(os.homedir(), ".cgs");
   const benchSock = process.env.CGS_BENCH_PROXY_SOCK?.trim();
   if (benchSock) {

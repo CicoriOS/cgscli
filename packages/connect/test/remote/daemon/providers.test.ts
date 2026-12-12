@@ -9,7 +9,9 @@ import type { AccountFetch, AccountTimers } from "../../../src/remote/daemon/acc
 import { RemoteUnit, type Configure, type LiveSessions, type UnitDeps } from "../../../src/remote/daemon/unit.ts";
 import type { LiveTunnel } from "../../../src/remote/daemon/live.ts";
 import type { PasswordVerifier } from "../../../src/remote/wire/index.ts";
-import type { ProviderCommandPort, ProviderCommandResult, ProviderLoginProcess } from "../../../src/providers/third-party.ts";
+import type { ProviderCommandOptions, ProviderCommandPort, ProviderCommandResult, ProviderLoginProcess } from "../../../src/providers/third-party.ts";
+
+const USAGE_ARGV = "usage --no-extensions --json";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -63,13 +65,16 @@ class FakeCommands implements ProviderCommandPort {
   readonly logins: FakeLogin[] = [];
   readonly responses = new Map<string, ProviderCommandResult>([
     ["auth-broker list --json", { code: 0, stdout: JSON.stringify(CATALOG), stderr: "" }],
-    ["usage accounts --json", { code: 0, stdout: JSON.stringify(ACCOUNTS), stderr: "" }],
-    ["--no-extensions usage --json", { code: 0, stdout: JSON.stringify(USAGE), stderr: "" }],
+    ["usage accounts --no-extensions --json", { code: 0, stdout: JSON.stringify(ACCOUNTS), stderr: "" }],
+    [USAGE_ARGV, { code: 0, stdout: JSON.stringify(USAGE), stderr: "" }],
   ]);
+  usage?: (signal: AbortSignal) => Promise<ProviderCommandResult>;
 
-  async run(argv: string[]): Promise<ProviderCommandResult> {
+  async run(argv: string[], options?: ProviderCommandOptions): Promise<ProviderCommandResult> {
     this.runs.push(argv);
-    return this.responses.get(argv.join(" ")) ?? { code: 1, stdout: "", stderr: "failed" };
+    const key = argv.join(" ");
+    if (key === USAGE_ARGV && this.usage) return this.usage(options!.signal!);
+    return this.responses.get(key) ?? { code: 1, stdout: "", stderr: "failed" };
   }
 
   login(argv: string[]): ProviderLoginProcess {
@@ -196,6 +201,8 @@ async function world(): Promise<World> {
     live: () => new NoLive(),
     fetch,
     timers,
+    syncIntervalMs: 60_000,
+    accountIntervalMs: 30_000,
     providerCommands: commands,
     providerQuotaIntervalMs: 5 * 60_000,
   };
@@ -305,14 +312,11 @@ test("CGS sign-out stops polling but keeps the quota-only snapshot and provider 
 test("the provider quota timer re-probes usage every five minutes", async () => {
   const w = await world();
   await w.unit.configure(CFG(w.agentDir));
-  await eventually(() => w.unit.account()?.providerQuotas?.length === 1, "the first poll");
-  // Let the first poll's `.finally` clear the in-flight guard before the interval fires.
-  await Promise.resolve();
-  await Promise.resolve();
-  const before = w.commands.runs.filter((argv) => argv.join(" ") === "--no-extensions usage --json").length;
+  await w.unit.providersRefreshQuotas();
+  const before = w.commands.runs.filter((argv) => argv.join(" ") === USAGE_ARGV).length;
   w.timers.fire(5 * 60_000);
   await eventually(
-    () => w.commands.runs.filter((argv) => argv.join(" ") === "--no-extensions usage --json").length > before,
+    () => w.commands.runs.filter((argv) => argv.join(" ") === USAGE_ARGV).length > before,
     "the next poll",
   );
 });
@@ -320,6 +324,54 @@ test("the provider quota timer re-probes usage every five minutes", async () => 
 test("provider calls fail with not_configured before any provider configuration", async () => {
   const w = await world();
   await expect(w.unit.providersRead()).rejects.toThrow("not_configured");
+});
+
+test("quota generations drain before replacement and late timers cannot publish or start probes", async () => {
+  const w = await world();
+  const calls: { signal: AbortSignal; reply: (result: ProviderCommandResult) => void }[] = [];
+  w.commands.usage = (signal) => {
+    const { promise, resolve } = Promise.withResolvers<ProviderCommandResult>();
+    calls.push({ signal, reply: resolve });
+    return promise;
+  };
+  const cfg = { ...CFG(w.agentDir), logicalSite: "https://cgs.example", userId: 1 };
+  await w.unit.configure(cfg);
+  const oldTimer = w.timers.intervals.find((x) => x.ms === 300_000)!;
+  const old = w.unit.providersRefreshQuotas().catch((error: Error) => error);
+  await eventually(() => calls.length === 1, "original generation");
+  await w.unit.configure({ ...cfg, baseUrl: "https://another-entry.example", accessToken: "cgc_rotated" });
+  expect(w.timers.intervals).toContain(oldTimer);
+  expect(calls[0]!.signal.aborted).toBe(false);
+  await w.unit.configure({ ...cfg, userId: 2 });
+  expect(calls[0]!.signal.aborted).toBe(true);
+  expect(calls).toHaveLength(1);
+  oldTimer.handler();
+  const current = w.unit.providersRefreshQuotas();
+  const settings = w.unit.providersRead();
+  calls[0]!.reply({ code: 0, stdout: JSON.stringify(USAGE), stderr: "" });
+  expect(await old).toMatchObject({ name: "AbortError" });
+  await eventually(() => calls.length === 2, "replacement generation");
+  expect(w.unit.account()?.providerQuotas).toBeUndefined();
+  expect(w.timers.intervals.filter((x) => x.ms === 300_000)).toHaveLength(1);
+  expect(w.timers.intervals).not.toContain(oldTimer);
+  w.timers.fire(300_000);
+  calls[1]!.reply({ code: 0, stdout: JSON.stringify(USAGE), stderr: "" });
+  expect((await current).quotas).toHaveLength(1);
+  expect((await settings).quotas).toHaveLength(1);
+  expect(calls).toHaveLength(2);
+
+  const last = w.unit.providersRefreshQuotas().catch((error: Error) => error);
+  await eventually(() => calls.length === 3, "shutdown probe");
+  let stopped = false;
+  const stop = w.unit.stop().then(() => { stopped = true; });
+  expect(calls[2]!.signal.aborted).toBe(true);
+  expect(w.timers.intervals).toHaveLength(0);
+  await Promise.resolve();
+  expect(stopped).toBe(false);
+  calls[2]!.reply({ code: 1, stdout: "", stderr: "" });
+  await stop;
+  expect(await last).toMatchObject({ name: "AbortError" });
+  expect(w.unit.account()).toBeNull();
 });
 
 test("provider-only configuration works before a CGS account exists", async () => {

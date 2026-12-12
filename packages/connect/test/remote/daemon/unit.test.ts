@@ -349,6 +349,23 @@ describe("the device switch", () => {
     expect(w.links[1]!.stopped).toBe(false);
   });
 
+  test("relay identity ignores token rotation and API entry changes but follows verified device and site", async () => {
+    const w = await enabledWorld();
+    const logicalSite = CFG.baseUrl;
+    await w.unit.configure({ ...CFG, logicalSite, baseUrl: "https://other-entry.example", accessToken: "cgc_rotated" });
+    expect(w.links).toHaveLength(1);
+    expect(w.links[0]!.stopped).toBe(false);
+    await w.unit.configure({ ...CFG, logicalSite, deviceId: undefined, accessToken: "cgc_legacy" });
+    expect(w.links).toHaveLength(1);
+    await w.unit.configure({ ...CFG, logicalSite, deviceId: 2 });
+    expect(w.links).toHaveLength(2);
+    expect(w.links[0]!.stopped).toBe(true);
+    await w.unit.configure({ ...CFG, logicalSite: "https://other-site.example", deviceId: 2 });
+    expect(w.links).toHaveLength(3);
+    expect(w.links[1]!.stopped).toBe(true);
+    await w.unit.stop();
+  });
+
   test("forget removes the password and every browser and switches off", async () => {
     const w = await enabledWorld();
     const b = new Browser(w.links[0]!, "s1", new MemoryStore(), "Laptop", PASSWORD);
