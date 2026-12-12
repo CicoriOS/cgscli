@@ -28,11 +28,12 @@ function bundle(opts: { now?: number; version?: number; forgeRoot?: boolean } = 
 
 // Local gateway: Noise responder over a WebSocket, HTTP/2 cleartext inside, answering as the origin.
 const cleanup: (() => void)[] = [];
-function startGateway() {
+function startGateway(handle?: (req: http2.Http2ServerRequest, res: http2.Http2ServerResponse) => void) {
   const h2 = http2.createServer();
   h2.on("request", (rq, rs) => {
     rs.setHeader("X-CGS-Origin", "1");
-    rs.end(`relay:${rq.method} ${rq.url}`);
+    if (handle && rq.url !== "/cgi/tunnel/health") handle(rq, rs);
+    else rs.end(`relay:${rq.method} ${rq.url}`);
   });
   type Conn = { duplex: Duplex; t: ReturnType<typeof noiseResponder>["transport"] | null };
   const conns = new WeakMap<object, Conn>();
@@ -75,6 +76,26 @@ test("direct path is used while it works, with the upstream origin rewritten", a
   expect(router.status().mode).toBe("direct");
 });
 
+test("direct fetch does not follow an upstream redirect in error mode", async () => {
+  const paths: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      const { pathname } = new URL(req.url);
+      paths.push(pathname);
+      if (pathname === "/redirect") {
+        return new Response(null, { status: 302, headers: { Location: "/destination" } });
+      }
+      return new Response("destination");
+    },
+  });
+  cleanup.push(() => server.stop(true));
+  router = createRouter({ upstream: server.url.origin, roots });
+  await expect(router.fetch(new Request("http://local/redirect", { redirect: "error" }))).rejects.toThrow();
+  expect(paths).toEqual(["/redirect"]);
+});
+
 test("direct failure switches to the relay and the request completes over Noise+HTTP/2", async () => {
   const port = startGateway();
   router = createRouter({
@@ -85,11 +106,50 @@ test("direct failure switches to the relay and the request completes over Noise+
   });
   const v0 = router.status().version;
   router.setTunnel(bundle());
-  const r = await router.fetch(new Request("http://local/v1/models?x=1"));
+  const routes: [string, number][] = [];
+  const observe = (mode: string, route: number) => routes.push([mode, route]);
+  const request = () => new Request("http://local/v1/models?x=1");
+  const r = await router.fetch(request(), observe);
   expect(await r.text()).toBe("relay:GET /v1/models?x=1");
+  await (await router.fetch(request(), observe)).text();
+  const relayId = routes[1]?.[1];
+  expect(routes).toEqual([["direct", expect.any(Number)], ["relay", expect.any(Number)], ["relay", relayId]]);
+  expect(routes[0]?.[1]).not.toBe(relayId);
   expect(router.status().mode).toBe("relay");
   expect(router.status().version).toBeGreaterThan(v0);
   expect(router.status().endpoint).toBe("a@dns");
+});
+
+test("the report follow-up stays on its relay session even if the selected route changes", async () => {
+  const seen: Array<[string, unknown]> = [];
+  const port = startGateway((req, res) => {
+    seen.push([req.url, req.stream.session]);
+    req.resume().on("end", () => res.end(req.url));
+  });
+  const origin = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("edge down", { status: 503 }) });
+  cleanup.push(() => origin.stop(true));
+  router = createRouter({
+    upstream: origin.url.origin, env: {}, roots,
+    carrier: makeWsCarrier(() => `ws://127.0.0.1:${port}/cgi/tunnel`, {}),
+  });
+  router.setTunnel(bundle());
+  const routes: [string, number][] = [];
+  const observe = (mode: string, id: number) => routes.push([mode, id]);
+  const request = (p: string) => new Request(`http://unused.invalid${p}`, {
+    method: "POST", body: "{}", signal: AbortSignal.timeout(2000),
+  });
+  const challenge = "/cgi/risk/challenge";
+  const presign = "/cgi/client/reports/presign";
+  const connection = await router.startConnection(request(challenge), observe);
+  try {
+    expect(await connection.response.text()).toBe(challenge);
+    router.clearTunnel();
+    expect(await (await connection.fetch(request(presign), observe)).text()).toBe(presign);
+    expect(routes).toEqual([["direct", 1], ["relay", 2], ["relay", 2]]);
+    expect(seen).toEqual([[challenge, expect.anything()], [presign, seen[0]?.[1]]]);
+  } finally {
+    connection.close();
+  }
 });
 
 test("WebSocket upgrade failures settle and a successful carrier outlives its dial signal", async () => {

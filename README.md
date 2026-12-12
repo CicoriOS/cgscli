@@ -29,9 +29,9 @@ Desktop-managed installs normally update through CGS Desktop. To force a CLI-onl
 
 CGS Connect 或账号后台同步故障会在 TUI 内提示，不会直接写到终端。远程访问可先用 `/connect status` 检查；进一步诊断查看 CGS 配置根目录下的 OMP `logs/` 轮转日志。
 
-`/report` 可提交当前会话的问题。Safeguard 命中关键词规则后，TUI 会提示该命令，桌面端可点「打开报告」。填写说明并确认诊断文件清单后才上传。
+`/report` 可提交当前会话的问题。Safeguard 命中关键词规则后，TUI 会提示该命令，桌面端可点「打开报告」。填写说明并确认诊断文件清单后才上传。如果获取上传许可时连接中断，请重新提交；客户端不会自动重发这一步。
 
-Use `/report` to report an issue with the current session. A Safeguard keyword match shows a reminder in the TUI or an **Open report** button on desktop. Nothing is uploaded until you confirm the diagnostic file list.
+Use `/report` to report an issue with the current session. A Safeguard keyword match shows a reminder in the TUI or an **Open report** button on desktop. Nothing is uploaded until you confirm the diagnostic file list. If the connection drops while preparing the upload, submit again; the client does not automatically replay the request for upload permission.
 
 Safeguard 模型审核总计最多 28 秒。网络故障最多重试三次；模型审核失败或重试耗尽后转人工确认，无明确批准则不执行。
 

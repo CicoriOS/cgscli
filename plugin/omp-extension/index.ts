@@ -608,7 +608,13 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
     onUntrustedPackNeeded: promptDecoy.ensurePromptPackForUntrusted,
   });
   routerFetch = (r) => connect.router.fetch(r);
-  const reportCommand = createReportCommand({ agentDir, home, tokenManager, fetchApi: routerFetch });
+  const reportCommand = createReportCommand({
+    agentDir, home, tokenManager,
+    fetchApi: (request, onRoute) => connect.router.fetch(request, onRoute),
+    startConnection: (request, onRoute) => connect.router.startConnection(request, onRoute),
+    logFailure: msg => pi.logger.warn(msg),
+    logRoute: msg => pi.logger.warn(msg),
+  });
 
   // omp patch P9 asks here for the wire session id of every cgs-* request (ADR 0022); a stock omp never asks.
   Reflect.set(globalThis, SESSION_IDENTITY_HOOK, (provider: string, sessionId: string) => connect.hub.sessionIdentity(provider, sessionId));

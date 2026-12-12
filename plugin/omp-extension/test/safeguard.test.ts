@@ -260,6 +260,7 @@ test("desktop closes or declines without opening a report, and acceptance uses t
         refreshAfter401: async () => { networkCalls++; return null; },
       },
       fetchApi: async () => { networkCalls++; throw new Error("unexpected network request"); },
+      startConnection: async () => { networkCalls++; throw new Error("unexpected connection"); },
     });
     const h = createHarness({
       ...reportRuleFixtures,

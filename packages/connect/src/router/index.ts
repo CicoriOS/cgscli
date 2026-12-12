@@ -7,7 +7,8 @@ import type { Router, RouterStatus } from "../contracts.ts";
 import { PRODUCTION_ROOT_KEYS, rootsFromHex, verifyBundle, type Roots, type TunnelConfig } from "./bundle.ts";
 import { defaultCarrierUrl, dialTunnel, HEALTH_PATH, makeWsCarrier, ORIGIN_HEADER, targetKey, type Carrier, type Target } from "./tunnel.ts";
 import { bootstrap } from "./bootstrap.ts";
-import { BUILTIN_RANGES, http2Response, isCloudflareHeaders, isCloudflareHost, isIpInRanges, loadRanges, pinnedFetch, preferIps, probeIp, type CloudflarePreset, type PreferOptions } from "./cloudflare.ts";
+import { BUILTIN_RANGES, isCloudflareHeaders, isCloudflareHost, isIpInRanges, loadRanges, pinnedFetch, preferIps, probeIp, type CloudflarePreset, type PreferOptions } from "./cloudflare.ts";
+import { HOP, h2Request, http2Connection, openDirectConnection, type Connection } from "./connection.ts";
 import { proxyFor } from "./proxy.ts";
 import { fetchSiteDomains, selectDashboardOrigin } from "../site-domains.ts";
 
@@ -55,8 +56,22 @@ export interface RouterOptions {
 /** The options Bun's WebSocket takes that the Router sets: headers, an http(s) proxy, or the name to verify when it connects to a pinned IP. */
 export interface SocketInit { headers: Record<string, string>; proxy?: string; tls?: { serverName: string } }
 
+type RouteMode = "direct" | "pinned" | "relay";
+type RouteObserver = (mode: RouteMode, route: number) => void;
+
+export interface RoutedConnection {
+  response: Response;
+  /** One follow-up on this connection only. Failure never opens a different connection or replays the request. */
+  fetch(req: Request, onRoute?: RouteObserver): Promise<Response>;
+  close(): void;
+}
+
 export interface ControlStatus extends RouterStatus { tunnel_configured: boolean; config_version?: number }
 export interface RouterImpl extends Router {
+  /** Reports each actual outbound attempt with an opaque, process-local route number. */
+  fetch(req: Request, onRoute?: RouteObserver): Promise<Response>;
+  /** Routes a retry-safe first request and leases its concrete connection; the caller must close the lease. */
+  startConnection(req: Request, onRoute?: RouteObserver): Promise<RoutedConnection>;
   /** Serves /_cgs-agent/v1/{status,tunnel}; null when the request is not a control request. */
   handleControl(req: Request): Promise<Response | null>;
   controlStatus(): ControlStatus;
@@ -137,13 +152,13 @@ export function createRouter(o: RouterOptions): RouterImpl {
     void s?.then((c) => c.close()).catch(() => {});
   }
 
-  async function openSession(t: Target, keys: Uint8Array[], signal: AbortSignal): Promise<http2.ClientHttp2Session> {
+  async function openSession(t: Target, keys: Uint8Array[], signal: AbortSignal, origin = up): Promise<http2.ClientHttp2Session> {
     const stream = await dialTunnel(t, keys, signal, carrier);
     // A failed connect must not leave an unowned Duplex or a pending handshake.
     stream.on("error", () => {});
     let client: http2.ClientHttp2Session;
     try {
-      client = http2.connect(`http://${up.host}`, { createConnection: () => stream });
+      client = http2.connect(`http://${origin.host}`, { createConnection: () => stream });
     } catch (error) {
       stream.destroy();
       throw error;
@@ -272,9 +287,29 @@ export function createRouter(o: RouterOptions): RouterImpl {
   }
 
   const sendDirect = (req: Request, body: Uint8Array | undefined) =>
-    direct(new Request(new URL(new URL(req.url).pathname + new URL(req.url).search, up), { method: req.method, headers: cleanHeaders(req.headers), body: body as unknown as BodyInit | undefined, signal: req.signal }));
+    direct(new Request(new URL(new URL(req.url).pathname + new URL(req.url).search, up), {
+      method: req.method,
+      headers: cleanHeaders(req.headers),
+      body: body as unknown as BodyInit | undefined,
+      signal: req.signal,
+      redirect: req.redirect,
+    }));
 
-  async function sendRelay(req: Request, body: Uint8Array | undefined): Promise<Response> {
+  let routeIds: Map<string, number> | undefined;
+  function traceRoute(onRoute: RouteObserver, mode: RouteMode, target: string) {
+    const ids = routeIds ??= new Map();
+    const key = `${mode}:${target}`;
+    const id = ids.get(key) ?? ids.size + 1;
+    ids.set(key, id);
+    onRoute(mode, id);
+  }
+
+  function traceDirect(onRoute: RouteObserver) {
+    if (pin?.host === up.host) traceRoute(onRoute, "pinned", `${up.origin}:${pin.ip}`);
+    else traceRoute(onRoute, "direct", up.origin);
+  }
+
+  async function sendRelay(req: Request, body: Uint8Array | undefined, onRoute?: RouteObserver): Promise<Response> {
     let last: unknown;
     const u = new URL(req.url);
     for (let i = 0; i < RELAY_ATTEMPTS; i++) {
@@ -285,6 +320,7 @@ export function createRouter(o: RouterOptions): RouterImpl {
         break;
       }
       let dialed = false;
+      if (onRoute) traceRoute(onRoute, "relay", targetKey(target));
       try {
         if (!session) {
           const opening = openSession(target, cfg!.gateway_keys, req.signal).then((client) => {
@@ -306,15 +342,17 @@ export function createRouter(o: RouterOptions): RouterImpl {
         if (dialed && !idempotent(req.method)) throw e; // request may have reached the server
       }
     }
+    if (onRoute) traceDirect(onRoute);
     try { return await sendDirect(req, body); } catch (e) { throw new Error(`direct and relay both unavailable: ${last instanceof Error ? last.message : last}; ${e instanceof Error ? e.message : e}`); }
   }
 
-  async function routedFetch(req: Request): Promise<Response> {
+  async function routedFetch(req: Request, onRoute?: RouteObserver): Promise<Response> {
     await firstBoot;
     const buf = req.body ? new Uint8Array(await req.arrayBuffer()) : undefined;
     if (buf && buf.length > MAX_REQUEST_BODY) return new Response("cgs-agent: request body too large", { status: 413 });
     if (mode === "direct") {
       let resp: Response | null = null, err: unknown = null, sent = false;
+      if (onRoute) traceDirect(onRoute);
       try { resp = await sendDirect(req, buf); sent = true; } catch (e) { err = e; }
       // The origin may have gone away while others work: re-run Bootstrap and retry once on another candidate, but only when the
       // request cannot have been processed twice (a CDN-made error, or an idempotent method).
@@ -323,6 +361,7 @@ export function createRouter(o: RouterOptions): RouterImpl {
         await rebootstrap();
         if (up !== before) {
           resp?.body?.cancel().catch(() => {});
+          if (onRoute) traceDirect(onRoute);
           try { resp = await sendDirect(req, buf); err = null; } catch (e) { resp = null; err = e; }
           if (resp && !cdnFailure(resp)) return resp;
         }
@@ -333,10 +372,108 @@ export function createRouter(o: RouterOptions): RouterImpl {
       if (resp) { if (!idempotent(req.method)) return resp; resp.body?.cancel().catch(() => {}); }
       else if (sent && !idempotent(req.method)) throw err;
     }
-    try { return await sendRelay(req, buf); } catch (e) {
+    try { return await sendRelay(req, buf, onRoute); } catch (e) {
       if (req.signal.aborted) throw e;
       return new Response(`cgs-agent: API server unreachable: ${e instanceof Error ? e.message : e}`, { status: 502 });
     }
+  }
+
+  async function scopedRequest(connection: Connection, req: Request, body: Uint8Array | undefined): Promise<Response> {
+    const u = new URL(req.url);
+    const response = await connection.send(req.method, u.pathname + u.search, Object.fromEntries(cleanHeaders(req.headers)), body, req.signal);
+    if (req.redirect === "error" && [301, 302, 303, 307, 308].includes(response.status) && response.headers.has("location")) {
+      void response.body?.cancel().catch(() => {});
+      throw new Error("unexpected redirect on scoped connection");
+    }
+    return response;
+  }
+
+  async function startConnection(req: Request, onRoute?: RouteObserver): Promise<RoutedConnection> {
+    await firstBoot;
+    const body = req.body ? new Uint8Array(await req.arrayBuffer()) : undefined;
+    if (body && body.length > MAX_REQUEST_BODY) throw new Error("cgs-agent: request body too large");
+    req.signal.throwIfAborted();
+
+    async function start(connection: Connection, kind: RouteMode, target: string): Promise<RoutedConnection> {
+      try {
+        const response = await scopedRequest(connection, req, body);
+        let spent = false;
+        return {
+          response,
+          async fetch(next, trace) {
+            if (spent) throw new Error("scoped connection is closed");
+            spent = true;
+            const bytes = next.body ? new Uint8Array(await next.arrayBuffer()) : undefined;
+            if (bytes && bytes.length > MAX_REQUEST_BODY) throw new Error("cgs-agent: request body too large");
+            if (trace) traceRoute(trace, kind, target);
+            return scopedRequest(connection, next, bytes);
+          },
+          close() { spent = true; connection.close(); },
+        };
+      } catch (error) {
+        connection.close();
+        throw error;
+      }
+    }
+
+    function startDirect(origin = up) {
+      const ip = pin?.host === origin.host ? pin.ip : undefined;
+      const kind = ip ? "pinned" : "direct";
+      const target = ip ? `${origin.origin}:${ip}` : origin.origin;
+      if (onRoute) traceRoute(onRoute, kind, target);
+      return openDirectConnection(origin, ip, ip ? undefined : proxyFor(origin, env), req.signal)
+        .then(connection => start(connection, kind, target));
+    }
+
+    if (mode === "direct") {
+      const origin = up;
+      let attempt: RoutedConnection | undefined;
+      let failure: unknown;
+      try {
+        attempt = await startDirect(origin);
+        if (!cdnFailure(attempt.response)) return attempt;
+      } catch (error) {
+        failure = error;
+      }
+      // A failed dial has no HTTP status. Only the retry-safe challenge may move
+      // to another healthy origin; the proof stays on the returned connection.
+      if (candidates.length > 1 && !req.signal.aborted) {
+        try {
+          await rebootstrap();
+          if (up !== origin) {
+            attempt?.close();
+            attempt = undefined;
+            attempt = await startDirect();
+          }
+        } catch (error) {
+          failure = error;
+        }
+      }
+      if (attempt && !cdnFailure(attempt.response)) return attempt;
+      if (req.signal.aborted || !enterRelay(attempt ? `HTTP ${attempt.response.status} without origin marker` : "scoped direct connection failed")) {
+        if (attempt) return attempt;
+        throw failure;
+      }
+      // Only the first (challenge) request can fall back. No proof has been issued on this route.
+      attempt?.close();
+    }
+
+    for (let i = 0; i < RELAY_ATTEMPTS; i++) {
+      let target: Target;
+      try { target = await relayTarget(req.signal); }
+      catch { req.signal.throwIfAborted(); break; }
+      const key = targetKey(target);
+      if (onRoute) traceRoute(onRoute, "relay", key);
+      let client: http2.ClientHttp2Session;
+      try { client = await openSession(target, cfg!.gateway_keys, req.signal); }
+      catch (error) {
+        req.signal.throwIfAborted();
+        tunnelFailed(target, error);
+        continue;
+      }
+      return start(http2Connection(client), "relay", key);
+    }
+    return startDirect();
   }
 
   function setTunnel(bundle: unknown) {
@@ -588,6 +725,7 @@ export function createRouter(o: RouterOptions): RouterImpl {
 
   return {
     fetch: routedFetch,
+    startConnection,
     ready: () => firstBoot,
     upstream: () => up.origin,
     socket,
@@ -606,13 +744,6 @@ function cleanHeaders(h: Headers): Headers {
   for (const k of HOP) out.delete(k);
   out.delete("host");
   return out;
-}
-
-/** One HTTP/2 request on a tunnel session, returned as a streaming Response. */
-function h2Request(client: http2.ClientHttp2Session, method: string, p: string, headers: Record<string, string>, body: Uint8Array | undefined, signal: AbortSignal): Promise<Response> {
-  signal.throwIfAborted();
-  const req = client.request({ ...headers, ":method": method, ":path": p });
-  return http2Response(req, method, body, signal, undefined, HOP);
 }
 
 export { rootsFromHex, seal, keyId, PRODUCTION_ROOT_KEYS, verifyBundle } from "./bundle.ts";

@@ -6,7 +6,7 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { createGzip } from "node:zlib";
-import { resolveAgentDir } from "@cgscli/connect";
+import { resolveAgentDir, type RoutedConnection, type RouterImpl } from "@cgscli/connect";
 import { trafficFor } from "../../packages/connect/src/desktop/traffic.ts";
 import { createTokenManager, TokenRevokedError, type TokenManager } from "./account.ts";
 
@@ -323,8 +323,11 @@ interface UploadOptions {
   title: string;
   body: string;
   orgId?: number;
-  fetchApi: (request: Request) => Promise<Response>;
+  fetchApi: RouterImpl["fetch"];
+  startConnection: RouterImpl["startConnection"];
   fetchUpload?: (request: Request) => Promise<Response>;
+  logFailure?: (message: string) => void;
+  logRoute?: (message: string) => void;
   getAccount: () => Promise<{ baseUrl: string; accessToken: string } | null>;
 }
 
@@ -337,11 +340,12 @@ function cleanReportText(title: string, body: string) {
   return { subject, body: message };
 }
 
-async function responseJson(response: Response): Promise<Record<string, unknown>> {
+async function responseJson(response: Response, diagnostic: { code?: string }): Promise<Record<string, unknown>> {
   if (response.status === 401) throw new Error("report_not_signed_in");
   const data = await response.json().catch(() => undefined);
   if (!response.ok) {
     const code = data?.error?.code ?? data?.code;
+    if (typeof code === "string" && /^[a-z][a-z_]{0,63}$/.test(code)) diagnostic.code = code;
     if (code === "daily_ticket_limit_reached" || response.status === 429) throw new Error("report_rate_limited");
     throw new Error("report_request_failed");
   }
@@ -351,39 +355,81 @@ async function responseJson(response: Response): Promise<Record<string, unknown>
 
 /** Packs locally and sends only after the caller's user confirmation. Dependencies allow headless reuse and testing. */
 export async function packAndUploadReport(options: UploadOptions): Promise<ReportReceipt> {
+  const diagnostic: { stage: string; status?: number; code?: string } = { stage: "pack" };
+  try {
+    return await uploadReport(options, diagnostic);
+  } catch (error) {
+    options.logFailure?.(`report failed stage=${diagnostic.stage} status=${diagnostic.status ?? "-"} code=${diagnostic.code ?? errorCode(error)}`);
+    throw error;
+  }
+}
+
+async function uploadReport(
+  options: UploadOptions,
+  diagnostic: { stage: string; status?: number; code?: string },
+): Promise<ReportReceipt> {
   const description = cleanReportText(options.title, options.body);
   const archive = await packReport(options.entries);
+  diagnostic.stage = "account";
   const account = await options.getAccount().catch((error: unknown) => {
     if (error instanceof TokenRevokedError) throw new Error("report_not_signed_in");
     throw error;
   });
   if (!account?.accessToken.startsWith("cgc_")) throw new Error("report_not_signed_in");
   const sha = createHash("sha256").update(archive).digest("hex");
-  const api = (pathname: string, value: unknown, authenticated = false) => options.fetchApi(new Request(new URL(pathname, account.baseUrl), {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      ...(authenticated ? { authorization: `Bearer ${account.accessToken}` } : {}),
-    },
-    body: JSON.stringify(value),
-    redirect: "error",
-    signal: AbortSignal.timeout(30_000),
-  })).then(responseJson);
-  const challenge = await api("/cgi/risk/challenge", { action: "support_ticket" });
-  const expires = typeof challenge.expires_at === "string" ? Date.parse(challenge.expires_at) : NaN;
-  if (typeof challenge.challenge !== "string" || typeof challenge.difficulty !== "number" || !Number.isFinite(expires)) {
-    throw new Error("report_invalid_response");
-  }
-  const fpHash = createHash("sha256").update(randomBytes(32)).digest("hex");
-  const nonce = await solvePow(challenge.challenge, fpHash, challenge.difficulty, expires);
+  const api = async (stage: string, pathname: string, value: unknown, authenticated = false, send = options.fetchApi) => {
+    Object.assign(diagnostic, { stage, status: undefined, code: undefined });
+    const request = new Request(new URL(pathname, account.baseUrl), {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(authenticated ? { authorization: `Bearer ${account.accessToken}` } : {}),
+      },
+      body: JSON.stringify(value),
+      redirect: "error",
+      signal: AbortSignal.timeout(30_000),
+    });
+    const { logRoute } = options;
+    let attempt: { mode: "direct" | "pinned" | "relay"; route: number } | undefined;
+    const logAttempt = (status: number | "-") => {
+      if (attempt) logRoute?.(`report route stage=${stage} mode=${attempt.mode} route=${attempt.route} status=${status}`);
+    };
+    let response: Response;
+    try {
+      response = await send(request, logRoute && ((mode, route) => {
+        // A new attempt supersedes the prior one; only the returned response has a known status.
+        logAttempt("-");
+        attempt = { mode, route };
+      }));
+      diagnostic.status = response.status;
+    } finally {
+      logAttempt(diagnostic.status ?? "-");
+    }
+    return responseJson(response, diagnostic);
+  };
   const org = options.orgId === undefined ? {} : { org_id: options.orgId };
-  const presign = await api("/cgi/client/reports/presign", {
-    report_type: "improvement",
-    sha256: sha,
-    size_bytes: archive.length,
-    ...org,
-    risk: { challenge: challenge.challenge, nonce, fp_hash: fpHash },
-  }, true);
+  let connection: RoutedConnection | undefined;
+  let presign: Record<string, unknown>;
+  try {
+    const challenge = await api("challenge", "/cgi/risk/challenge", { action: "support_ticket" }, false,
+      async (request, onRoute) => (connection = await options.startConnection(request, onRoute)).response);
+    const expires = typeof challenge.expires_at === "string" ? Date.parse(challenge.expires_at) : NaN;
+    if (typeof challenge.challenge !== "string" || typeof challenge.difficulty !== "number" || !Number.isFinite(expires)) {
+      throw new Error("report_invalid_response");
+    }
+    const fpHash = createHash("sha256").update(randomBytes(32)).digest("hex");
+    Object.assign(diagnostic, { stage: "proof_of_work", status: undefined });
+    const nonce = await solvePow(challenge.challenge, fpHash, challenge.difficulty, expires);
+    presign = await api("presign", "/cgi/client/reports/presign", {
+      report_type: "improvement",
+      sha256: sha,
+      size_bytes: archive.length,
+      ...org,
+      risk: { challenge: challenge.challenge, nonce, fp_hash: fpHash },
+    }, true, connection!.fetch);
+  } finally {
+    connection?.close();
+  }
   if (typeof presign.report_id !== "string" || !/^[\w-]{1,128}$/.test(presign.report_id) ||
       typeof presign.upload_url !== "string" || !presign.required_headers || typeof presign.required_headers !== "object") {
     throw new Error("report_invalid_response");
@@ -405,6 +451,7 @@ export async function packAndUploadReport(options: UploadOptions): Promise<Repor
       headers.get("x-amz-checksum-sha256") !== Buffer.from(sha, "hex").toString("base64")) {
     throw new Error("report_invalid_response");
   }
+  Object.assign(diagnostic, { stage: "upload", status: undefined });
   const uploaded = await (options.fetchUpload ?? fetch)(new Request(uploadUrl, {
     method: "PUT",
     headers,
@@ -412,9 +459,10 @@ export async function packAndUploadReport(options: UploadOptions): Promise<Repor
     redirect: "error",
     signal: AbortSignal.timeout(150_000),
   }));
+  diagnostic.status = uploaded.status;
   await uploaded.body?.cancel().catch(() => {});
   if (!uploaded.ok) throw new Error("report_upload_failed");
-  const receipt = await api(`/cgi/client/reports/${presign.report_id}/complete`, { ...description, ...org }, true);
+  const receipt = await api("complete", `/cgi/client/reports/${presign.report_id}/complete`, { ...description, ...org }, true);
   if (typeof receipt.ticket_no !== "string" || !receipt.ticket_no || !Number.isSafeInteger(receipt.ticket_id)) {
     throw new Error("report_invalid_response");
   }
@@ -450,6 +498,9 @@ export function createReportCommand(options: {
   home: string;
   tokenManager: TokenManager;
   fetchApi: UploadOptions["fetchApi"];
+  startConnection: UploadOptions["startConnection"];
+  logFailure?: UploadOptions["logFailure"];
+  logRoute?: UploadOptions["logRoute"];
 }) {
   const locale = process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG || Intl.DateTimeFormat().resolvedOptions().locale;
   const language = /^zh(?:[-_.]|$)/i.test(locale) ? 1 : 0;
@@ -470,6 +521,7 @@ export function createReportCommand(options: {
         ui.notify(tr("No saved session yet. Use /report <session path> to choose one.", "当前没有已保存的会话。可使用 /report <会话路径> 指定会话。"), "warning");
         return;
       }
+      let submitting = false;
       try {
         const dialogOptions = signal ? { signal } : undefined;
         const title = await ui.input(tr("Issue title", "问题标题"), undefined, dialogOptions);
@@ -489,10 +541,12 @@ export function createReportCommand(options: {
         if (!await ui.confirm(tr("Send this report to CGS Support?", "将此报告发送给 CGS 支持团队？"),
           `${table}\n\n${tr("Known credentials are redacted. Conversation and log text can still contain private information.", "已脱敏常见凭据，但对话及日志仍可能包含私人信息。")}`, dialogOptions) ||
           signal?.aborted) return;
+        submitting = true;
         const receipt = await packAndUploadReport({ ...options, entries, title, body, getAccount: () => options.tokenManager.getAccount() });
         ui.notify(tr(`Report submitted: ${receipt.ticket_no}`, `报告已提交：${receipt.ticket_no}`), "info");
       } catch (error) {
         if (signal?.aborted) return;
+        if (!submitting) options.logFailure?.(`report failed stage=prepare status=- code=${errorCode(error)}`);
         const message = reportErrors[errorCode(error) as keyof typeof reportErrors]?.[language];
         ui.notify(message ?? tr("Could not submit the report.", "无法提交报告。"), "error");
       }
@@ -549,7 +603,9 @@ export async function runReportWorker(): Promise<void> {
         const manager = createTokenManager({ agentDir, via: traffic.fetch });
         const value = await packAndUploadReport({
           entries: [...entries, ...screenshots], title: submission.title, body: submission.body,
-          fetchApi: traffic.fetch, getAccount: () => manager.getAccount(),
+          fetchApi: traffic.fetch,
+          startConnection: (request, onRoute) => traffic.router().startConnection(request, onRoute),
+          getAccount: () => manager.getAccount(),
         });
         await reply({ ok: true, value });
         return;
