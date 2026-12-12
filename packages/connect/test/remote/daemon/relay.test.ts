@@ -1,5 +1,6 @@
-import { afterEach, expect, test } from "bun:test";
-import { type Connect, DeviceRelay, reconnectDelayMs, remoteApi, type RelayCallbacks } from "../../../src/remote/daemon/relay.ts";
+import { afterEach, expect, test, vi } from "bun:test";
+import { createRouter } from "../../../src/router/index.ts";
+import { type Connect, DeviceRelay, KEEPALIVE_PERIOD_MS, reconnectDelayMs, remoteApi, type RelayCallbacks, type RelayOptions } from "../../../src/remote/daemon/relay.ts";
 import { type CtlBody, type Envelope, parseEnvelope } from "../../../src/remote/envelope.ts";
 
 // ---- helpers -----------------------------------------------------------------------------------------------------------
@@ -43,9 +44,9 @@ function callbacks() {
   return { cb, ev, logs };
 }
 
-function device(baseUrl: string, accessToken = "s3cret", tokenManager?: ConstructorParameters<typeof DeviceRelay>[0]["tokenManager"]) {
+function device(baseUrl: string, accessToken = "s3cret", tokenManager?: ConstructorParameters<typeof DeviceRelay>[0]["tokenManager"], options?: RelayOptions) {
   const { cb, ev, logs } = callbacks();
-  const dev = track(new DeviceRelay({ baseUrl, accessToken, ...(tokenManager ? { tokenManager } : {}) }, cb, direct(baseUrl)));
+  const dev = track(new DeviceRelay({ baseUrl, accessToken, ...(tokenManager ? { tokenManager } : {}) }, cb, direct(baseUrl), options));
   return { dev, ev, logs };
 }
 
@@ -56,6 +57,8 @@ interface FakeRelay {
   baseUrl: string;
   upgrades: { path: string; auth: string | null }[];
   inbound: string[];
+  /** Transport ping frames the device sent; they are not messages and never reach `inbound`. */
+  pings: number;
   say(frame: unknown): void;
   closeLive(code: number): void;
   stop(): void;
@@ -64,6 +67,7 @@ function startFakeRelay(): FakeRelay {
   const upgrades: FakeRelay["upgrades"] = [];
   const inbound: string[] = [];
   const sockets: Ws[] = [];
+  let pings = 0;
   const srv = Bun.serve<{ path: string }>({
     port: 0,
     fetch(req, server) {
@@ -79,6 +83,9 @@ function startFakeRelay(): FakeRelay {
       message(_ws, msg) {
         inbound.push(String(msg));
       },
+      ping() {
+        pings++;
+      },
     },
   });
   const live = (): Ws => {
@@ -90,6 +97,7 @@ function startFakeRelay(): FakeRelay {
     baseUrl: `http://127.0.0.1:${srv.port}`,
     upgrades,
     inbound,
+    get pings() { return pings; },
     say: (frame) => live().send(JSON.stringify(frame)),
     closeLive: (code) => live().close(code, "test"),
     stop: () => srv.stop(true),
@@ -235,6 +243,178 @@ test("WebSocket error detail and reconnect lifecycle are logged without copying 
     "relay reconnect_scheduled delay=1000 attempt=0",
   ]);
   expect(logs.join("\n")).not.toContain(accessToken);
+  dev.stop();
+});
+
+/** A WebSocket surface the relay can drive without a network; `pingable` selects runtimes with or without `ping`. */
+class FakeSocket {
+  readyState: number = WebSocket.CONNECTING;
+  onopen: ((ev: Event) => void) | null = null;
+  onmessage: ((ev: MessageEvent) => void) | null = null;
+  onerror: ((ev: Event) => void) | null = null;
+  onclose: ((ev: { code: number }) => void) | null = null;
+  pings = 0;
+  sent: string[] = [];
+  ping?: () => void;
+  constructor(pingable = true) {
+    if (pingable) this.ping = () => { this.pings++; };
+  }
+  send(data: string): void { this.sent.push(data); }
+  close(): void { this.readyState = WebSocket.CLOSED; }
+  open(): void { this.readyState = WebSocket.OPEN; this.onopen?.(new Event("open")); }
+  drop(code: number): void { this.readyState = WebSocket.CLOSED; this.onclose?.({ code }); }
+}
+
+async function flush(): Promise<void> {
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+}
+
+function fakeDevice(pingable = true, options?: RelayOptions) {
+  const sockets: FakeSocket[] = [];
+  const { cb, ev, logs } = callbacks();
+  const dev = new DeviceRelay({ baseUrl: "https://cgs.example", accessToken: "s3cret" }, cb, async () => {
+    const ws = new FakeSocket(pingable);
+    sockets.push(ws);
+    return ws as unknown as WebSocket;
+  }, options);
+  return { dev, ev, logs, sockets };
+}
+
+test("the keepalive period stays inside the edge proxy's 30 s idle window", () => {
+  // ADR 0046: Tencent EdgeOne and peers drop a WebSocket that carried no frame for ~30 s.
+  expect(KEEPALIVE_PERIOD_MS).toBe(10_000);
+  expect(KEEPALIVE_PERIOD_MS).toBeLessThan(30_000);
+});
+
+test("the open socket is pinged on the default period, and stop clears the timer", async () => {
+  vi.useFakeTimers();
+  const { dev, sockets } = fakeDevice();
+  try {
+    dev.start();
+    await flush();
+    const ws = sockets[0]!;
+    ws.open();
+    expect(ws.pings).toBe(0);
+
+    vi.advanceTimersByTime(KEEPALIVE_PERIOD_MS - 1);
+    expect(ws.pings).toBe(0);
+    vi.advanceTimersByTime(1);
+    expect(ws.pings).toBe(1);
+    vi.advanceTimersByTime(KEEPALIVE_PERIOD_MS);
+    expect(ws.pings).toBe(2);
+
+    dev.stop();
+    vi.advanceTimersByTime(KEEPALIVE_PERIOD_MS * 3);
+    expect(ws.pings).toBe(2);
+  } finally {
+    dev.stop();
+    vi.useRealTimers();
+  }
+});
+
+test("a socket error clears the keepalive timer", async () => {
+  vi.useFakeTimers();
+  const { dev, ev, sockets } = fakeDevice(true, { keepaliveMs: 100 });
+  try {
+    dev.start();
+    await flush();
+    const ws = sockets[0]!;
+    ws.open();
+    vi.advanceTimersByTime(100);
+    expect(ws.pings).toBe(1);
+
+    ws.onerror?.(new Event("error"));
+    await flush();
+    expect(ev.disconnected).toEqual([1006]);
+    vi.advanceTimersByTime(300);
+    expect(ws.pings).toBe(1);
+  } finally {
+    dev.stop();
+    vi.useRealTimers();
+  }
+});
+
+test("a lost link stops the keepalive and the reconnect opens a fresh one", async () => {
+  vi.useFakeTimers();
+  const { dev, ev, sockets } = fakeDevice(true, { keepaliveMs: 100 });
+  try {
+    dev.start();
+    await flush();
+    const first = sockets[0]!;
+    first.open();
+    vi.advanceTimersByTime(100);
+    expect(first.pings).toBe(1);
+
+    first.drop(1006);
+    await flush();
+    expect(ev.disconnected).toEqual([1006]);
+    vi.advanceTimersByTime(1_000);
+    await flush();
+    expect(sockets).toHaveLength(2);
+    const second = sockets[1]!;
+    second.open();
+    vi.advanceTimersByTime(100);
+    expect(first.pings).toBe(1);
+    expect(second.pings).toBe(1);
+  } finally {
+    dev.stop();
+    vi.useRealTimers();
+  }
+});
+
+test("a runtime whose WebSocket has no ping stays connected", async () => {
+  // The browser WebSocket surface has no control-frame API; the server's own ping covers that case instead of the
+  // relay calling a method that is not there.
+  vi.useFakeTimers();
+  const { dev, ev, sockets } = fakeDevice(false, { keepaliveMs: 10 });
+  try {
+    dev.start();
+    await flush();
+    sockets[0]!.open();
+    vi.advanceTimersByTime(1_000);
+    expect(sockets[0]!.pings).toBe(0);
+    expect(ev.disconnected).toEqual([]);
+  } finally {
+    dev.stop();
+    vi.useRealTimers();
+  }
+});
+
+test("a stalled upgrade times out and the device reconnects to the relay", async () => {
+  let attempts = 0;
+  const stalled = Promise.withResolvers<Response>();
+  const srv = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch(req, server) {
+      if (++attempts === 1) return stalled.promise;
+      return server.upgrade(req) ? undefined : new Response(null, { status: 400 });
+    },
+    websocket: { message() {} },
+  });
+  const router = createRouter({ upstream: srv.url.origin, env: {}, socketOpenTimeoutMs: 150 });
+  const { cb, ev } = callbacks();
+  const dev = new DeviceRelay({ baseUrl: srv.url.origin, accessToken: "test" }, cb, router.socket);
+  try {
+    dev.start();
+    await until(() => dev.online, "reconnect after stalled upgrade");
+    expect(attempts).toBe(2);
+    expect(ev.disconnected).toHaveLength(1);
+  } finally {
+    dev.stop();
+    router.stop();
+    stalled.resolve(new Response(null, { status: 503 }));
+    srv.stop(true);
+  }
+});
+
+test("the open link carries transport pings over the real WebSocket", async () => {
+  const relay = track(startFakeRelay());
+  const { dev } = device(relay.baseUrl, "s3cret", undefined, { keepaliveMs: 25 });
+  dev.start();
+  await until(() => dev.online, "online");
+  // Real timers by necessity: the ping must travel over Bun's native WebSocket, which deterministic time control
+  // cannot drive. The 25 ms period keeps the wait short.
+  await until(() => relay.pings >= 2, "two transport pings");
   dev.stop();
 });
 

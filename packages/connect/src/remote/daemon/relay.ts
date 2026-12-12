@@ -24,9 +24,20 @@ export interface RelayCallbacks {
   log?: (msg: string) => void;
 }
 
+export interface RelayOptions {
+  /** Keepalive ping period in milliseconds (default `KEEPALIVE_PERIOD_MS`; tests shorten it). */
+  keepaliveMs?: number;
+}
+
 const RECONNECT_INITIAL_MS = 1_000;
 const RECONNECT_CAP_MS = 30_000;
 const REMOTE_API_TIMEOUT_MS = 15_000;
+/**
+ * Transport ping period while the relay socket is open (ADR 0046). Edge proxies such as Tencent EdgeOne drop a
+ * WebSocket that carried no frame for ~30 s, so the device must not let 30 s pass in silence; 10 s leaves room for
+ * scheduling jitter and latency without competing with the server's own 10 s ping.
+ */
+export const KEEPALIVE_PERIOD_MS = 10_000;
 const CLOSE_ABNORMAL = 1006;
 const CLOSE_UNAUTHENTICATED = 4401;
 const LOOPBACK_HOSTS: Record<string, true> = { localhost: true, "127.0.0.1": true, "[::1]": true };
@@ -87,6 +98,7 @@ export class DeviceRelay {
   readonly #account: RelayAccount;
   readonly #connect: Connect;
   readonly #cb: RelayCallbacks;
+  readonly #keepaliveMs: number;
   #ws: WebSocket | null = null;
   #lastToken: string;
   #authRefreshedOn4401 = false;
@@ -95,16 +107,18 @@ export class DeviceRelay {
   #running = false;
   #attempt = 0;
   #timer: ReturnType<typeof setTimeout> | null = null;
+  #pingTimer: ReturnType<typeof setInterval> | null = null;
   // Live sessions: sid -> next outbound seq. Each sender numbers its own frames per sid; ctl and data share the counter.
   readonly #sessions = new Map<string, number>();
 
-  constructor(account: RelayAccount, callbacks: RelayCallbacks, connect: Connect) {
+  constructor(account: RelayAccount, callbacks: RelayCallbacks, connect: Connect, options: RelayOptions = {}) {
     this.#path = endpoint(account.baseUrl, "/cgi/relay").pathname;
     this.#lastToken = account.accessToken;
     bearer(account.accessToken);
     this.#account = account;
     this.#connect = connect;
     this.#cb = callbacks;
+    this.#keepaliveMs = options.keepaliveMs ?? KEEPALIVE_PERIOD_MS;
   }
 
   get online(): boolean {
@@ -123,6 +137,7 @@ export class DeviceRelay {
     this.#running = false;
     this.#gen++;
     this.#clearTimer();
+    this.#stopKeepalive();
     this.#attempt = 0;
     this.#authRefreshedOn4401 = false;
     const ws = this.#ws;
@@ -194,7 +209,15 @@ export class DeviceRelay {
     }
     if (gen !== this.#gen) return;
     this.#lastToken = token;
-    this.#connect(this.#path, { Authorization: bearer(token) }).then(
+    let opening: Promise<WebSocket>;
+    try {
+      opening = this.#connect(this.#path, { Authorization: bearer(token) });
+    } catch (error) {
+      // A Connect that refuses synchronously is still a failed dial: report it instead of leaving an unhandled rejection.
+      this.#socketError(gen, error);
+      return;
+    }
+    opening.then(
       (ws) => {
         if (gen !== this.#gen) return void ws.close();
         this.#ws = ws;
@@ -202,6 +225,7 @@ export class DeviceRelay {
           if (gen === this.#gen) {
             this.#attempt = 0;
             this.#authRefreshedOn4401 = false;
+            this.#startKeepalive(gen, ws);
             this.#log("ws_open");
           }
         };
@@ -227,6 +251,7 @@ export class DeviceRelay {
     const lostGen = ++this.#gen;
     const ws = this.#ws;
     this.#ws = null;
+    this.#stopKeepalive();
     this.#log(`ws_closed code=${code}`);
     try { ws?.close(); } catch { /* stale WebSocket */ }
     this.#endSessions("link_lost");
@@ -278,6 +303,37 @@ export class DeviceRelay {
     if (this.#timer !== null) {
       clearTimeout(this.#timer);
       this.#timer = null;
+    }
+  }
+
+  // ADR 0046: an edge proxy drops a WebSocket that carried no frame for ~30 s, so an open relay socket is pinged every
+  // `KEEPALIVE_PERIOD_MS`. Pings are transport control frames (RFC 6455), so they never enter the envelope stream, and the
+  // server answers them with pongs. Runtimes whose WebSocket has no `ping` (the browser surface) cannot send one; there
+  // the server's own 10 s ping keeps the link alive, so keepalive is simply not started.
+  #startKeepalive(gen: number, ws: WebSocket): void {
+    this.#stopKeepalive();
+    // The Bun client has `ping`; a browser-surface WebSocket does not. Narrow at runtime instead of assuming the type.
+    if (!("ping" in ws) || typeof ws.ping !== "function") return;
+    const ping = ws.ping.bind(ws);
+    this.#pingTimer = setInterval(() => {
+      if (gen !== this.#gen || this.#ws !== ws || ws.readyState !== WebSocket.OPEN) {
+        this.#stopKeepalive();
+        return;
+      }
+      try {
+        ping();
+      } catch (error) {
+        // The socket said OPEN but refused a control frame: report it as a lost link instead of pinging forever.
+        this.#socketError(gen, error);
+      }
+    }, this.#keepaliveMs);
+    this.#pingTimer.unref?.();
+  }
+
+  #stopKeepalive(): void {
+    if (this.#pingTimer !== null) {
+      clearInterval(this.#pingTimer);
+      this.#pingTimer = null;
     }
   }
 

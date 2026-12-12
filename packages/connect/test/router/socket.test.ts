@@ -20,15 +20,24 @@ function dataDir(): string {
 }
 
 class FakeSocket extends EventTarget {
+  closed = false;
   constructor(readonly url: string, readonly init: SocketInit) { super(); }
-  close(): void {}
+  close(): void { this.closed = true; }
   /** The handshake was refused. */
   refuse(): void { this.dispatchEvent(new Event("error")); this.dispatchEvent(new Event("close")); }
   open(): void { this.dispatchEvent(new Event("open")); }
   drop(): void { this.dispatchEvent(new Event("close")); }
 }
 
-function world(o: { upstream: string[]; env?: NodeJS.ProcessEnv; down?: string[]; cloudflare?: boolean; probe?: (host: string, ip: string) => Promise<number | null> }) {
+async function eventually(pred: () => boolean, what: string): Promise<void> {
+  const deadline = Date.now() + 2000;
+  while (!pred()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for: ${what}`);
+    await Bun.sleep(5);
+  }
+}
+
+function world(o: { upstream: string[]; env?: NodeJS.ProcessEnv; down?: string[]; cloudflare?: boolean; probe?: (host: string, ip: string) => Promise<number | null>; webSocket?: (url: string, init: SocketInit) => WebSocket; socketOpenTimeoutMs?: number }) {
   // Bootstrap starts when the Router is created, so what is down at the start is given here.
   const down = new Set<string>(o.down);
   const healthChecks: string[] = [];
@@ -55,11 +64,12 @@ function world(o: { upstream: string[]; env?: NodeJS.ProcessEnv; down?: string[]
       probe: o.probe ?? (async () => null),
       pinned: () => async () => new Response(null, { status: 204, headers: marked }),
     },
-    webSocket: (url, init) => {
+    webSocket: o.webSocket ?? ((url, init) => {
       const ws = new FakeSocket(url, init);
       sockets.push(ws);
       return ws as unknown as WebSocket;
-    },
+    }),
+    ...(o.socketOpenTimeoutMs !== undefined ? { socketOpenTimeoutMs: o.socketOpenTimeoutMs } : {}),
     log: (m) => {
       logs.push(m);
       for (const w of waiters) if (w.match(m)) w.done();
@@ -161,5 +171,34 @@ test("a connection that was open does not count against its node when it drops",
     ws.drop();
   }
   expect(w.healthChecks.length).toBe(bootstrapProbes);
+  w.router.stop();
+});
+
+test("a socket constructor that refuses synchronously counts as a refused handshake", async () => {
+  let calls = 0;
+  const w = world({
+    upstream: ["https://a.example", "https://b.example"],
+    webSocket: (url, init) => {
+      if (++calls <= 3) throw new Error("refused synchronously");
+      return new FakeSocket(url, init) as unknown as WebSocket;
+    },
+  });
+  w.down.add("a.example");
+  const moved = w.logged("moving to b.example");
+  for (let i = 0; i < 3; i++) await expect(w.router.socket("/cgi/relay", {})).rejects.toThrow("refused synchronously");
+  await moved;
+  expect(((await w.router.socket("/cgi/relay", {})) as unknown as FakeSocket).url).toBe("wss://b.example/cgi/relay");
+  w.router.stop();
+});
+
+test("a handshake that never opens is abandoned so the device can retry, while an open one is left alone", async () => {
+  const w = world({ upstream: ["https://a.example"], socketOpenTimeoutMs: 20 });
+  const live = (await w.router.socket("/cgi/relay", {})) as unknown as FakeSocket;
+  live.open();
+  // Its deadline comes first; the later socket's timeout firing proves the earlier deadline also passed.
+  const hanging = (await w.router.socket("/cgi/relay", {})) as unknown as FakeSocket;
+  expect(hanging.closed).toBe(false);
+  await eventually(() => hanging.closed, "handshake timeout");
+  expect(live.closed).toBe(false);
   w.router.stop();
 });

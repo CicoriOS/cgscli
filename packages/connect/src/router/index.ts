@@ -16,7 +16,8 @@ const MAX_REQUEST_BODY = 64 << 20;
 const RELAY_ATTEMPTS = 3;
 /** Handshakes in a row a socket node may fail before its health is tested (see `socket`). */
 const SOCKET_FAILURES = 3;
-const HOP = ["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade"];
+/** How long a socket handshake may stay unopened before the attempt is abandoned (see `socket`). */
+const SOCKET_OPEN_TIMEOUT_MS = 15_000;
 
 export interface RouterOptions {
   /** API server origin(s), e.g. https://ai.example.com. With several, Bootstrap picks the fastest healthy one (ADR 0015). */
@@ -45,6 +46,8 @@ export interface RouterOptions {
   patienceMs?: number;
   /** Test seam: how a WebSocket is opened (default `new WebSocket`). */
   webSocket?: (url: string, init: SocketInit) => WebSocket;
+  /** How long a socket handshake may stay unopened before it is abandoned (default 15 s; test seam). */
+  socketOpenTimeoutMs?: number;
   /** Fetch `/cgi/domains` on startup, prefer a healthy dashboard origin, and prioritize Cloudflare-fronted API-only domains. */
   discoverDomains?: boolean;
 }
@@ -537,17 +540,49 @@ export function createRouter(o: RouterOptions): RouterImpl {
     const proxy = ip ? undefined : proxyFor(new URL(`${scheme}//${node.host}`), env);
     const url = `${scheme}//${ip ? (ip.includes(":") ? `[${ip}]` : ip) : node.host}${path}`;
     const init: SocketInit = ip ? { headers: { ...headers, Host: node.host }, tls: { serverName: node.hostname } } : { headers, ...(proxy ? { proxy } : {}) };
-    const ws = (o.webSocket ?? ((u, i) => new WebSocket(u, i as unknown as string[])))(url, init);
     let opened = false;
     let counted = false;
-    ws.addEventListener("open", () => { opened = true; if (socketNode === node) handshakeFailures = 0; });
-    const refused = () => {
+    let openTimer: ReturnType<typeof setTimeout> | null = null;
+    const settled = () => {
+      if (openTimer !== null) {
+        clearTimeout(openTimer);
+        openTimer = null;
+      }
+    };
+    const refuse = () => {
+      settled();
       if (opened || counted) return;
       counted = true;
       void socketFailed(node).catch((error) => log(`socket health check failed: ${error instanceof Error ? error.message : error}`));
     };
-    ws.addEventListener("error", refused);
-    ws.addEventListener("close", refused);
+
+    let ws: WebSocket;
+    try {
+      ws = (o.webSocket ?? ((u, i) => new WebSocket(u, i as unknown as string[])))(url, init);
+    } catch (error) {
+      // A constructor that refuses synchronously is a refused handshake like any other; without counting it the
+      // device would retry this node forever instead of letting its health be tested.
+      refuse();
+      throw error;
+    }
+    ws.addEventListener("open", () => {
+      opened = true;
+      settled();
+      if (socketNode === node) handshakeFailures = 0;
+    });
+    ws.addEventListener("error", refuse);
+    ws.addEventListener("close", refuse);
+    openTimer = setTimeout(() => {
+      openTimer = null;
+      if (opened || counted) return;
+      // The connection was accepted but never upgraded (a black-holed connect or an edge proxy that holds the
+      // request open). Close it so the device sees a lost link and schedules its reconnect instead of sitting
+      // on a socket that will never emit anything.
+      counted = true;
+      try { ws.close(); } catch { /* still connecting */ }
+      void socketFailed(node).catch((error) => log(`socket health check failed: ${error instanceof Error ? error.message : error}`));
+    }, o.socketOpenTimeoutMs ?? SOCKET_OPEN_TIMEOUT_MS);
+    openTimer.unref?.();
     return ws;
   }
 
