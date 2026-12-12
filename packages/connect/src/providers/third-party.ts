@@ -803,7 +803,9 @@ export class ProviderService {
   #flow: ActiveFlow | null = null;
   #finishedFlow: string | null = null;
   #flowSeq = 0;
-  #queryInflight: Promise<QuotaInputs> | null = null;
+  #accountRevision = 0;
+  #cacheInvalidated = false;
+  #queryInflight: { revision: number; promise: Promise<QuotaInputs> } | null = null;
   #quotaInflight: Promise<ThirdPartyQuotaSnapshot[]> | null = null;
 
   constructor(options: ProviderServiceOptions) {
@@ -819,8 +821,10 @@ export class ProviderService {
 
   /** The settings page: what omp can log in to, what is stored, and what models.yml declares. Failures degrade to cache. */
   async read(source: QuotaSource = "settings"): Promise<ProvidersView> {
+    const revision = this.#accountRevision;
     const [catalogResult, accountsResult, usageResult] = await this.#query(source);
     this.#lifetime.signal.throwIfAborted();
+    if (revision !== this.#accountRevision) return this.read(source);
     let catalog = catalogResult.status === "fulfilled" ? parseOAuthCatalog(catalogResult.value) : [];
     if (catalog.length === 0) {
       const cachedCatalog = this.#readCache()?.catalog;
@@ -862,12 +866,19 @@ export class ProviderService {
   }
 
   #query(source: QuotaSource): Promise<QuotaInputs> {
-    if (this.#queryInflight) {
+    const revision = this.#accountRevision;
+    const previous = this.#queryInflight;
+    if (previous?.revision === revision) {
       this.#quotaLog(source, "merged");
-      return this.#queryInflight;
+      return previous.promise;
     }
     const query = (async (): Promise<QuotaInputs> => {
-      if (this.#ready) await this.#ready;
+      // Drain the previous batch before spawning replacements. Superseded waiters
+      // check the revision before projecting, caching or publishing these inputs.
+      if (previous) {
+        const inputs = await previous.promise;
+        if (revision !== this.#accountRevision) return inputs;
+      } else if (this.#ready) await this.#ready;
       if (this.#lifetime.signal.aborted) this.#quotaLog(source, "skipped_disposed");
       this.#lifetime.signal.throwIfAborted();
       this.#quotaLog(source, "started");
@@ -877,9 +888,9 @@ export class ProviderService {
         this.#runJson(["usage", "--no-extensions", "--json"]),
       ]);
     })().finally(() => {
-      if (this.#queryInflight === query) this.#queryInflight = null;
+      if (this.#queryInflight?.promise === query) this.#queryInflight = null;
     });
-    this.#queryInflight = query;
+    this.#queryInflight = { revision, promise: query };
     return query;
   }
 
@@ -888,8 +899,10 @@ export class ProviderService {
   }
 
   async #probeQuotas(source: QuotaSource): Promise<ThirdPartyQuotaSnapshot[]> {
+    const revision = this.#accountRevision;
     const [catalogResult, accountsResult, usageResult] = await this.#query(source);
     this.#lifetime.signal.throwIfAborted();
+    if (revision !== this.#accountRevision) return this.refreshQuotas(source);
     if (catalogResult.status !== "fulfilled" || accountsResult.status !== "fulfilled" || usageResult.status !== "fulfilled") {
       const cached = this.#readCache();
       this.#quotaLog(source, cached ? "stale_cache" : "fetch_failed");
@@ -989,14 +1002,7 @@ export class ProviderService {
     const result = await this.#run(["auth-broker", "logout", id]);
     this.#lifetime.signal.throwIfAborted();
     if (result.code !== 0) throw new ProviderError("logout_failed");
-    // The cached snapshot still contains the account that was just removed; never serve it as a stale fallback.
-    try {
-      fs.rmSync(this.#cacheFile, { force: true });
-    } catch {
-      // An unwritable cache costs nothing on the next successful probe.
-    }
-    const view = await this.#afterChange();
-    return view;
+    return this.#afterChange();
   }
 
   async saveCustom(input: unknown): Promise<ProvidersView> {
@@ -1033,14 +1039,22 @@ export class ProviderService {
   }
 
   async #afterChange(): Promise<ProvidersView> {
-    let refreshed: ThirdPartyQuotaSnapshot[] | null = null;
+    const revision = ++this.#accountRevision;
+    this.#quotaInflight = null;
+    this.#emit({ type: "providerQuotas", data: [] });
+    this.#cacheInvalidated = true;
     try {
-      refreshed = await this.refreshQuotas("provider_change");
+      fs.rmSync(this.#cacheFile, { force: true });
     } catch {
-      // A provider change does not fail because its usage endpoint is down. The accounts view below is still the
-      // source of truth for what remains after a logout, so publish its (possibly empty) quotas explicitly.
+      this.#warn?.("CGS Connect: failed to remove obsolete provider quota cache");
     }
-    const view = await this.read("provider_change");
+    // Both projections share one fresh batch. An unavailable quota endpoint
+    // must not turn a successful credential change into a failed login/logout.
+    const [view, refreshed] = await Promise.all([
+      this.read("provider_change"),
+      this.refreshQuotas("provider_change").catch(() => null),
+    ]);
+    if (revision !== this.#accountRevision) return this.read("provider_change");
     if (refreshed === null) this.#emit({ type: "providerQuotas", data: view.quotas });
     this.#emit({ type: "providers", data: view });
     return view;
@@ -1187,6 +1201,7 @@ export class ProviderService {
   }
 
   #readCache(): CacheFile | null {
+    if (this.#cacheInvalidated) return null;
     try {
       const raw: unknown = JSON.parse(fs.readFileSync(this.#cacheFile, "utf8"));
       const row = recordOf(raw);
@@ -1203,6 +1218,7 @@ export class ProviderService {
       const tmp = `${this.#cacheFile}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 });
       fs.renameSync(tmp, this.#cacheFile);
+      this.#cacheInvalidated = false;
     } catch {
       // A cache that cannot be written only costs a stale snapshot on the next failure.
     }

@@ -342,6 +342,53 @@ describe("ProviderService", () => {
     expect(() => svc.cancelOAuth(flow.flowId)).toThrow(ProviderError);
   });
 
+  test.each(["login", "logout"] as const)("%s cannot resurrect an in-flight account snapshot", async change => {
+    const commands = new FakeCommands();
+    const dir = agentDir();
+    const snapshots: unknown[] = [];
+    let changed = false;
+    const svc = new ProviderService({ agentDir: dir, commands, onEvent(event) {
+      if (event.type === "providerQuotas") snapshots.push(event.data);
+      if (event.type === "providers") changed = true;
+    } });
+    await svc.refreshQuotas();
+    snapshots.length = 0;
+    const blocked = Promise.withResolvers<void>();
+    const run = commands.run.bind(commands);
+    let probes = 0;
+    commands.run = async argv => {
+      const result = await run(argv);
+      if (argv.join(" ") === "usage --no-extensions --json" && ++probes === 1) await blocked.promise;
+      return result;
+    };
+    const probe = svc.refreshQuotas();
+    const settings = svc.read();
+    await eventually(() => probes === 1, "initial query");
+    commands.responses.set("usage accounts --no-extensions --json", { code: 0, stdout: '{"accounts":[]}', stderr: "" });
+    commands.responses.set("usage --no-extensions --json", { code: 0, stdout: '{"reports":[]}', stderr: "" });
+    let logout;
+    if (change === "logout") logout = svc.logout("anthropic");
+    else {
+      const started = svc.startOAuth("anthropic");
+      await eventually(() => commands.logins.length === 1, "login child");
+      commands.logins[0]!.emit("https://auth.example/authorize\n");
+      await started;
+      commands.logins[0]!.exit(0);
+    }
+    await eventually(() => snapshots.length > 0, "invalidation");
+    expect(probes).toBe(1);
+    blocked.resolve();
+    expect(await probe).toEqual([]);
+    expect((await settings).accounts).toEqual([]);
+    if (logout) expect((await logout).accounts).toEqual([]);
+    await eventually(() => changed, "new provider view");
+    expect(probes).toBe(2);
+    commands.fail("usage");
+    expect(await svc.refreshQuotas()).toEqual([]);
+    expect(snapshots.every(snapshot => Array.isArray(snapshot) && !snapshot.length)).toBe(true);
+    await svc.dispose();
+  });
+
   test("logout goes through omp and returns the fresh view", async () => {
     const commands = new FakeCommands();
     const svc = service(commands);
