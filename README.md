@@ -19,6 +19,8 @@ cgs
 
 `/agents` opens the agent dashboard. Use `/agents-layout sync` to replace your local model layout with the cloud default and follow future cloud updates.
 
+`cgs usage`、`cgs usage --json` 与 TUI `/usage` 可查看云端订阅的供应商额度池。窗口显示平均剩余比例、下次重置时间及部分、旧值或未知状态，钱包与本地订阅沿用各自的额度行。
+
 桌面版会自动安装并管理这份核心,通常不需要手动安装。
 
 桌面托管的 CLI 默认随桌面更新。需要单独强制更新时，建议先退出桌面，再运行 `cgs update --force`。

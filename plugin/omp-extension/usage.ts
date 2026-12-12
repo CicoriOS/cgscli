@@ -10,6 +10,7 @@ import {
   formatNanoAmount,
   type ClientAccountInfo,
   type Currency,
+  type SubscriptionQuotaPool,
   type TokenManager,
   type Via,
 } from "./account.ts";
@@ -20,6 +21,7 @@ export interface DeviceUsage {
   currency: Currency | null;
   balance: { amount: number; balanceAmount: number; bonusAmount: number; usedAmount: number; requestCount: number };
   generatedAt: number;
+  subscriptionPools?: SubscriptionQuotaPool[];
 }
 
 export function fromClientAccount(info: ClientAccountInfo, currency: Currency | null): DeviceUsage {
@@ -35,6 +37,7 @@ export function fromClientAccount(info: ClientAccountInfo, currency: Currency | 
       requestCount: info.wallet.requestCount,
     },
     generatedAt: info.generatedAt,
+    subscriptionPools: info.subscriptionPools,
   };
 }
 
@@ -58,14 +61,14 @@ export async function fetchDeviceUsage(
     }
   }
   try {
-    const info = await fetchClientAccount(via, baseUrl, activeToken, { signal });
+    const info = await fetchClientAccount(via, baseUrl, activeToken, { signal, includeSubscriptionQuotas: true });
     return fromClientAccount(info, currency);
   } catch (e) {
     if (e instanceof HttpStatusError && e.status === 401 && tokenManager) {
       try {
         const refreshed = await tokenManager.refreshAfter401(activeToken);
         if (refreshed?.accessToken && refreshed.accessToken !== activeToken) {
-          const info = await fetchClientAccount(via, baseUrl, refreshed.accessToken, { signal });
+          const info = await fetchClientAccount(via, baseUrl, refreshed.accessToken, { signal, includeSubscriptionQuotas: true });
           return fromClientAccount(info, refreshed.currency ?? currency);
         }
       } catch (re) {
@@ -82,7 +85,8 @@ export interface CgsUsageLimit {
   id: string;
   label: string;
   scope: { provider: string };
-  amount: { used?: number; limit?: number; remaining?: number; usedFraction?: number; remainingFraction?: number; unit: "credits" | "currency" | "requests" };
+  window?: { id: string; label: string; durationMs?: number; resetsAt?: number; resetLabel?: string };
+  amount: { used?: number; limit?: number; remaining?: number; usedFraction?: number; remainingFraction?: number; unit: "credits" | "currency" | "requests" | "percent" };
   status?: "ok" | "warning" | "exhausted" | "unknown";
   notes?: string[];
 }
@@ -93,6 +97,16 @@ export interface CgsUsageReport {
   notes?: string[];
   metadata?: Record<string, unknown>;
 }
+
+const CLOUD_PROVIDER_NAMES: Record<SubscriptionQuotaPool["provider"], string> = {
+  codex: "Codex", claude: "Claude", antigravity: "Antigravity", workbuddy: "WorkBuddy", kiro: "Kiro",
+};
+const CLOUD_WINDOWS: Record<string, { label: string; durationMs?: number }> = {
+  "5h": { label: "5h", durationMs: 5 * 3_600_000 },
+  weekly: { label: "Weekly", durationMs: 7 * 24 * 3_600_000 },
+  "7d": { label: "Weekly", durationMs: 7 * 24 * 3_600_000 },
+  general: { label: "Quota" },
+};
 
 export function buildUsageReport(provider: string, u: DeviceUsage, now = Date.now()): CgsUsageReport {
   const scope = { provider };
@@ -126,12 +140,37 @@ export function buildUsageReport(provider: string, u: DeviceUsage, now = Date.no
       status: "ok",
     },
   ];
+  for (const pool of u.subscriptionPools ?? []) {
+    const windows = pool.windows.length > 0 ? pool.windows : [{ id: "general", status: "unknown" as const }];
+    for (const window of windows) {
+      const remaining = window.remainingPercent;
+      const knownWindow = CLOUD_WINDOWS[window.id];
+      const label = `Cloud ${CLOUD_PROVIDER_NAMES[pool.provider]} ${knownWindow?.label ?? window.id}`;
+      const state = window.status === "available" ? "" : ` (${window.status})`;
+      limits.push({
+        id: `cloud-${pool.provider}-${window.id}`,
+        label: label + state,
+        scope,
+        window: {
+          id: window.id,
+          label: knownWindow?.label ?? window.id,
+          durationMs: knownWindow?.durationMs,
+          resetsAt: window.nextResetAt ? Date.parse(window.nextResetAt) : undefined,
+          resetLabel: "next reset",
+        },
+        amount: { unit: "percent", remainingFraction: remaining === undefined ? undefined : remaining / 100 },
+        status: remaining === undefined ? "unknown" : remaining === 0 ? "exhausted"
+          : window.status === "available" ? "ok" : "warning",
+        notes: window.observedAt ? [`Observed ${window.observedAt}`] : undefined,
+      });
+    }
+  }
   return {
     provider,
     fetchedAt: u.generatedAt > 0 ? u.generatedAt * 1000 : now,
     limits,
     notes: [`Account ${u.displayName || u.email || "-"}`],
-    metadata: { currency: u.currency?.code ?? null, balance: u.balance.amount },
+    metadata: { currency: u.currency?.code ?? null, balance: u.balance.amount, subscriptionPools: u.subscriptionPools },
   };
 }
 

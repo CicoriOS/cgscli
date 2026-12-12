@@ -91,6 +91,60 @@ test("the provider reads /cgi/client/account with Bearer token and keeps omp's c
   expect(process.env[CURRENCY_ENV]).toBeUndefined();
   acct = { baseUrl: "http://s/", accessToken: "cgc_k1", currency: emoji };
   expect((await p.fetchUsage({}))!.provider).toBe("cgs");
-  expect(seen).toEqual(["http://s/cgi/client/account Bearer cgc_k1"]);
+  expect(seen).toEqual(["http://s/cgi/client/account?include=subscription_quotas Bearer cgc_k1"]);
   expect(process.env[CURRENCY_ENV]).toBe("🐱 ");
+});
+
+test("cloud windows preserve percentages, collection times and next reset alongside the wallet", async () => {
+  const p = createUsageProvider("cgs", async () => Response.json({
+    ...rawAccount,
+    subscription_pools: [
+      { provider: "codex", windows: [
+        { id: "5h", status: "available", remaining_percent: 0, next_reset_at: "2026-12-13T10:00:00Z", observed_at: "2026-12-12T10:00:00Z" },
+        { id: "weekly", status: "partial", remaining_percent: 72, next_reset_at: "2026-12-13T12:00:00Z", observed_at: "2026-12-12T09:00:00Z" },
+      ] },
+      { provider: "claude", windows: [{ id: "weekly", status: "stale", remaining_percent: 25, observed_at: "2026-12-11T23:00:00Z" }] },
+      { provider: "kiro", windows: [{ id: "general", status: "unknown" }] },
+    ],
+  }), () => ({ baseUrl: "http://s", accessToken: "cgc_test" }));
+  const report = (await p.fetchUsage({}))!;
+  expect(report.limits.slice(0, 3).map(limit => limit.id)).toEqual(["balance", "total-usage", "api-requests"]);
+  expect(report.limits.slice(3)).toMatchObject([
+    { id: "cloud-codex-5h", label: "Cloud Codex 5h", amount: { remainingFraction: 0 }, status: "exhausted",
+      window: { resetsAt: Date.parse("2026-12-13T10:00:00Z"), resetLabel: "next reset" }, notes: ["Observed 2026-12-12T10:00:00Z"] },
+    { id: "cloud-codex-weekly", label: "Cloud Codex Weekly (partial)", amount: { remainingFraction: 0.72 }, status: "warning" },
+    { id: "cloud-claude-weekly", label: "Cloud Claude Weekly (stale)", amount: { remainingFraction: 0.25 }, status: "warning" },
+    { id: "cloud-kiro-general", label: "Cloud Kiro Quota (unknown)", amount: { remainingFraction: undefined }, status: "unknown" },
+  ]);
+  expect(report.fetchedAt).toBe(rawAccount.generated_at * 1000);
+  expect(report.metadata?.subscriptionPools).toEqual([
+    expect.objectContaining({ provider: "codex", windows: [
+      expect.objectContaining({ observedAt: "2026-12-12T10:00:00Z" }),
+      expect.objectContaining({ observedAt: "2026-12-12T09:00:00Z" }),
+    ] }),
+    expect.objectContaining({ provider: "claude" }),
+    expect.objectContaining({ provider: "kiro" }),
+  ]);
+});
+
+test("invalid cloud observations remain unknown without losing wallet data or exposing account fields", async () => {
+  const report = await createUsageProvider("cgs", async () => Response.json({
+    ...rawAccount,
+    subscription_pools: [
+      { provider: "codex", email: "private@example.com", windows: [
+        { id: "5h", status: "available", remaining_percent: 101, next_reset_at: "tomorrow", observed_at: "broken", account_id: "private" },
+        { id: "weekly", status: "unknown", remaining_percent: 100 },
+      ] },
+      { provider: "claude", windows: [] },
+      { provider: "untrusted", windows: [] },
+    ],
+  }), () => ({ baseUrl: "http://s", accessToken: "cgc_test" })).fetchUsage({});
+  expect(report!.limits[0].amount.remaining).toBe(12.34);
+  expect(report!.limits.slice(3).map(limit => [limit.id, limit.status, limit.amount.remainingFraction])).toEqual([
+    ["cloud-codex-5h", "unknown", undefined],
+    ["cloud-codex-weekly", "unknown", undefined],
+    ["cloud-claude-general", "unknown", undefined],
+  ]);
+  expect(report!.limits[3].window?.resetsAt).toBeUndefined();
+  expect(JSON.stringify(report)).not.toContain("private");
 });

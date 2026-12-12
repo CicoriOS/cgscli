@@ -44,6 +44,8 @@ export {
   type PromptDecoySlot,
   type PromptDecoyVariant,
   type RefreshAccountOptions,
+  type SubscriptionQuotaPool,
+  type SubscriptionQuotaWindow,
   type TokenManager,
 } from "@cgscli/connect";
 export type {

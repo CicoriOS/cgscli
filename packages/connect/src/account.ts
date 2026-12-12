@@ -667,6 +667,19 @@ export async function fetchBootstrap(
   return parsed;
 }
 
+export interface SubscriptionQuotaWindow {
+  id: string;
+  status: "available" | "partial" | "stale" | "unknown";
+  remainingPercent?: number;
+  nextResetAt?: string;
+  observedAt?: string;
+}
+
+export interface SubscriptionQuotaPool {
+  provider: "codex" | "claude" | "antigravity" | "workbuddy" | "kiro";
+  windows: SubscriptionQuotaWindow[];
+}
+
 export interface ClientAccountInfo {
   user: {
     id: number;
@@ -686,9 +699,40 @@ export interface ClientAccountInfo {
   };
   entitlements: { remoteControl: boolean };
   generatedAt: number;
+  subscriptionPools?: SubscriptionQuotaPool[];
 }
 
 const finiteNum = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
+function quotaTimestamp(value: unknown): string | undefined {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$/.test(value)
+    && Number.isFinite(Date.parse(value)) ? value : undefined;
+}
+
+function parseSubscriptionPools(value: unknown): SubscriptionQuotaPool[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const pools: SubscriptionQuotaPool[] = [];
+  for (const pool of value) {
+    if (!isRecord(pool) || !["codex", "claude", "antigravity", "workbuddy", "kiro"].includes(pool.provider as string)
+      || !Array.isArray(pool.windows)) continue;
+    const windows: SubscriptionQuotaWindow[] = [];
+    for (const window of pool.windows) {
+      if (!isRecord(window) || typeof window.id !== "string" || !/^[a-z0-9][a-z0-9_.-]{0,127}$/.test(window.id)
+        || !["available", "partial", "stale", "unknown"].includes(window.status as string)) continue;
+      const percent = finiteNum(window.remaining_percent);
+      const remainingPercent = percent !== null && percent >= 0 && percent <= 100 ? percent : undefined;
+      windows.push({
+        id: window.id,
+        status: remainingPercent === undefined ? "unknown" : window.status as SubscriptionQuotaWindow["status"],
+        remainingPercent: window.status === "unknown" ? undefined : remainingPercent,
+        nextResetAt: quotaTimestamp(window.next_reset_at),
+        observedAt: quotaTimestamp(window.observed_at),
+      });
+    }
+    pools.push({ provider: pool.provider as SubscriptionQuotaPool["provider"], windows });
+  }
+  return pools;
+}
 
 export function parseClientAccount(raw: unknown): ClientAccountInfo | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -748,6 +792,7 @@ export function parseClientAccount(raw: unknown): ClientAccountInfo | null {
     wallet: { balanceNano, reservedNano, availableNano, bonusNano, totalSpentNano, requestCount },
     entitlements: { remoteControl: ent.remote_control },
     generatedAt: generatedAt ?? 0,
+    subscriptionPools: parseSubscriptionPools(o.subscription_pools),
   };
 }
 
@@ -756,7 +801,7 @@ export async function fetchClientAccount(
   via: FetchVia,
   baseUrl: string,
   accessToken: string,
-  options: { clientOs?: string; clientVersion?: string; signal?: AbortSignal } = {},
+  options: { clientOs?: string; clientVersion?: string; signal?: AbortSignal; includeSubscriptionQuotas?: boolean } = {},
 ): Promise<ClientAccountInfo> {
   const headers: Record<string, string> = authHeaders(accessToken);
   if (options.clientOs) headers["X-Client-OS"] = options.clientOs.slice(0, 64);
@@ -764,7 +809,7 @@ export async function fetchClientAccount(
   let res: Response;
   try {
     res = await via(
-      new Request(`${baseUrl.replace(/\/+$/, "")}/cgi/client/account`, {
+      new Request(`${baseUrl.replace(/\/+$/, "")}/cgi/client/account${options.includeSubscriptionQuotas ? "?include=subscription_quotas" : ""}`, {
         headers,
         signal: options.signal ?? AbortSignal.timeout(15_000),
       }),
