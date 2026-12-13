@@ -16,6 +16,7 @@ import {
   readAccount,
   refreshAccount,
   writeAccount,
+  type DesktopAutoConfig,
   type Account,
   type ClientAccountInfo,
   type BootstrapPromptDecoyMeta,
@@ -48,6 +49,7 @@ import {
 import { candidatesFrom, cloudflareFrom, logicalOrigin } from "./defaults.ts";
 import { createUsageProvider } from "./usage.ts";
 import { registerInstant } from "./instant.ts";
+import { noteDesktopAutoAccountInfo, registerDesktopAuto } from "./desktop-auto.ts";
 import { registerCgsUsagePricing } from "./usage-pricing.ts";
 import { openDaemonInferTunnel, registerConnectCommand, remoteStateFile, type ConnectExtensionApi } from "./connect.ts";
 import { createBackgroundNotices } from "./background-notices.ts";
@@ -316,6 +318,7 @@ export interface AccountSyncOptions {
   tokenManager?: TokenManager;
   promptDecoy?: Pick<ReturnType<typeof createPromptDecoyController>, "syncPromptPack">;
   onPricing?: (prices: Record<string, SitePrice>) => void;
+  onAccountInfo?: (account: Account, info: ClientAccountInfo | null) => void;
   /** Test seam; production uses applyDefaultLayout from @cgscli/connect. */
   applyLayout?: typeof applyDefaultLayout;
 }
@@ -382,6 +385,7 @@ export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<s
   let safeguardRules: SafeguardRulesConfig | undefined;
   let promptDecoy: BootstrapPromptDecoyMeta | undefined;
   let untrustedModels: Record<string, boolean> | undefined;
+  let desktopAuto: DesktopAutoConfig | undefined;
   let bootstrapEtag: string | undefined;
   function parseAccountCaps() {
     return prior?.capabilities ?? {};
@@ -402,6 +406,7 @@ export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<s
     safeguard = prior.safeguard ?? parseSafeguardConfig(prior.layout);
     safeguardRules = prior.safeguardRules;
     promptDecoy = prior.promptDecoy;
+    desktopAuto = prior.desktopAuto;
     untrustedModels = prior.untrustedModels;
     bootstrapEtag = boot.etag ?? prior.bootstrapEtag;
   } else {
@@ -417,6 +422,7 @@ export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<s
     safeguard = boot.safeguard ?? parseSafeguardConfig(boot.layout);
     safeguardRules = boot.safeguardRules;
     promptDecoy = boot.promptDecoy;
+    desktopAuto = boot.desktopAuto;
     untrustedModels = boot.untrustedModels;
     bootstrapEtag = boot.etag;
   }
@@ -451,6 +457,7 @@ export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<s
     ...(layout !== undefined ? { layout } : {}),
     ...(safeguard !== undefined ? { safeguard } : {}),
     ...(safeguardRules !== undefined ? { safeguardRules } : {}),
+    ...(desktopAuto ? { desktopAuto } : {}),
     ...(promptDecoy ? { promptDecoy } : {}),
     ...(untrustedModels ? { untrustedModels } : {}),
     ...(bootstrapEtag ? { bootstrapEtag } : {}),
@@ -458,6 +465,7 @@ export async function syncAccount(o: AccountSyncOptions, a: LoggedIn): Promise<s
   writeAccount(o.agentDir, next);
   noteInstantAccount(o.agentDir, next, prior);
   if (acctInfo) initializeApprovalMode(o.agentDir, acctInfo);
+  if (acctInfo) o.onAccountInfo?.(next, acctInfo);
 
   await (o.applyLayout ?? applyDefaultLayout)({
     agentDir: o.agentDir,
@@ -635,10 +643,10 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
   registerClaudeTools(pi);
   registerCodexTaskReminder();
   registerSafeguard(pi, { agentDir, reportHandler: reportCommand.handler });
-  async function loadAccount(): Promise<ClientAccountInfo | null> {
+  async function loadAccount(signal?: AbortSignal): Promise<ClientAccountInfo | null> {
     const active = await tokenManager.getAccount();
     if (!active) return null;
-    const load = (token: string) => fetchClientAccount(routerFetch, active.baseUrl, token);
+    const load = (token: string) => fetchClientAccount(routerFetch, active.baseUrl, token, signal ? { signal } : {});
     let info: ClientAccountInfo;
     try {
       info = await load(active.accessToken);
@@ -649,10 +657,13 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
       info = await load(renewed.accessToken);
     }
     const current = readAccount(agentDir);
-    return current?.baseUrl === active.baseUrl && (current.userId === undefined || current.userId === info.user.id) &&
+    const valid = current?.baseUrl === active.baseUrl && (current.userId === undefined || current.userId === info.user.id) &&
       (active.userId === undefined || active.userId === info.user.id) ? info : null;
+    if (current && valid) noteDesktopAutoAccountInfo(current, valid);
+    return valid;
   }
-  registerInstant(pi, { agentDir, refreshAccount: loadAccount });
+  registerInstant(pi, { agentDir, refreshAccount: () => loadAccount() });
+  registerDesktopAuto(pi, { agentDir, refreshAccount: loadAccount });
   const promptPayload = { hub: connect.hub, packForSession: promptDecoy.packForSession };
   pi.on("before_provider_request", (event, ctx) => applyPromptPayloadTransform(event.payload, ctx, promptPayload));
   const account = readAccount(agentDir);
@@ -663,6 +674,7 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
     const current = (pendingSync ?? Promise.resolve()).catch(() => {}).then(() => syncAccount({
       pi, connect, agentDir, tokenManager, promptDecoy,
       onPricing,
+      onAccountInfo: noteDesktopAutoAccountInfo,
     }, a));
     pendingSync = current;
     try {

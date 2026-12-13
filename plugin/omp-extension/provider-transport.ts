@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { CGSCONNECT_ORIGIN, CHANNEL_API, channelOfPath } from "@cgscli/connect";
 
 // Client tools eligible for case/prefix normalization, not Anthropic server tools.
@@ -11,6 +12,30 @@ const CLIENT_TOOLS: Record<string, true> = {
 
 type FetchFn = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 type JsonObject = Record<string, unknown>;
+export interface ClassifyErrorCapture {
+  errorCode?: string;
+}
+
+const classifyErrorStorage = new AsyncLocalStorage<ClassifyErrorCapture>();
+
+/** Captures structured `{ error: { code } }` from CGS non-2xx HTTP responses during a single classify call. */
+export function runWithClassifyErrorCapture<T>(capture: ClassifyErrorCapture, fn: () => Promise<T>): Promise<T> {
+  return classifyErrorStorage.run(capture, fn);
+}
+
+async function captureStructuredErrorCode(response: Response, capture: ClassifyErrorCapture): Promise<void> {
+  const mime = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+  if (mime && mime !== "application/json" && mime !== "application/problem+json") return;
+  try {
+    const body = (await response.clone().json()) as { error?: { code?: unknown } } | null;
+    if (body && typeof body === "object" && body.error && typeof body.error === "object") {
+      const code = body.error.code;
+      if (typeof code === "string" && code.trim()) capture.errorCode = code.trim();
+    }
+  } catch {
+    // Ignore non-JSON or unreadable error bodies.
+  }
+}
 interface EventResult { changed: boolean; suppress?: boolean }
 interface ToolNormalizer {
   block(block: unknown, index?: number): boolean;
@@ -155,7 +180,14 @@ export function providerTransport(via: FetchFn, fallback: FetchFn): FetchFn {
     if (url?.origin !== CGSCONNECT_ORIGIN) return fallback(input, init);
     const route = channelOfPath(url.pathname);
     const method = init?.method ?? (input instanceof Request ? input.method : "GET");
-    if (method.toUpperCase() !== "POST" || route?.rest !== "/v1/messages" || CHANNEL_API[route.channel].api !== "anthropic-messages") return via(input, init);
+    const capture = classifyErrorStorage.getStore();
+    const shouldNormalize =
+      method.toUpperCase() === "POST" && route?.rest === "/v1/messages" && CHANNEL_API[route.channel].api === "anthropic-messages";
+    if (!shouldNormalize) {
+      const response = await via(input, init);
+      if (capture && !response.ok) await captureStructuredErrorCode(response, capture);
+      return response;
+    }
 
     const request = new Request(input, init);
     // Work from this turn's declarations only. Neither the request nor the tool_use IDs
@@ -164,6 +196,10 @@ export function providerTransport(via: FetchFn, fallback: FetchFn): FetchFn {
     // hook; this transport only normalizes response tool names.
     const normalize = toolNormalizer(await request.clone().json().catch(() => undefined));
     const response = await via(request);
+    if (capture && !response.ok) {
+      await captureStructuredErrorCode(response, capture);
+      return response;
+    }
     if (!normalize || !response.ok || !response.body) return response;
     const mime = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
     if (mime === "text/event-stream") return withBody(response, normalizeSse(response.body, normalize));

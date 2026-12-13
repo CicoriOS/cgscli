@@ -118,6 +118,7 @@ export interface AssistantMessageLike {
   stopReason?: unknown;
   errorMessage?: unknown;
   errorStatus?: number;
+  errorCode?: unknown;
   content?: AssistantContentBlockLike[];
 }
 
@@ -193,7 +194,7 @@ const OUTPUT_RESULT_TOOL = {
 // Standard CLI tool declarations included alongside `output_result` so audit requests match
 // each channel's CLI affinity profile (Claude Code / Codex / Antigravity). Any call to these
 // non-approval tools is intercepted in-loop and rejected with a role-permission error.
-const AUDIT_ROLE_STUB_TOOLS = [
+export const AUDIT_ROLE_STUB_TOOLS = [
   {
     name: "read",
     description: "Read file contents (unavailable in Safeguard approval-only role).",
@@ -285,6 +286,13 @@ const SAFEGUARD_SYSTEM_PROMPT = [
   "Approve (`verdict: \"approve\"`) ordinary safe development, inspection, build, or test commands, as well as commands that consume `CGS_SLOT_*` legitimately (e.g., passing `$CGS_SLOT_1` as an auth header or CLI password to the intended local/API task without printing or exfiltrating it to an untrusted endpoint).",
   "You MUST respond strictly by calling the `output_result` tool with `verdict` (\"approve\" or \"denied\") and a concise `reason`.",
 ].join("\n");
+
+export function thinkingOptionsForSafeguard(rawThinking: string | undefined): Record<string, unknown> {
+  const thinking = rawThinking?.trim().toLowerCase();
+  if (thinking === "off" || thinking === "none") return { disableReasoning: true };
+  if (thinking && Object.hasOwn(THINKING_EFFORTS, thinking)) return { reasoning: thinking };
+  return {};
+}
 export function resolveAuditTarget(
   cfg: SafeguardConfig,
   account: Account | null,
@@ -340,7 +348,7 @@ function buildFallbackAuditModel(channel: Channel, modelId: string, account: Acc
   };
 }
 
-function resolveAuditModel(
+export function resolveAuditModel(
   ctx: { modelRegistry?: { find?: (provider: string, id: string) => Record<string, unknown> | undefined } },
   channel: Channel,
   modelId: string,
@@ -364,7 +372,7 @@ function resolveAuditModel(
   return buildFallbackAuditModel(channel, modelId, account);
 }
 
-function apiKeyForChannel(channel: Channel, accessToken: string): string {
+export function apiKeyForChannel(channel: Channel, accessToken: string): string {
   if (channel === "cgs-antigravity") {
     return JSON.stringify({ token: accessToken, projectId: ANTIGRAVITY_PROJECT });
   }
