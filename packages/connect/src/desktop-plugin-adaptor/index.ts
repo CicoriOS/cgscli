@@ -83,7 +83,16 @@ function isDesktopMain(who?: Who): who is Who {
 export function createDesktopPluginAdaptor(options: DesktopPluginAdaptorOptions = {}): DesktopPluginAdaptor {
   const bridge = new PluginToolBridge(options);
   const injections = new Map<string, InjectionState>();
+  const autoOwners = new Set<string>();
+  const autoChildren = new Set<string>();
   let hostCtx: HostContext | undefined;
+
+  function clearDesktopAuto(child: HostChildHandle) {
+    if (!autoChildren.delete(child.id) || child.stopping) return;
+    try {
+      child.write({ type: "set_desktop_auto", mode: "manual" });
+    } catch { /* child exited during handoff */ }
+  }
 
   const isTerminalHeld = (child: HostChildHandle): boolean =>
     Boolean(child.sessionPath && options.terminalHolds?.(child.sessionPath));
@@ -209,10 +218,14 @@ export function createDesktopPluginAdaptor(options: DesktopPluginAdaptorOptions 
 
       if (pathname === "/api/desktop/plugin-tools/catalog") {
         const registration = bridge.register(who.key, req.body);
+        const auto = (req.body as { desktopAuto?: unknown }).desktopAuto === true;
+        if (auto) autoOwners.add(who.key);
+        else autoOwners.delete(who.key);
         const injected: Array<{ childId: string; names: string[]; error?: string }> = [];
         if (hostCtx) {
           for (const child of hostCtx.children()) {
             const owned = ownerControls(child, who.key);
+            if (owned && !auto) clearDesktopAuto(child);
             const hadInjection = injections.get(child.id)?.signature !== undefined && injections.get(child.id)?.signature !== "";
             if (!owned && !hadInjection) continue;
             await syncChild(child);
@@ -292,7 +305,20 @@ export function createDesktopPluginAdaptor(options: DesktopPluginAdaptorOptions 
       return true;
     },
 
-    onClientFrame(_child, frame) {
+    onClientFrame(child, frame, who) {
+      if (frame.type === "get_desktop_auto" || frame.type === "set_desktop_auto" || frame.type === "resolve_desktop_auto") {
+        if (who?.kind !== "desktop" || child.controller?.kind !== "desktop"
+            || child.controller.key !== who.key || isTerminalHeld(child)) return "desktop_controller_required";
+        // A picker may query availability during catalog registration, but cannot select or bill until enabled.
+        if (frame.type !== "get_desktop_auto") {
+          let allowed = false;
+          for (const owner of autoOwners) {
+            if (ownerMatchesKey(owner, who.key)) { allowed = true; break; }
+          }
+          if (!allowed) return "desktop_auto_disabled";
+          autoChildren.add(child.id);
+        }
+      }
       if (typeof frame.type === "string" && Object.hasOwn(HOST_MANAGED_PLUGIN_FRAMES, frame.type)) {
         return PLUGIN_TOOL_HOST_ERROR;
       }
@@ -300,16 +326,19 @@ export function createDesktopPluginAdaptor(options: DesktopPluginAdaptorOptions 
     },
 
     onControllerChange(child, reason) {
+      clearDesktopAuto(child);
       bridge.cancelChild(child.id, reason);
       void syncChild(child);
     },
 
     onChildStop(child, reason) {
+      autoChildren.delete(child.id);
       bridge.cancelChild(child.id, reason);
       injections.delete(child.id);
     },
 
     onDesktopDisconnect(key) {
+      autoOwners.delete(key);
       bridge.releaseOwner(key);
       if (!hostCtx) return;
       // Reconcile every child that currently has injected tools or belonged to the disconnected desktop,
@@ -317,6 +346,7 @@ export function createDesktopPluginAdaptor(options: DesktopPluginAdaptorOptions 
       for (const child of hostCtx.children()) {
         const state = injections.get(child.id);
         const owned = child.controller?.kind === "desktop" && typeof child.controller.key === "string" && ownerMatchesKey(key, child.controller.key);
+        if (owned) clearDesktopAuto(child);
         if (owned || (state && state.signature !== "")) {
           void syncChild(child);
         }
@@ -324,6 +354,8 @@ export function createDesktopPluginAdaptor(options: DesktopPluginAdaptorOptions 
     },
 
     onShutdown() {
+      autoOwners.clear();
+      autoChildren.clear();
       bridge.closeAll();
       injections.clear();
     },

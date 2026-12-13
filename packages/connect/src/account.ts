@@ -7,6 +7,11 @@ import path from "node:path";
 import type {
   BootstrapPromptDecoyMeta,
   InputModality,
+  DesktopAutoAgentEntry,
+  DesktopAutoConfig,
+  DesktopAutoLayoutTemplate,
+  DesktopAutoManagedTier,
+  DesktopAutoRoleEntry,
   ModelCapabilities,
   ModelCapability,
   PromptDecoyFragment,
@@ -21,6 +26,7 @@ import type {
   VendorFamily,
 } from "./contracts.ts";
 import { DEFAULT_SAFEGUARD_RULES } from "./safeguard-rules-default.ts";
+import { isInstantModelSelector } from "./instant-model.ts";
 import { NANO_PER_UNIT, exactPricingNumbers, parseSitePrice, type SitePrice } from "./pricing.ts";
 
 export { DEFAULT_SAFEGUARD_RULES, NANO_PER_UNIT };
@@ -62,6 +68,7 @@ export interface Account {
   layout?: unknown;
   safeguardEligible?: boolean;
   safeguard?: SafeguardConfig | null;
+  desktopAuto?: DesktopAutoConfig;
   safeguardRules?: SafeguardRulesConfig;
   bootstrapEtag?: string;
 }
@@ -159,6 +166,9 @@ export function readAccount(agentDir: string): Account | null {
   const displayNames = normalizeDisplayNames(o.displayNames);
   const capabilities = parseModelCapabilities(o.capabilities) ?? {};
   if (modelFamilies?.["cgs-instant"] !== "openai") delete capabilities["cgs-instant"];
+  const models = Array.isArray(o.models) ? o.models.filter((m): m is string => typeof m === "string" && m.trim() !== "" &&
+    (m.trim() !== "cgs-instant" || capabilities["cgs-instant"]?.instant === true)) : [];
+  const desktopAuto = parseDesktopAutoConfig(o.desktopAuto, models, capabilities);
   return {
     baseUrl: o.baseUrl.trim().replace(/\/+$/, ""),
     accessToken: o.accessToken,
@@ -171,8 +181,7 @@ export function readAccount(agentDir: string): Account | null {
     ...(typeof o.deviceName === "string" && o.deviceName ? { deviceName: o.deviceName } : {}),
     ...(typeof o.displayName === "string" && o.displayName ? { displayName: o.displayName } : {}),
     ...(typeof o.email === "string" && o.email ? { email: o.email } : {}),
-    models: Array.isArray(o.models) ? o.models.filter((m): m is string => typeof m === "string" && m.trim() !== "" &&
-      (m.trim() !== "cgs-instant" || capabilities["cgs-instant"]?.instant === true)) : [],
+    models,
     ...(modelFamilies ? { modelFamilies } : {}),
     ...(trustedModelFamilies ? { trustedModelFamilies } : {}),
     ...(untrustedModels ? { untrustedModels } : {}),
@@ -182,6 +191,7 @@ export function readAccount(agentDir: string): Account | null {
     capabilities,
     ...(currency ? { currency } : {}),
     ...(o.layout !== undefined ? { layout: o.layout } : {}),
+    ...(desktopAuto ? { desktopAuto } : {}),
     ...(o.safeguardRules !== undefined ? (() => { const r = parseSafeguardRules(o.safeguardRules); return r ? { safeguardRules: r } : {}; })() : {}),
     ...(o.safeguard !== undefined ? { safeguard: parseSafeguardConfig(o.safeguard) } : o.layout !== undefined ? { safeguard: parseSafeguardConfig(o.layout) } : {}),
     ...(typeof o.bootstrapEtag === "string" && o.bootstrapEtag ? { bootstrapEtag: o.bootstrapEtag } : {}),
@@ -358,6 +368,7 @@ export interface BootstrapData {
   layout: unknown;
   safeguard?: SafeguardConfig | null;
   safeguardRules?: SafeguardRulesConfig;
+  desktopAuto?: DesktopAutoConfig;
 }
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
@@ -508,6 +519,97 @@ export function parseSafeguardConfig(value: unknown): SafeguardConfig | null {
   };
 }
 
+const DESKTOP_AUTO_TIERS: readonly DesktopAutoManagedTier[] = ["eco", "daily", "pro", "mad_dog"];
+const DESKTOP_AUTO_THINKING: Readonly<Record<string, true>> = {
+  off: true,
+  minimal: true,
+  low: true,
+  medium: true,
+  high: true,
+  xhigh: true,
+  max: true,
+  auto: true,
+};
+const DESKTOP_AUTO_AGENT_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+const DESKTOP_AUTO_CHANNEL_PREFIXES: Readonly<Record<string, true>> = {
+  "cgs-claude": true,
+  "cgs-codex": true,
+  "cgs-antigravity": true,
+  "cgs-openai": true,
+};
+
+function stripDesktopAutoChannel(selector: string): string {
+  const slash = selector.indexOf("/");
+  if (slash > 0 && Object.hasOwn(DESKTOP_AUTO_CHANNEL_PREFIXES, selector.slice(0, slash))) {
+    return selector.slice(slash + 1);
+  }
+  return selector;
+}
+
+function isInstantDesktopAutoModel(model: string, capabilities?: ModelCapabilities): boolean {
+  if (isInstantModelSelector(model)) return true;
+  const bare = stripDesktopAutoChannel(model);
+  if (bare.toLowerCase() === "cgs-instant") return true;
+  return capabilities?.[model]?.instant === true || capabilities?.[bare]?.instant === true;
+}
+
+function parseDesktopAutoRoleEntry(
+  raw: unknown,
+  availableSet?: ReadonlySet<string>,
+  capabilities?: ModelCapabilities,
+): DesktopAutoRoleEntry | null {
+  if (!isRecord(raw) || typeof raw.model !== "string") return null;
+  const model = raw.model.trim();
+  if (!model || /[\s:]/.test(model)) return null;
+  if (isInstantDesktopAutoModel(model, capabilities)) return null;
+  const bare = stripDesktopAutoChannel(model);
+  if (availableSet && !availableSet.has(bare) && !availableSet.has(model)) return null;
+  let thinking: string | undefined;
+  if (raw.thinking !== undefined && raw.thinking !== null) {
+    if (typeof raw.thinking !== "string") return null;
+    const trimmed = raw.thinking.trim();
+    if (!trimmed || !Object.hasOwn(DESKTOP_AUTO_THINKING, trimmed)) return null;
+    thinking = trimmed;
+  }
+  return thinking ? { model, thinking } : { model };
+}
+
+/** Parses top-level `desktop_auto` from `/cgi/client/bootstrap` (ADR 0064 / 0105). Rejects incomplete/instant/invalid configs. */
+export function parseDesktopAutoConfig(
+  value: unknown,
+  availableModels?: readonly string[] | ReadonlySet<string>,
+  capabilities?: ModelCapabilities,
+): DesktopAutoConfig | null {
+  if (!isRecord(value) || !isRecord(value.layouts)) return null;
+  const layoutsRaw = value.layouts;
+  if (Object.keys(layoutsRaw).length !== DESKTOP_AUTO_TIERS.length) return null;
+  const availableSet = availableModels === undefined
+    ? undefined
+    : availableModels instanceof Set
+      ? availableModels
+      : new Set(availableModels);
+  const layouts = {} as Record<DesktopAutoManagedTier, DesktopAutoLayoutTemplate>;
+  for (const tier of DESKTOP_AUTO_TIERS) {
+    const tierRaw = layoutsRaw[tier];
+    if (!isRecord(tierRaw) || !Array.isArray(tierRaw.agents)) return null;
+    const orchestrator = parseDesktopAutoRoleEntry(tierRaw.orchestrator, availableSet, capabilities);
+    if (!orchestrator) return null;
+    const seen = new Set<string>();
+    const agents: DesktopAutoAgentEntry[] = [];
+    for (const agentRaw of tierRaw.agents) {
+      if (!isRecord(agentRaw) || typeof agentRaw.name !== "string") return null;
+      const name = agentRaw.name.trim();
+      if (!DESKTOP_AUTO_AGENT_NAME.test(name) || name === "safeguard" || seen.has(name)) return null;
+      seen.add(name);
+      const role = parseDesktopAutoRoleEntry(agentRaw, availableSet, capabilities);
+      if (!role) return null;
+      agents.push({ name, ...role });
+    }
+    layouts[tier] = { orchestrator, agents };
+  }
+  return { layouts };
+}
+
 const VALID_REGEX_FLAGS_RE = /^[imsu]*$/;
 
 /** Parses server-managed safeguard trigger rules (`safeguard_rules` from `/cgi/client/bootstrap`, ADR 0059). */
@@ -619,6 +721,7 @@ export function parseBootstrapPayload(raw: unknown, etag?: string): BootstrapDat
   }
 
   const safeguardRules = parseSafeguardRules(obj.safeguard_rules);
+  const desktopAuto = parseDesktopAutoConfig(obj.desktop_auto, modelIds, capabilities);
   return {
     notModified: false,
     ...(etag ? { etag } : {}),
@@ -633,6 +736,7 @@ export function parseBootstrapPayload(raw: unknown, etag?: string): BootstrapDat
     capabilities,
     layout: obj.layout ?? null,
     safeguard: parseSafeguardConfig(obj.layout),
+    ...(desktopAuto ? { desktopAuto } : {}),
     ...(safeguardRules ? { safeguardRules } : {}),
   };
 }
@@ -727,7 +831,7 @@ export interface ClientAccountInfo {
     avatarUrl: string | null;
     role: string;
   };
-  device: { id: number; name: string; platform: string; appVersion: string; remoteEnabled: boolean };
+  device: { id: number; name: string; platform: string; appVersion: string; remoteEnabled: boolean; orgId?: number | null };
   wallet: {
     balanceNano: number;
     reservedNano: number;
@@ -813,6 +917,11 @@ export function parseClientAccount(raw: unknown): ClientAccountInfo | null {
   const displayName = (rawDisplay && rawDisplay.length > 0 ? rawDisplay : rawEmail) ?? "";
   const avatarUrl = typeof u.avatar_url === "string" && u.avatar_url.trim() ? u.avatar_url.trim() : null;
 
+  const orgId = d.org_id === null
+    ? null
+    : typeof d.org_id === "number" && Number.isSafeInteger(d.org_id) && d.org_id > 0
+      ? d.org_id
+      : undefined;
   return {
     user: {
       id: userId,
@@ -827,6 +936,7 @@ export function parseClientAccount(raw: unknown): ClientAccountInfo | null {
       platform: typeof d.platform === "string" ? d.platform : "",
       appVersion: typeof d.app_version === "string" ? d.app_version : "",
       remoteEnabled: d.remote_enabled,
+      ...(orgId !== undefined ? { orgId } : {}),
     },
     wallet: { balanceNano, reservedNano, availableNano, bonusNano, totalSpentNano, requestCount },
     entitlements: { remoteControl: ent.remote_control },

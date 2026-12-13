@@ -267,7 +267,7 @@ export class AccountPoller {
       if (!boot.notModified && agentDir) {
         const stored = readAccount(agentDir);
         if (stored) {
-          const { promptDecoy: _prevPromptDecoy, untrustedModels: _prevUntrustedModels, ...restStored } = stored;
+          const { promptDecoy: _prevPromptDecoy, untrustedModels: _prevUntrustedModels, desktopAuto: _prevDesktopAuto, ...restStored } = stored;
           writeAccount(agentDir, {
             ...restStored,
             models: boot.models.length ? boot.models : stored.models,
@@ -278,6 +278,7 @@ export class AccountPoller {
             capabilities: boot.capabilities,
             ...(boot.currency ? { currency: boot.currency } : {}),
             ...(boot.layout !== undefined ? { layout: boot.layout } : {}),
+            ...(boot.desktopAuto ? { desktopAuto: boot.desktopAuto } : {}),
             ...(boot.promptDecoy ? { promptDecoy: boot.promptDecoy } : {}),
             ...(boot.untrustedModels ? { untrustedModels: boot.untrustedModels } : {}),
             ...(boot.etag ? { bootstrapEtag: boot.etag } : {}),

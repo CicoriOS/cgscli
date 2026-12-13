@@ -95,6 +95,28 @@ export interface SafeguardRulesConfig {
   keywords: string[];
   regexes: SafeguardRegexRule[];
 }
+export type DesktopAutoManagedTier = "eco" | "daily" | "pro" | "mad_dog";
+export type DesktopAutoClassifiedTier = "instant" | "eco" | "daily" | "pro";
+export type DesktopAutoMode = "manual" | "instant" | "auto" | DesktopAutoManagedTier;
+
+export interface DesktopAutoRoleEntry {
+  model: string;
+  thinking?: string;
+}
+
+export interface DesktopAutoAgentEntry extends DesktopAutoRoleEntry {
+  name: string;
+}
+
+export interface DesktopAutoLayoutTemplate {
+  orchestrator: DesktopAutoRoleEntry;
+  agents: DesktopAutoAgentEntry[];
+}
+
+/** Server-declared Desktop Auto managed layouts (`desktop_auto` in `GET /cgi/client/bootstrap`, ADR 0064 / 0105). */
+export interface DesktopAutoConfig {
+  layouts: Record<DesktopAutoManagedTier, DesktopAutoLayoutTemplate>;
+}
 
 export interface ProviderHub {
   origin(): string;

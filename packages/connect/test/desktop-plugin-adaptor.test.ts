@@ -59,6 +59,30 @@ function setupHost(adaptorOptions: DesktopPluginAdaptorOptions = {}) {
 }
 
 describe("desktop-plugin-adaptor", () => {
+  test("only an enabled desktop controller can select tiers; revocation clears the child's overlay", async () => {
+    const { sb, host } = setupHost();
+    const child = childOf((await openChildAs(host, DESKTOP_WIN, sb.workspace("auto"))).body);
+    const owner = attachTo(host, "d1", child.id, DESKTOP_WIN);
+    const remote = attachTo(host, "r1", child.id, REMOTE);
+    const register = (desktopAuto: boolean) => host.request({
+      method: "POST", path: "/api/desktop/plugin-tools/catalog", body: { tools: [], desktopAuto },
+    }, DESKTOP_MAIN);
+    const select = { type: "set_desktop_auto", mode: "pro" };
+    expect((await call(host, "d1", owner, select)).error).toBe("desktop_auto_disabled");
+    await register(true);
+    await call(host, "d1", owner, select);
+    await register(false);
+    await register(true);
+    await call(host, "d1", owner, select);
+    await takeControl(host, REMOTE, child.id);
+    for (const type of ["get_desktop_auto", "set_desktop_auto", "resolve_desktop_auto"]) {
+      expect((await call(host, "r1", remote, { type })).error).toBe("desktop_controller_required");
+    }
+    const log = (await call(host, "r1", remote, { type: "get_log" })).data.commands;
+    expect(log.filter((f: { type: string }) => f.type === "set_desktop_auto").map((f: { mode: string }) => f.mode))
+      .toEqual(["pro", "manual", "pro", "manual"]);
+  });
+
   test("built-in tool list stays in sync with vendored omp builtin-names.ts", () => {
     const repoRoot = path.resolve(import.meta.dir, "../../..");
     const file = path.join(repoRoot, BUILTIN_TOOL_SOURCE);

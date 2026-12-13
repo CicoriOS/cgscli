@@ -158,6 +158,7 @@ export function createHandlers(ctx: SidecarContext, deps: LoginDeps = {}): CallH
       capabilities,
       ...(currency ? { currency } : {}),
       ...(boot.layout !== undefined ? { layout: boot.layout } : {}),
+      ...(boot.desktopAuto ? { desktopAuto: boot.desktopAuto } : {}),
       ...(boot.promptDecoy ? { promptDecoy: boot.promptDecoy } : {}),
       ...(boot.untrustedModels ? { untrustedModels: boot.untrustedModels } : {}),
       ...(boot.etag ? { bootstrapEtag: boot.etag } : {}),
