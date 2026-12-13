@@ -289,24 +289,28 @@ function parseCapabilityEntry(
     ...(levels.length ? { thinking_levels: levels } : {}),
     ...(typeof cap.source === "string" && cap.source ? { source: cap.source } : {}),
     ...(contextWindow !== undefined ? { context_window: contextWindow } : {}),
-    ...(typeof cap.auto_compact_threshold === "number" && Number.isInteger(cap.auto_compact_threshold) && cap.auto_compact_threshold >= 1 && cap.auto_compact_threshold <= 100
-      ? { auto_compact_threshold: cap.auto_compact_threshold } : {}),
     ...(maxOutputTokens !== undefined ? { max_output_tokens: maxOutputTokens } : {}),
     ...(typeof cap.reasoning === "boolean" ? { reasoning: cap.reasoning } : {}),
   };
+  const policy = cap.auto_compact as Record<string, unknown> | undefined;
+  const idle = policy?.idle_seconds;
+  const count = policy?.tool_use_threshold;
+  const percent = policy?.threshold_percent;
+  const mode = policy?.mode;
+  const validCounts = typeof idle === "number" && Number.isSafeInteger(idle) && idle > 0 &&
+    typeof count === "number" && Number.isSafeInteger(count) && count > 0;
   if (id === "cgs-instant" && cap.instant === true && cap.subagents_allowed === false && cap.tools === true) {
-    const policy = cap.auto_compact as Record<string, unknown> | undefined;
-    const idle = policy?.idle_seconds;
-    const count = policy?.tool_use_threshold;
-    if (typeof idle !== "number" || !Number.isSafeInteger(idle) || idle <= 0 ||
-        typeof count !== "number" || !Number.isSafeInteger(count) || count <= 0 ||
-        !out.input?.includes("text") || !contextWindow || !maxOutputTokens) return null;
+    if (!validCounts || !out.input?.includes("text") || !contextWindow || !maxOutputTokens) return null;
     out.instant = true;
     out.subagents_allowed = false;
     out.tools = true;
     out.auto_compact = { idle_seconds: idle, tool_use_threshold: count };
     out.reasoning = false;
     delete out.thinking_levels;
+  } else if (id !== "cgs-instant" && cap.instant !== true && validCounts &&
+      typeof percent === "number" && Number.isInteger(percent) && percent >= 1 && percent <= 100 &&
+      (mode === "soft" || mode === "snapcompact")) {
+    out.auto_compact = { idle_seconds: idle, tool_use_threshold: count, threshold_percent: percent, mode };
   }
   return Object.keys(out).length > 0 ? out : null;
 }

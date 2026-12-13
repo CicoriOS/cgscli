@@ -3,7 +3,8 @@
 // and speaks one JSON line per message on stdio (local-channel.md sections 1, 2 and 6). It holds the unit's lease, so
 // the desktop is online exactly while the sidecar runs. The code is plain TS: the worker mode imports it, no omp API is
 // imported here.
-import fs from "node:fs";
+import { cliVersion } from "../version.ts";
+import { remoteCalls } from "./remote.ts";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { applyCredentialEnv, applyCurrencyEnv, readAccount, type Account } from "../account.ts";
@@ -59,18 +60,6 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 /** The absolute path of the unit's implementation, which the daemon imports (P12 `params.impl`). */
 function implPath(): string {
   return fileURLToPath(new URL("../remote/daemon/module.ts", import.meta.url));
-}
-
-/** The version of this cgs install, from its package root; `cli` in the hello and `state`. */
-function cliVersion(): string {
-  try {
-    const file = fileURLToPath(new URL("../../../../package.json", import.meta.url));
-    const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
-    if (parsed && typeof parsed === "object" && "version" in parsed && typeof parsed.version === "string" && parsed.version) return parsed.version;
-  } catch {
-    // A source checkout of the workspace has no root version: the protocol only needs the field to exist.
-  }
-  return "0.0.0";
 }
 
 /**
@@ -175,13 +164,13 @@ class Sidecar {
           fetch: trafficFor(env).fetch,
         }));
     this.#retryDelay = host.retryDelayMs ?? ((attempt) => Math.min(15_000, 500 * 2 ** Math.min(attempt, 5)));
-    this.#state = { phase: "starting", protocol: SIDECAR_PROTOCOL, cli: cliVersion() };
+    this.#state = { phase: "starting", protocol: SIDECAR_PROTOCOL, cli: cliVersion(new URL("../../../../package.json", import.meta.url)) };
   }
 
   async run(): Promise<void> {
     // The main process reads the first line as the protocol handshake; nothing may precede it.
     this.#write({ type: "hello", protocol: SIDECAR_PROTOCOL, cli: this.#state.cli });
-    this.#registry = await createCalls(this.#context(), await optionalFactories());
+    this.#registry = await createCalls(this.#context(), [remoteCalls(trafficFor(this.#env)), ...await optionalFactories()]);
     void this.#reconnect();
     try {
       await this.#readInput();
@@ -258,6 +247,10 @@ class Sidecar {
         }
         const mux = typeof message.type === "string" && Object.hasOwn(MUX_MESSAGES, message.type);
         if (message.type === "call" || mux) {
+          if (message.type === "call" && (message.method === "remote.devices" || message.method === "remote.ticket")) {
+            void this.#call(message);
+            continue;
+          }
           ordered = ordered.then(() => {
             if (!this.#shuttingDown) return mux ? this.#sendMux(line) : this.#call(message);
           });

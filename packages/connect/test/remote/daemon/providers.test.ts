@@ -418,7 +418,7 @@ test("GET /api/capabilities projects only desktop fields and is desktop-only (AD
       models: [],
       pricing: {},
       capabilities: {
-        "claude-x": { input: ["text", "image"], context_window: 200_000, auto_compact_threshold: 85, thinking_levels: ["high"] },
+        "claude-x": { input: ["text", "image"], context_window: 200_000, auto_compact: { threshold_percent: 40, mode: "snapcompact", idle_seconds: 1800, tool_use_threshold: 20 }, thinking_levels: ["high"] },
         "text-only": { input: ["text"], thinking_levels: ["low"] },
       },
     }),
@@ -428,7 +428,7 @@ test("GET /api/capabilities projects only desktop fields and is desktop-only (AD
   await eventually(() => w.tunnel.messages().some((message) => message.type === "res" && message.id === "caps"), "the capability response");
   expect(w.tunnel.messages().find((message) => message.type === "res" && message.id === "caps")).toMatchObject({
     status: 200,
-    body: { model: "claude-x", capability: { input: ["text", "image"], context_window: 200_000, auto_compact_threshold: 85 } },
+    body: { model: "claude-x", capability: { input: ["text", "image"], context_window: 200_000, auto_compact: { threshold_percent: 40, mode: "snapcompact", idle_seconds: 1800, tool_use_threshold: 20 } } },
   });
   w.tunnel.push({ type: "req", id: "caps-all", path: "/api/capabilities" });
   await eventually(() => w.tunnel.messages().some((message) => message.type === "res" && message.id === "caps-all"), "the capability map");

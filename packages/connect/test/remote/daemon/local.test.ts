@@ -281,7 +281,7 @@ describe("a local channel with the remote switch off", () => {
     await until(tunnel, () => res(tunnel, "1") !== undefined, "res");
 
     expect(res(tunnel, "1")).toMatchObject({ type: "res", status: 200, body: { echo: "/api/info", method: "GET" } });
-    expect(w.host.requests[0]!.who).toEqual({ kind: "desktop", name: "Test PC", key: "local:u1" });
+    expect(w.host.requests[0]!.who).toEqual({ kind: "desktop", name: "Test PC", key: "local:u1", smartPolicies: expect.any(Promise) });
   });
 
   test("a body means the mutation routes: req without method becomes POST", async () => {
@@ -302,7 +302,7 @@ describe("a local channel with the remote switch off", () => {
     await until(tunnel, () => tunnel.messages().some((m) => m.type === "ready"), "ready");
     expect(tunnel.messages().find((m) => m.type === "ready")).toEqual({ type: "ready", cid: "c1" });
     expect(w.host.opened[0]).toMatchObject({ key: "local:u1:c1", path: "/ws?child=abc" });
-    expect(w.host.opened[0]!.who).toEqual({ kind: "desktop", name: "Test PC", key: "local:u1" });
+    expect(w.host.opened[0]!.who).toEqual({ kind: "desktop", name: "Test PC", key: "local:u1", smartPolicies: expect.any(Promise) });
 
     tunnel.push({ type: "frame", cid: "c1", text: '{"type":"get_state"}' });
     await until(tunnel, () => tunnel.messages().some((m) => m.type === "frame"), "frame");

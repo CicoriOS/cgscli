@@ -197,6 +197,11 @@ export class LiveRegistry {
     const line = text.trimEnd();
     const socket = entry.socket;
     if (socket?.ready && !line.includes("\n")) {
+      try {
+        if (JSON.parse(line)?.type === "set_smart_compact") return true;
+      } catch {
+        return true;
+      }
       if (socket.negotiated) entry.tunnel.send(`${RPC_INPUT_PREFIX}${line}\n`);
       else socket.held.push(line);
     }

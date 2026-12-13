@@ -18,6 +18,7 @@ export const MAX_QUEUED = 256;
 export const HANDSHAKE_TIMEOUT_MS = 20_000;
 
 export interface SessionsOptions {
+  smartPolicies?: () => NonNullable<Who["smartPolicies"]>;
   credentials(): DeviceCredentials;
   /** Epoch ms until which new password handshakes are refused. */
   lockedUntil(): number;
@@ -41,6 +42,8 @@ export interface SessionsOptions {
 type Phase = "pre" | "waiting" | "control" | "readonly";
 
 interface Session {
+  remoteDesktop: boolean;
+  smartPolicies?: Who["smartPolicies"];
   sid: string;
   device: DeviceSession;
   phase: Phase;
@@ -84,7 +87,7 @@ export class Sessions {
   }
 
   /** The relay opened session `sid`. */
-  open(sid: string): void {
+  open(sid: string, remoteDesktop = false): void {
     if (this.#sessions.has(sid)) return;
     const pending = [...this.#sessions.values()].filter((s) => s.phase === "pre").length;
     if (pending >= MAX_PENDING || this.#sessions.size >= MAX_SESSIONS) {
@@ -92,6 +95,7 @@ export class Sessions {
       return;
     }
     const s: Session = {
+      remoteDesktop,
       sid,
       device: new DeviceSession({
         credentials: this.#o.credentials(),
@@ -148,7 +152,7 @@ export class Sessions {
 
   /** Ends the sessions of one browser, after it was revoked. */
   revoke(browserId: string): void {
-    for (const s of [...this.#sessions.values()]) if (s.browser?.id === browserId) this.#end(s, true);
+    for (const s of [...this.#sessions.values()]) if (s.phase === "pre" || s.browser?.id === browserId) this.#end(s, true);
   }
 
   #passwordAllowed(s: Session): boolean {
@@ -217,6 +221,8 @@ export class Sessions {
   }
 
   async #grant(s: Session): Promise<void> {
+    if (s.dead) return;
+    if (s.remoteDesktop) s.smartPolicies ??= this.#o.smartPolicies?.();
     this.#controller = s;
     s.phase = "control";
     await this.#send(s, { k: "hello", proto: 1 });
@@ -282,7 +288,7 @@ export class Sessions {
     if (s.phase !== "control") return;
     switch (message.k) {
       case "req":
-        void this.#o.host.request({ method: message.method, path: message.path, body: message.body }, this.#who(s))
+        void this.#o.host.request({ method: message.method, path: message.path, body: message.body }, this.#who(s, message.id))
           .then((res) =>
             // The bridge answered in JSON, where a key holding undefined does not exist; the wire accepts only that.
             this.#send(s, { k: "res", id: message.id, status: res.status, body: JSON.parse(JSON.stringify(res.body ?? null)) }),
@@ -312,7 +318,7 @@ export class Sessions {
               void this.#send(s, { k: "taken_over", by });
             },
           },
-          this.#who(s),
+          this.#who(s, message.cid),
         );
         return;
       }
@@ -328,8 +334,16 @@ export class Sessions {
   }
 
   /** This browser as the host sees it (ADR 0047): one remote client per relay session. */
-  #who(s: Session): Who {
-    return { kind: "remote", name: s.browser?.name ?? "another browser", key: s.sid };
+  #who(s: Session, scopedId: string): Who {
+    const who: Who = { kind: "remote", name: s.browser?.name ?? "another browser", key: s.sid };
+    if (s.remoteDesktop) {
+      const separator = scopedId.indexOf(":");
+      if (separator > 0) who.key += ":" + scopedId.slice(0, separator);
+      who.remoteDesktop = true;
+      who.smartPolicies = s.smartPolicies;
+      who.hasControl = () => !s.dead && this.#controller === s && s.phase === "control";
+    }
+    return who;
   }
 
   /**

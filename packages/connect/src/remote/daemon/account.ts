@@ -120,6 +120,8 @@ export class AccountPoller {
   #syncTimer: unknown = null;
   #accountTimer: unknown = null;
   #syncInflight: Promise<void> | null = null;
+  #bootstrapInflight: Promise<void> | null = null;
+  #generation = 0;
   #accountInflight: Promise<void> | null = null;
 
   constructor(options: AccountPollerOptions) {
@@ -154,14 +156,25 @@ export class AccountPoller {
   }
 
   stop(): void {
+    this.#generation++;
     this.#timers.clearInterval(this.#syncTimer);
     this.#timers.clearInterval(this.#accountTimer);
     this.#syncTimer = null;
     this.#accountTimer = null;
   }
 
+  refreshBootstrap(): Promise<void> {
+    this.#bootstrapInflight ??= this.#runBootstrap().finally(() => {
+      this.#bootstrapInflight = null;
+    });
+    return this.#bootstrapInflight;
+  }
+
   refreshSync(): Promise<void> {
-    this.#syncInflight ??= this.#runSync().finally(() => {
+    const generation = this.#generation;
+    this.#syncInflight ??= this.refreshBootstrap().then(() => {
+      if (this.#generation === generation) return this.#syncTunnel();
+    }).finally(() => {
       this.#syncInflight = null;
     });
     return this.#syncInflight;
@@ -248,18 +261,19 @@ export class AccountPoller {
     }
   }
 
-  async #runSync(): Promise<void> {
+  async #runBootstrap(): Promise<void> {
     if (this.#revoked) return;
+    const generation = this.#generation;
     const f = this.#o.fetch ?? fetch;
     const bootRes = await this.#withAuth("bootstrap", (creds) =>
       fetchBootstrap(f, creds.baseUrl, creds.accessToken, { etag: this.#bootstrapEtag, allowEmpty: true }),
     );
+    if (generation !== this.#generation) return;
     if (!bootRes.ok) {
       if (bootRes.kind === "signed_out") return this.#signOut();
       if (bootRes.kind === "revoked") return this.#revoke();
     } else {
       const boot = bootRes.value;
-      if (boot.etag) this.#bootstrapEtag = boot.etag;
       if (!boot.notModified && boot.currency) {
         this.#currency = boot.currency;
       }
@@ -267,7 +281,7 @@ export class AccountPoller {
       if (!boot.notModified && agentDir) {
         const stored = readAccount(agentDir);
         if (stored) {
-          const { promptDecoy: _prevPromptDecoy, untrustedModels: _prevUntrustedModels, desktopAuto: _prevDesktopAuto, ...restStored } = stored;
+          const { bootstrapEtag: _etag, promptDecoy: _prevPromptDecoy, untrustedModels: _prevUntrustedModels, desktopAuto: _prevDesktopAuto, ...restStored } = stored;
           writeAccount(agentDir, {
             ...restStored,
             models: boot.models.length ? boot.models : stored.models,
@@ -285,9 +299,8 @@ export class AccountPoller {
           });
         }
       }
+      this.#bootstrapEtag = boot.etag;
     }
-
-    await this.#syncTunnel();
   }
 
   async #syncTunnel(): Promise<void> {

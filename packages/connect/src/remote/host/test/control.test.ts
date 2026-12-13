@@ -62,6 +62,24 @@ function withoutRealTime(fn: () => void): void {
 }
 
 describe("one controller per conversation", () => {
+  test("only a desktop controller can arm the host snapshot, and takeover disarms it", async () => {
+    const host = makeHost(sb);
+    const policies = { model: { mode: "soft" as const, threshold_percent: 80, tool_use_threshold: 20, idle_seconds: 1800 } };
+    const desktop = { ...DESKTOP, smartPolicies: Promise.resolve(policies) };
+    const { id } = childOf((await openChildAs(host, desktop, sb.workspace("ws"))).body);
+    const owner = attachTo(host, "d1", id, desktop);
+    const browser = attachTo(host, "r1", id, phone());
+    const command = { type: "set_smart_compact", enabled: true, reopen: true, policies: { fake: true } };
+    await call(host, "d1", owner, command);
+    await takeControl(host, phone(), id);
+    expect((await call(host, "r1", browser, command)).success).toBe(false);
+    const log = await call(host, "r1", browser, { type: "get_log" });
+    expect(log.data.commands.filter((cmd: Frame) => cmd.type === command.type)).toMatchObject([
+      { enabled: true, reopen: true, policies },
+      { enabled: false },
+    ]);
+  });
+
   test("the first stream controls; a second stream watches and is told so", async () => {
     const host = makeHost(sb);
     const { id, owner } = await opened(host);

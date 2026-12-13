@@ -16,7 +16,7 @@ export interface RelayAccount {
 export type Connect = (path: string, headers: Record<string, string>) => Promise<WebSocket>;
 
 export interface RelayCallbacks {
-  open(sid: string): void;
+  open(sid: string, desktop?: boolean): void;
   data(sid: string, bytes: Uint8Array): void;
   close(sid: string): void;
   disconnected(code: number): void;
@@ -355,7 +355,7 @@ export class DeviceRelay {
       if (this.#sessions.has(sid)) return;
       this.#sessions.set(sid, 0);
       this.#logSid("sid open", sid);
-      this.#cb.open(sid);
+      this.#cb.open(sid, body.desktop === true);
       return;
     }
     // `close`, and `error` for a sid, both end that session.

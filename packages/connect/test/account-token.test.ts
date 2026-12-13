@@ -44,13 +44,17 @@ const promptPack: PromptDecoyPack = {
 };
 const promptDecoy = { enabled: true, pack_version: promptPack.version, sha256: promptPack.sha256 };
 
-test("automatic compaction declarations accept only integers in 1..100", () => {
-  const models = parseModelCapabilities(Object.fromEntries([1, 40, 100, 0, 101, 1.25, "40", true].map(
-    (auto_compact_threshold, i) => [i, { input: ["text"], auto_compact_threshold }],
-  )));
-  expect(Object.values(models ?? {}).map((cap) => cap.auto_compact_threshold)).toEqual(
-    [1, 40, 100, undefined, undefined, undefined, undefined, undefined],
-  );
+test("ordinary compaction requires one complete policy without losing other capabilities", () => {
+  const policy = { threshold_percent: 80, mode: "soft", idle_seconds: 1800, tool_use_threshold: 20 };
+  const invalid = [{ mode: "remote" }, { idle_seconds: 0 }, { tool_use_threshold: 1.5 }, { mode: undefined },
+    ...[0, 101, 1.25, "40", true].map(threshold_percent => ({ threshold_percent }))];
+  for (const patch of invalid) {
+    expect(parseModelCapabilities({ m: { input: ["text"], auto_compact: { ...policy, ...patch } } })?.m).toEqual({ input: ["text"] });
+  }
+  for (const threshold_percent of [1, 80, 100]) {
+    const auto_compact = { ...policy, threshold_percent };
+    expect(parseModelCapabilities({ m: { auto_compact } })?.m).toEqual({ auto_compact });
+  }
 });
 
 test("formatNanoAmount converts *_nano values into display currency units", () => {

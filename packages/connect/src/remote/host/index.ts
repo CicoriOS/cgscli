@@ -7,6 +7,11 @@ import os from "node:os";
 import path from "node:path";
 import { diagnosticFields, type DiagnosticSink } from "../../diagnostics.ts";
 import { UNKNOWN_CHILD_REASON } from "../wire/index.ts";
+import type { DesktopCompactPolicy } from "../../contracts.ts";
+import { workspaceOperation } from "./workspace.ts";
+import { cliVersion } from "../../version.ts";
+
+const CORE_VERSION = cliVersion(new URL("../../../../../package.json", import.meta.url));
 import { CHUNK_LINE_PREFIX, ChunkAssembler } from "./chunks.ts";
 import { type History, type HistoryEntry, indexHistory, pageOf } from "./history.ts";
 import { createStore, SessionPathError, type Store } from "./store.ts";
@@ -71,6 +76,9 @@ export interface ChildTiming {
 
 /** Who asks the host, for the per-conversation control of ADR 0047. `key` tells two connections of one kind apart. */
 export interface Who {
+  remoteDesktop?: boolean;
+  hasControl?: () => boolean;
+  smartPolicies?: Promise<Record<string, DesktopCompactPolicy>>;
   kind: "desktop" | "remote";
   name: string;
   key: string;
@@ -201,6 +209,14 @@ type Frame = {
   data?: { model?: unknown; sessionFile?: string; sessionId?: string; thinkingLevel?: string; isStreaming?: boolean; isSettled?: boolean; cancelled?: boolean };
 };
 
+function desktopAccess(who?: Who): boolean {
+  return who?.kind === "desktop" || (who?.remoteDesktop === true && who.hasControl?.() === true);
+}
+
+function visibleTo(child: Child, who?: Who): boolean {
+  return who?.kind === "desktop" || (!child.incognito && (!child.archived || desktopAccess(who)));
+}
+
 interface Socket {
   cid: string;
   child: Child;
@@ -210,6 +226,7 @@ interface Socket {
 }
 
 interface Child {
+  smartRequest?: symbol;
   status: ChildStatus & { ring: ActivityRing };
   failedTurn?: boolean;
   proc: Bun.Subprocess<"pipe", "pipe", "pipe">;
@@ -437,8 +454,15 @@ export function createHost(opts: HostOptions): Host {
     }
   }
 
+  function revokeCompact(child: Child): void {
+    if (!child.smartRequest) return;
+    child.smartRequest = undefined;
+    if (!child.stopping) write(child, { type: "set_smart_compact", enabled: false, reopen: false, policies: {} });
+  }
+
   function claim(child: Child, socket: Socket): void {
     if (child.controller?.cid === socket.cid) return;
+    revokeCompact(child);
     child.controller = { cid: socket.cid, kind: socket.who?.kind ?? "remote", name: socket.who?.name || "another client", key: socket.who?.key };
     publishControl(child);
     const handle = handleOf(child);
@@ -947,7 +971,7 @@ export function createHost(opts: HostOptions): Host {
     const rebinding = [...children.values()].flatMap((c) => (c.rebinding ? [c.rebinding] : []));
     if (rebinding.length) await Promise.all(rebinding);
     const archived = await store.isArchived(sessionPath);
-    if (who?.kind !== "desktop" && archived) throw new ApiError("session_not_found", 404);
+    if (!desktopAccess(who) && archived) throw new ApiError("session_not_found", 404);
     if (editingArchive.has(sessionPath)) throw new ApiError("session_busy", 409);
     const existing = [...children.values()].find((c) => (c.status.sessionPath ?? c.requestedPath) === sessionPath && c.ready);
     if (existing && !existing.stopping) {
@@ -1003,7 +1027,7 @@ export function createHost(opts: HostOptions): Host {
         child.archived = archiving;
         if (!archiving) continue;
         for (const socket of child.sockets.values()) {
-          if (socket.who?.kind === "desktop") continue;
+          if (desktopAccess(socket.who)) continue;
           closeStream(socket.cid);
           socket.handlers.onClose(socket.cid, UNKNOWN_CHILD_REASON);
         }
@@ -1031,12 +1055,16 @@ export function createHost(opts: HostOptions): Host {
           : { status: 404, body: { error: "not found" } };
       }
       if (pathname === "/api/sessions/archived") {
-        if (who?.kind !== "desktop") return { status: 403, body: { error: "desktop_only" } };
+        if (!desktopAccess(who)) return { status: 403, body: { error: "desktop_only" } };
         return { status: 200, body: await store.archived() };
       }
-      if (pathname === "/api/info") return { status: 200, body: { cwd: defaultCwd, agentDir: opts.agentDir, device: opts.device } };
+      if (pathname === "/api/info") return { status: 200, body: {
+        cwd: defaultCwd, agentDir: opts.agentDir, device: opts.device,
+        ...(who?.remoteDesktop && desktopAccess(who) ? { coreVersion: CORE_VERSION, protocol: 1,
+          capabilities: ["workspace", "archive", "files", "smartCompact"] } : {}),
+      } };
       if (pathname === "/api/children") {
-        const visible = [...children.values()].filter((c) => c.ready && !c.stopping && !c.warm && (who?.kind === "desktop" || (!c.incognito && !c.archived)));
+        const visible = [...children.values()].filter((c) => c.ready && !c.stopping && !c.warm && visibleTo(c, who));
         return { status: 200, body: { children: visible.map((c) => statusFor(c, who)) } };
       }
       if (pathname === "/api/sessions") return { status: 200, body: await store.sessions() };
@@ -1044,7 +1072,7 @@ export function createHost(opts: HostOptions): Host {
     }
     if (req.method !== "POST") return { status: 404, body: { error: "not found" } };
     if (pathname === "/api/sessions/archive" || pathname === "/api/sessions/trash-prepare") {
-      if (who?.kind !== "desktop") return { status: 403, body: { error: "desktop_only" } };
+      if (!desktopAccess(who) || (who?.remoteDesktop && pathname.endsWith("trash-prepare"))) return { status: 403, body: { error: "desktop_only" } };
       const body = typeof req.body === "object" ? req.body as Parameters<typeof changeArchive>[0] : null;
       return changeArchive(body, pathname === "/api/sessions/trash-prepare");
     }
@@ -1053,7 +1081,7 @@ export function createHost(opts: HostOptions): Host {
       const take = (typeof req.body === "object" && req.body !== null ? req.body : null) as { take?: unknown } | null;
       if (take?.take !== true) return { status: 400, body: { error: "take must be true" } };
       const child = children.get(decodeURIComponent(control[1]!));
-      if (!child?.ready || child.warm || child.stopping || ((child.incognito || child.archived) && who?.kind !== "desktop")) return { status: 404, body: { error: "not found" } };
+      if (!child?.ready || child.warm || child.stopping || !visibleTo(child, who)) return { status: 404, body: { error: "not found" } };
       // The caller takes over through a stream it already watches: a client that is not attached cannot drive the child.
       const socket = who && [...child.sockets.values()].find((s) => s.who?.key === who.key);
       if (!socket) return { status: 409, body: { error: "not_attached" } };
@@ -1062,7 +1090,7 @@ export function createHost(opts: HostOptions): Host {
     }
     const body = (typeof req.body === "object" ? req.body : null) as { cwd?: unknown; sessionPath?: unknown; incognito?: unknown } | null;
     if (pathname === "/api/workspace/active") {
-      if (who?.kind !== "desktop") return { status: 403, body: { error: "desktop_only" } };
+      if (!desktopAccess(who)) return { status: 403, body: { error: "desktop_only" } };
       const active = body?.cwd;
       if (typeof active !== "string" || (active !== "" && !path.isAbsolute(active))) return { status: 400, body: { error: "cwd must be an absolute path" } };
       const activeCwd = active ? path.resolve(active) : "";
@@ -1083,6 +1111,18 @@ export function createHost(opts: HostOptions): Host {
     if (typeof body?.cwd !== "string" || !path.isAbsolute(body.cwd)) return { status: 400, body: { error: "cwd must be an absolute path" } };
     const cwd = path.resolve(body.cwd);
     if (pathname === "/api/workspace") {
+      if ("operation" in body) {
+        if (!who?.remoteDesktop || !desktopAccess(who)) return { status: 403, body: { error: "remote_desktop_only" } };
+        const args = "args" in body ? body.args : undefined;
+        if (!Array.isArray(args) || typeof body.operation !== "string") return { status: 400, body: { error: "invalid_operation" } };
+        const { workspaces } = await store.sessions();
+        if (!desktopAccess(who) || !workspaces.some(w => path.resolve(w.cwd) === cwd)) return { status: 403, body: { error: "workspace_unavailable" } };
+        try {
+          return { status: 200, body: await workspaceOperation(cwd, body.operation, args) ?? null };
+        } catch (error) {
+          return { status: 400, body: { error: error instanceof Error ? error.message : "workspace_error" } };
+        }
+      }
       if (store.isHome(cwd) && !(await store.homeAllowed())) {
         // Adding the home directory by hand: omp would quietly work in a temporary folder instead, so the user decides first.
         const choice = (req.body as { home?: unknown }).home;
@@ -1104,15 +1144,14 @@ export function createHost(opts: HostOptions): Host {
       return { status: 200, body: { cwd } };
     }
     if (pathname === "/api/workspace/pin") {
-      if (who?.kind !== "desktop") return { status: 403, body: { error: "desktop_only" } };
+      if (!desktopAccess(who)) return { status: 403, body: { error: "desktop_only" } };
       const pinned = (req.body as { pinned?: unknown }).pinned;
       if (typeof pinned !== "boolean") return { status: 400, body: { error: "pinned must be a boolean" } };
       await store.pin(cwd, pinned);
       return { status: 200, body: { cwd, pinned } };
     }
     if (pathname === "/api/workspace/remove") {
-      // The workspace list belongs to the device: only CGS Desktop on this machine edits it; a remote browser shows what the device says.
-      if (who?.kind !== "desktop") return { status: 403, body: { error: "desktop_only" } };
+      if (!desktopAccess(who)) return { status: 403, body: { error: "desktop_only" } };
       // A running conversation would lose its row in the sidebar mid-turn.
       if ([...children.values()].some((c) => c.status.cwd === cwd && c.ready && !c.stopping && (c.status.ring !== "idle" || c.dialogs.size > 0 || c.admission.size > 0))) {
         return { status: 409, body: { error: "workspace_busy" } };
@@ -1139,6 +1178,7 @@ export function createHost(opts: HostOptions): Host {
     }
     // Rule 4: the conversation is free again. The streams that stay keep watching and may claim it by writing.
     if (child.controller?.cid === cid) {
+      revokeCompact(child);
       child.controller = undefined;
       publishControl(child);
       const handle = handleOf(child);
@@ -1193,7 +1233,7 @@ export function createHost(opts: HostOptions): Host {
       const childId = new URL(wsPath, "http://host.invalid").searchParams.get("child") ?? cid;
       const child = children.get(childId);
       // A warm standby has no stream of its own (it is claimed by POST /api/children) and an incognito child is desktop-only.
-      if (!child?.ready || child.warm || child.stopping || sockets.has(cid) || ((child.incognito || child.archived) && who?.kind !== "desktop")) {
+      if (!child?.ready || child.warm || child.stopping || sockets.has(cid) || !visibleTo(child, who)) {
         handlers.onClose(cid, UNKNOWN_CHILD_REASON);
         return;
       }
@@ -1226,6 +1266,24 @@ export function createHost(opts: HostOptions): Host {
         return;
       }
       if (typeof f?.type !== "string") return;
+      if (f.type === "set_smart_compact") {
+        const who = socket.who;
+        const reply = (error: string) => socket.handlers.onFrame(cid, JSON.stringify({ type: "response", command: f.type, id: f.id, success: false, error }));
+        if (!desktopAccess(who) || !who?.smartPolicies || child.controller?.cid !== cid) return reply(CONTROL_DENIED);
+        const request = Symbol();
+        child.smartRequest = request;
+        if (f.enabled !== true) {
+          child.smartRequest = undefined;
+          write(child, { type: f.type, id: f.id, enabled: false, reopen: false, policies: {} });
+          return;
+        }
+        void who.smartPolicies.then(policies => {
+          if (child.stopping || sockets.get(cid) !== socket) return;
+          if (!desktopAccess(who) || child.controller?.cid !== cid || child.smartRequest !== request) return reply(CONTROL_DENIED);
+          write(child, { type: f.type, id: f.id, enabled: true, reopen: f.reopen === true, policies });
+        }).catch(() => reply("smart_compact_unavailable"));
+        return;
+      }
       const handle = handleOf(child);
       for (const ext of extensions) {
         const refused = ext.onClientFrame?.(handle, f, socket.who);
@@ -1290,6 +1348,7 @@ export function createHost(opts: HostOptions): Host {
         if (child.warm || child.stopping) continue;
         if ((child.status.sessionPath ?? child.requestedPath) !== file) continue;
         if (child.controller?.kind === "desktop") {
+          revokeCompact(child);
           child.controller = undefined;
           publishControl(child);
         }

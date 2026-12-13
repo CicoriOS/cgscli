@@ -1,0 +1,319 @@
+From: CGS <support@cicori.com>
+Date: Sun, 13 Dec 2026 19:56:00 +0800
+Subject: [PATCH] P32: Schedule desktop smart compaction at safe session boundaries
+
+Reason: ADR 0107 needs target-side policy selection, history accounting and safe execution.
+
+Upstream: not submitted; CGS Desktop distribution feature.
+
+Remove-when: upstream supports controller-scoped compaction policies over RPC.
+---
+diff --git a/packages/coding-agent/src/session/session-maintenance.ts b/packages/coding-agent/src/session/session-maintenance.ts
+--- a/packages/coding-agent/src/session/session-maintenance.ts
++++ b/packages/coding-agent/src/session/session-maintenance.ts
+@@ -144,6 +144,7 @@
+ 	cfgSnapcompactShape,
+ } from "./context-settings";
+ import { resolveModelCompactionSettings } from "./model-compaction-threshold";
++import { type Boundary, type DesktopController, compactDecision, desktopPolicy } from "./desktop-compact";
+ import { isInstant } from "./instant";
+ import { cfgProvidersOpenaiCodexDaybreak, cfgRetry } from "./settings";
+ 
+@@ -718,6 +719,44 @@
+ 		};
+ 	}
+ 
++	controller?: DesktopController;
++	#lastAttempt?: string;
++
++	async checkDesktop(boundary: Boundary, activeMessages?: AgentMessage[], signal?: AbortSignal, context?: AgentTurnEndContext) {
++		const controller = this.controller;
++		const model = this.#model;
++		if (!controller || !model || isInstant(model) || this.isCompacting || this.isBackgroundCompacting ||
++			this.#host.isDisposed() || this.#host.isSessionTransitioning() || !controller.available()) return false;
++		const policy = desktopPolicy(model, controller.policies);
++		if (!policy) return false;
++		const manager = this.#host.sessionManager;
++		const sessionId = manager.getSessionId();
++		if (context && !(await this.#host.persistTurnMessagesForMidRunCompaction(context))) return false;
++		if (signal?.aborted || this.controller !== controller || !controller.available() || this.#model !== model ||
++			manager.getSessionId() !== sessionId || this.isCompacting || this.isBackgroundCompacting ||
++			this.#host.isDisposed() || this.#host.isSessionTransitioning()) return false;
++		const branch = manager.getBranch();
++		const assistant = this.#host.findLastAssistantMessage();
++		const used = compactionContextTokens(assistant ? calculateContextTokens(assistant.usage) : 0, this.#estimateStoredContextTokens());
++		const decision = compactDecision(policy, boundary, used, model.contextWindow, branch, Date.now());
++		if (!decision || this.#lastAttempt === sessionId + decision.anchor) return false;
++		this.#lastAttempt = sessionId + decision.anchor;
++		const mode = policy.mode === "snapcompact" && sendsImageInputOnWire(model) ? "snapcompact" : "soft";
++		const event = { type: "smart_compact", reason: decision.reason };
++		const desktop = { mode, actual: mode, committed: false };
++		controller.output({ ...event, phase: "start", mode });
++		try {
++			await this.runAutoCompaction("threshold", false, { desktop, autoContinue: false, suppressContinuation: true,
++				triggerContextTokens: used, phase: activeMessages ? "mid_turn" : "standalone_turn", detachPostCommit: !!activeMessages });
++			if (activeMessages && desktop.committed && !signal?.aborted) this.#replaceActiveMessages(activeMessages);
++		} catch (error) {
++			logger.warn("Smart compaction failed", { error: String(error) });
++		} finally {
++			controller.output({ ...event, phase: "end", mode: desktop.actual, fallback: desktop.actual !== mode, success: desktop.committed });
++		}
++		return desktop.committed;
++	}
++
+ 	#instantCompactionDue(includeIdle: boolean): boolean {
+ 		const model = this.#model;
+ 		const policy = model?.capabilities?.auto_compact;
+@@ -3258,6 +3297,9 @@
+ 			}
+ 		}
+ 		if (!context?.willContinue || signal?.aborted) return;
++		if (context.toolResults.length && context.message.role === "assistant" && context.message.stopReason !== "error" &&
++			context.message.stopReason !== "aborted" && await this.checkDesktop("tools", activeMessages, signal, context)) return;
++		if (signal?.aborted || this.#host.isDisposed()) return;
+ 
+ 		const model = this.#model;
+ 		const contextWindow = model?.contextWindow ?? 0;
+@@ -5628,6 +5670,7 @@
+ 		reason: "overflow" | "threshold" | "idle" | "incomplete",
+ 		willRetry: boolean,
+ 		options: {
++			desktop?: { mode: string; actual: string; committed: boolean };
+ 			autoContinue?: boolean;
+ 			triggerContextTokens?: number;
+ 			/** Tokens from pending messages included in triggerContextTokens but absent from the prepared history. */
+@@ -5663,7 +5706,9 @@
+ 			bridgeSpeculation?: ArmedSpeculation;
+ 		} = {},
+ 	): Promise<CompactionCheckResult> {
+-		const compactionSettings = this.#compactionSettings;
++		const desktop = options.desktop;
++		const compactionSettings: CompactionSettings = desktop ? { ...this.#compactionSettings, enabled: true,
++			methodOrder: desktop.mode === "snapcompact" ? ["snapcompact", "soft"] : ["soft"] } : this.#compactionSettings;
+ 		// An explicit model-requested rollover bypasses the Auto-Compact toggle;
+ 		// automatic threshold rollover stays gated exactly as before.
+ 		const explicitNewContextRequest = options.explicitNewContextRequest === true;
+@@ -5675,7 +5720,7 @@
+ 			const deadEnd = this.#thresholdFixedContextDeadEnd();
+ 			if (deadEnd) return deadEnd;
+ 		}
+-		if (this.#usesExperimentalContextManagement()) {
++		if (!desktop && this.#usesExperimentalContextManagement()) {
+ 			return await this.#runExperimentalContextRollover(reason, willRetry, options);
+ 		}
+ 		// The explicit request is valid only on the notes-backed rollover path.
+@@ -5752,7 +5797,8 @@
+ 		// only when settings/model changed since arming) never overrides it.
+ 		const claimedSpec =
+ 			bridgeSpec ?? this.#claimArmedSpeculation(options.triggerContextTokens, options.pendingContextTokens);
+-		const armedSpec = method === "snapcompact" ? undefined : claimedSpec;
++		const armedSpec = desktop || method === "snapcompact" ? undefined : claimedSpec;
++		if (desktop) desktop.actual = method;
+ 
+ 		const effectiveSettings = resolveMethodSettings(compactionSettings, method);
+ 		const fallbackFromShake = options.fallbackFromShake === true;
+@@ -5883,6 +5929,7 @@
+ 
+ 			let pathEntriesForCompaction = pathEntries;
+ 			let preparation = prepareCompaction(pathEntriesForCompaction, effectiveSettings, this.#model, this.#tokenizer);
++			if (!preparation && desktop) throw new Error("No compressible history");
+ 			if (!preparation) {
+ 				// prepareCompaction found nothing to summarize because the kept region
+ 				// is a single oversized recent turn — findCutPoint never cuts inside a
+@@ -6348,7 +6395,7 @@
+ 				preserveData = { ...compactionPrep.preserveData, ...snapcompactResult.preserveData };
+ 			} else {
+ 				const liveModel = this.#model;
+-				const candidates = this.#getCompactionModelCandidates(
++				const candidates = desktop && liveModel ? [liveModel] : this.#getCompactionModelCandidates(
+ 					availableModels,
+ 					method === "remote" && !effectiveSettings.remoteEndpoint && liveModel
+ 						? candidate => canUseLiveProviderNativeCompaction(candidate, liveModel, effectiveSettings)
+@@ -6670,6 +6717,7 @@
+ 				autoCompactionSignal,
+ 				onCommitted: () => {
+ 					compactionCommitted = true;
++					if (desktop) desktop.committed = true;
+ 				},
+ 			});
+ 		} catch (error) {
+diff --git a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
+--- a/packages/coding-agent/src/session/agent-session.ts
++++ b/packages/coding-agent/src/session/agent-session.ts
+@@ -8358,6 +8358,14 @@
+ 		return this.#tools.refreshRpcHostTools(rpcTools);
+ 	}
+ 
++	setDesktopCompact(controller?: SessionMaintenance["controller"]) {
++		this.#maintenance.controller = controller;
++	}
++
++	checkDesktopCompact(boundary: "settled" | "idle") {
++		return this.#maintenance.checkDesktop(boundary);
++	}
++
+ 	/** Whether compaction blocks prompt admission and holds new input in the UI. */
+ 	get isCompacting(): boolean {
+ 		return this.#maintenance.isCompacting;
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-types.ts b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+--- a/packages/coding-agent/src/modes/rpc/rpc-types.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+@@ -52,6 +52,7 @@
+ 
+ export type RpcCommand =
+ 	// Protocol
++	| { id?: string; type: "set_smart_compact"; enabled: boolean; reopen: boolean; policies: import("../../session/desktop-compact").DesktopController["policies"] }
+ 	| { id?: string; type: "negotiate_protocol"; protocolVersion: number }
+ 
+ 	// Prompting
+@@ -624,6 +625,7 @@
+ 
+ 	// Compaction
+ 	| { id?: string; type: "response"; command: "compact"; success: true; data: CompactionResult }
+ 	| { id?: string; type: "response"; command: "set_auto_compaction"; success: true }
++	| { id?: string; type: "response"; command: "set_smart_compact"; success: true }
+ 
+ 	// Cache warming
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+--- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+@@ -1732,7 +1732,13 @@
+ 		() => goalController.continuationPending || attach?.scheduledTurn?.() === true,
+ 		() => settleWatcher,
+ 	);
+-	const settleWatcher = new RpcSessionSettleWatcher(session, output, goalTurnScheduled);
++	let desktopActive = false;
++	let regularPrompt = false;
++	const settleWatcher = new RpcSessionSettleWatcher(session, frame => {
++		output(frame);
++		if (desktopActive && regularPrompt) void session.checkDesktopCompact("settled").catch(error => logger.warn("Smart compaction check failed", { error: String(error) }));
++		regularPrompt = false;
++	}, goalTurnScheduled);
+ 	const promptResults = new RpcPromptResults(session, output, goalTurnScheduled, {
+ 		costCapRefusal: () => session.costCapRefusal,
+ 		settledWithoutRun: () => void settleWatcher.check(),
+@@ -2368,6 +2374,15 @@
+ 		const id = command.id;
+ 
+ 		switch (command.type) {
++			case "set_smart_compact": {
++				desktopActive = command.enabled === true && isRecord(command.policies);
++				session.setDesktopCompact(desktopActive ? {
++					policies: command.policies, output,
++					available: () => !closed && !pendingExtensionRequests.size && session.queuedMessageCount === 0 && !session.hasAdmittedSubmission && !goalTurnScheduled(),
++				} : undefined);
++				if (desktopActive && command.reopen === true && !session.isRunActive && !session.isStreaming) await session.checkDesktopCompact("idle");
++				return success(id, command.type);
++			}
+ 			case "negotiate_protocol": {
+ 				if (command.protocolVersion !== 2)
+ 					return error(id, "negotiate_protocol", `Unsupported RPC protocol version: ${command.protocolVersion}`);
+@@ -2379,6 +2394,7 @@
+ 			// =================================================================
+ 
+ 			case "prompt": {
++				regularPrompt = !command.message.trimStart().startsWith("/");
+ 				// Taken before any dispatch so a builtin that schedules a turn (e.g. `/retry`)
+ 				// cannot start its run ahead of the prompt's event-stream position.
+ 				const ticket = promptResults.begin(id);
+@@ -3392,6 +3408,7 @@
+ 	const close = (): void => {
+ 		if (closed) return;
+ 		closed = true;
++		if (desktopActive) session.setDesktopCompact();
+ 		shutdownState.requested = true;
+ 		unsubscribeEvents?.();
+ 		unsubscribeMetadata?.();
+diff --git a/packages/coding-agent/src/session/desktop-compact.ts b/packages/coding-agent/src/session/desktop-compact.ts
+new file mode 100644
+--- /dev/null
++++ b/packages/coding-agent/src/session/desktop-compact.ts
+@@ -0,0 +1,57 @@
++import type { SessionEntry } from "./session-entries";
++
++export interface DesktopPolicy {
++	threshold_percent: number;
++	tool_use_threshold: number;
++	idle_seconds: number;
++	mode: "snapcompact" | "soft";
++}
++
++export interface DesktopController {
++	policies: Record<string, DesktopPolicy>;
++	available: () => boolean;
++	output: (event: object) => void;
++}
++
++export function desktopPolicy(model: { provider: string; id: string; contextWindow: number }, policies: DesktopController["policies"]) {
++	if (!/^cgs-(?:claude|codex|antigravity|openai)$/.test(model.provider)) {
++		return { threshold_percent: model.contextWindow >= 1_000_000 ? 40 : 75,
++			tool_use_threshold: 20, idle_seconds: 1800, mode: "snapcompact" as const };
++	}
++	if (!Object.hasOwn(policies, model.id)) return;
++	const p = policies[model.id];
++	if (!p || !Number.isInteger(p.threshold_percent) || p.threshold_percent < 1 || p.threshold_percent > 100 ||
++		!Number.isSafeInteger(p.tool_use_threshold) || p.tool_use_threshold < 1 ||
++		!Number.isSafeInteger(p.idle_seconds) || p.idle_seconds < 1 ||
++		(p.mode !== "soft" && p.mode !== "snapcompact")) return;
++	return p;
++}
++
++export type Boundary = "idle" | "tools" | "settled";
++
++/** Only persisted results count, so replay, progress frames and inactive branches are invisible. */
++export function compactDecision(policy: DesktopPolicy, boundary: Boundary, used: number, window: number,
++	branch: readonly SessionEntry[], now: number) {
++	if (!(window > 0 && used > 0 && Number.isFinite(window) && Number.isFinite(used))) return;
++	const context = boundary !== "idle" && used * 100 >= window * policy.threshold_percent;
++	if (!context && (used < 16_000 || boundary === "settled")) return;
++	let anchor: string | undefined;
++	let tools = 0;
++	for (let i = branch.length - 1; i >= 0; i--) {
++		const entry = branch[i];
++		if (entry.type === "compaction") break;
++		if (entry.type !== "message") continue;
++		const message = entry.message;
++		if (message.role !== "assistant" && message.role !== "user" && message.role !== "toolResult") continue;
++		if (!anchor) {
++			anchor = entry.id;
++			if (boundary === "settled" && (message.role !== "assistant" || message.stopReason !== "stop")) return;
++			if (context) return { anchor, reason: "context" };
++			if (boundary === "idle") {
++				if (now - Date.parse(entry.timestamp) >= policy.idle_seconds * 1000) return { anchor, reason: "idle" };
++				return;
++			}
++		}
++		if (message.role === "toolResult" && ++tools >= policy.tool_use_threshold) return { anchor, reason: "tools" };
++	}
++}
+diff --git a/packages/coding-agent/test/desktop-compact.test.ts b/packages/coding-agent/test/desktop-compact.test.ts
+new file mode 100644
+--- /dev/null
++++ b/packages/coding-agent/test/desktop-compact.test.ts
+@@ -0,0 +1,26 @@
++import { expect, test } from "bun:test";
++import { compactDecision, desktopPolicy } from "../src/session/desktop-compact";
++import type { SessionEntry } from "../src/session/session-entries";
++const policy = { mode: "soft" as const, threshold_percent: 80, tool_use_threshold: 2, idle_seconds: 1800 };
++const message = (id: string, role = "assistant") => ({ type: "message", id, timestamp: new Date(0).toISOString(), message: { role, stopReason: "stop" } }) as SessionEntry;
++const cut = { type: "compaction" } as SessionEntry;
++const branch = [message("a", "toolResult"), message("b", "toolResult")];
++test("single threshold, even for short contexts", () => {
++	expect(compactDecision(policy, "settled", 7500, 10000, [message("c")], 0)).toBeUndefined();
++	expect(compactDecision(policy, "settled", 8000, 10000, [message("c")], 0)?.reason).toBe("context");
++	expect(compactDecision(policy, "settled", 8000, 10000, [message("c"), cut], 0)).toBeUndefined();
++});
++test("parallel batch count resets at successful compaction only", () => {
++	expect(compactDecision(policy, "tools", 15999, 100000, branch, 0)).toBeUndefined();
++	expect(compactDecision(policy, "tools", 16000, 100000, branch, 0)).toEqual({ anchor: "b", reason: "tools" });
++	expect(compactDecision(policy, "tools", 16000, 100000, [...branch, cut, message("c", "toolResult")], 0)).toBeUndefined();
++});
++test("idle is an open-time check independent of context threshold", () => {
++	expect(compactDecision(policy, "idle", 90000, 100000, branch, 1799000)).toBeUndefined();
++	expect(compactDecision(policy, "idle", 16000, 100000, branch, 1800000)?.reason).toBe("idle");
++});
++test("a custom model never inherits a CGS namesake", () => {
++	const model = { provider: "cgs-codex", id: "gpt", contextWindow: 1000000 };
++	expect(desktopPolicy(model, {})).toBeUndefined();
++	expect(desktopPolicy({ ...model, provider: "other" }, { gpt: policy })?.threshold_percent).toBe(40);
++});

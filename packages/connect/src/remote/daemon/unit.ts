@@ -27,7 +27,7 @@ import {
   type PasswordVerifier,
 } from "../wire/index.ts";
 import { RemoteStateFile, lockDurationMs, type RemoteState } from "./store.ts";
-import type { ModelCapability } from "../../contracts.ts";
+import type { DesktopCompactPolicy, ModelCapability } from "../../contracts.ts";
 import {
   CliProviderCommands,
   ProviderService,
@@ -205,6 +205,7 @@ export class RemoteUnit {
     });
     this.#file = new RemoteStateFile(deps.file);
     this.#sessions = new Sessions({
+      smartPolicies: () => this.#smartPolicies(),
       credentials: () => this.#current().credentials,
       lockedUntil: () => this.#current().lock.until,
       failure: () => this.#countFailure(),
@@ -659,7 +660,7 @@ export class RemoteUnit {
   }
 
   #accountResponse(who: Who | undefined): HostResponse {
-    const account = who?.kind === "desktop"
+    const account = who?.kind === "desktop" || who?.remoteDesktop
       ? withProviderQuotas(this.#accountPoller?.snapshot() ?? null, this.#desktopQuotas)
       : this.account();
     return account ? { status: 200, body: account } : { status: 404, body: { error: "not_signed_in" } };
@@ -670,7 +671,7 @@ export class RemoteUnit {
    * the fields the desktop needs. Unknown fields are dropped and nothing is filled in locally (ADR 0056).
    */
   #capabilitiesResponse(who: Who | undefined, url: URL): HostResponse {
-    if (who?.kind !== "desktop") return { status: 403, body: { error: "desktop_only" } };
+    if (who?.kind !== "desktop" && !who?.remoteDesktop) return { status: 403, body: { error: "desktop_only" } };
     const model = url.searchParams.get("model");
     const cfg = this.#cfg;
     const account = cfg ? readAccount(cfg.agentDir) : null;
@@ -708,15 +709,40 @@ export class RemoteUnit {
     }
   }
 
+  /** Freeze one bootstrap result per desktop connection, independent of later account polls. */
+  async #smartPolicies(): Promise<Record<string, DesktopCompactPolicy>> {
+    const policies: Record<string, DesktopCompactPolicy> = Object.create(null);
+    const identity = this.#identity;
+    const poller = this.#accountPoller;
+    if (!identity || !poller) return policies;
+    await poller.refreshBootstrap().catch(() => {});
+    if (poller !== this.#accountPoller) return policies;
+    const account = readAccount(identity.agentDir);
+    if (!account || (URL.parse(account.baseUrl)?.origin ?? account.baseUrl) !== identity.site ||
+        account.userId !== identity.userId || account.deviceId !== identity.deviceId) return policies;
+    for (const [id, cap] of Object.entries(account.capabilities)) {
+      if (!cap.instant && cap.auto_compact && "threshold_percent" in cap.auto_compact) policies[id] = cap.auto_compact;
+    }
+    return policies;
+  }
+
   #attachLocal(tunnel: LiveTunnel, id: string): void {
     if (!id) {
       tunnel.close();
       return;
     }
     const key = `${LOCAL_PREFIX}${id}`;
+    let owner = this.#accountPoller;
+    let smartPolicies = owner ? this.#smartPolicies() : undefined;
     const channel = new LocalChannel(key, tunnel, {
       configured: () => this.#cfg !== null,
-      who: (token) => ({ kind: "desktop", name: this.#cfg?.deviceName ?? "this computer", key: token ? `${key}:${token}` : key }),
+      who: (token) => {
+        if (owner !== this.#accountPoller) {
+          owner = this.#accountPoller;
+          smartPolicies = owner ? this.#smartPolicies() : undefined;
+        }
+        return { kind: "desktop", name: this.#cfg?.deviceName ?? "this computer", key: token ? `${key}:${token}` : key, smartPolicies };
+      },
       host: () => this.#lazyHost(),
       closed: (closed) => {
         // The desktop app is gone: its plugin catalog, pending tool calls and long poll must not outlive the channel.
@@ -924,7 +950,7 @@ export class RemoteUnit {
     const link = this.#deps.createLink(
       acct,
       {
-        open: (sid) => this.#sessions.open(sid),
+        open: (sid, desktop) => this.#sessions.open(sid, desktop),
         data: (sid, bytes) => this.#sessions.data(sid, bytes),
         close: (sid) => this.#sessions.close(sid),
         disconnected: (code) => void this.#disconnected(link, code),
@@ -1018,15 +1044,14 @@ const INPUT_MODALITIES: Record<string, true> = { text: true, image: true, audio:
 function projectCapability(value: ModelCapability): CapabilityProjection | null {
   const input = Array.isArray(value.input) ? value.input.filter((modality) => typeof modality === "string" && Object.hasOwn(INPUT_MODALITIES, modality)) : [];
   const context = value.context_window;
-  const threshold = value.auto_compact_threshold;
   const out: CapabilityProjection = {
     ...(value.instant ? {
       instant: true, tools: value.tools, subagents_allowed: false,
-      auto_compact: value.auto_compact, max_output_tokens: value.max_output_tokens,
+      max_output_tokens: value.max_output_tokens,
     } : {}),
     ...(input.length > 0 ? { input } : {}),
     ...(typeof context === "number" && Number.isInteger(context) && context > 0 ? { context_window: context } : {}),
-    ...(typeof threshold === "number" && Number.isInteger(threshold) && threshold >= 1 && threshold <= 100 ? { auto_compact_threshold: threshold } : {}),
+    ...(value.auto_compact ? { auto_compact: value.auto_compact } : {}),
   };
   return Object.keys(out).length > 0 ? out : null;
 }

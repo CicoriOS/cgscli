@@ -15,15 +15,21 @@ export type VendorFamily = "openai" | "anthropic" | "google" | "other";
  * What the CGS server declares about one model (`GET /cgi/client/bootstrap`, ADR 0043, ADR 0056, ADR 0060).
  * A field the server does not declare is absent, and the client never supplies a value of its own for it.
  */
+export interface DesktopCompactPolicy {
+  idle_seconds: number;
+  tool_use_threshold: number;
+  threshold_percent: number;
+  mode: "snapcompact" | "soft";
+}
+
 export interface ModelCapability {
   instant?: true;
   subagents_allowed?: false;
   tools?: boolean;
-  auto_compact?: { idle_seconds: number; tool_use_threshold: number };
+  auto_compact?: DesktopCompactPolicy | { idle_seconds: number; tool_use_threshold: number };
   input?: InputModality[];
   source?: string;
   context_window?: number;
-  auto_compact_threshold?: number;
   max_output_tokens?: number;
   reasoning?: boolean;
   thinking_levels?: string[];

@@ -4,7 +4,7 @@
 export const ENVELOPE_VERSION = 1;
 
 export type CtlBody =
-  | { op: "open" }                       // relay -> device: a client wants a session on `sid`
+  | { op: "open"; desktop?: boolean }    // Only the relay can attest to a device ticket.
   | { op: "close"; reason?: string }     // either direction
   | { op: "error"; code: string; message?: string }; // relay -> peer: rate limit, unknown device, ...
 
