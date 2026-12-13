@@ -16,7 +16,7 @@ import {
 } from "../account.ts";
 import { applyDefaultLayout, initializeApprovalMode } from "../agent-config.ts";
 import { noteInstantAccount } from "../instant.ts";
-import { candidatesFrom, logicalOrigin } from "../defaults.ts";
+import { candidatesFrom, hasCustomBaseUrl, logicalOrigin } from "../defaults.ts";
 import { fetchSiteDomains, selectDashboardOrigin } from "../site-domains.ts";
 import {
   LoginError,
@@ -43,7 +43,7 @@ export interface LoginEvent {
   error?: { code: string; message: string };
 }
 
-/** Test seams: a fake server, a fake clock, a fixed app version; production uses the process environment and `fetch`. */
+/** Tests may inject the transport, clock and app version. */
 export interface LoginDeps {
   fetch?: typeof fetch;
   env?: NodeJS.ProcessEnv;
@@ -190,7 +190,7 @@ export function createHandlers(ctx: SidecarContext, deps: LoginDeps = {}): CallH
       });
       const domains = await fetchSiteDomains(f, trafficBase, signal);
       const loginBase = await selectDashboardOrigin(trafficBase, domains, candidatesFrom(env), {
-        allowServerListed: !env.CGS_BASE_URL?.trim(),
+        allowServerListed: !hasCustomBaseUrl(env),
         ...(deps.fetch ? { fetch: deps.fetch } : {}),
         env,
         signal,

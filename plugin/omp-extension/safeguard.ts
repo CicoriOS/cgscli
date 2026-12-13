@@ -6,6 +6,7 @@
 
 import { randomUUID } from "node:crypto";
 import { isInstantModelSelector } from "../../packages/connect/src/instant-model.ts";
+import { inference, newInference } from "../../packages/connect/src/providers/inference.ts";
 import {
   CGSCONNECT_ORIGIN,
   CHANNEL_API,
@@ -119,6 +120,7 @@ export interface AssistantMessageLike {
   errorMessage?: unknown;
   errorStatus?: number;
   errorCode?: unknown;
+  retryStopped?: boolean;
   content?: AssistantContentBlockLike[];
 }
 
@@ -835,6 +837,8 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
 
       ui?.setWorkingMessage?.(zh ? `Safeguard 正在审核 ${toolName}…` : `Safeguard is reviewing ${toolName}…`);
       const auditDeadline = performance.now() + AUDIT_TOTAL_TIMEOUT_MS;
+      const budget = newInference();
+      budget.limit = Math.min(4, maxRetries + 1);
       try {
         for (let attempt = 0; attempt <= maxRetries; attempt++) {
           if (outerSignal?.aborted) break;
@@ -861,7 +865,7 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
           lastFailure = "Audit model response did not invoke output_result with a valid verdict";
           try {
             for (let turn = 0; turn < AUDIT_MAX_TOOL_TURNS; turn++) {
-              const request = completeFn(
+              const request = inference.run(budget, () => completeFn(
                 auditModel,
                 {
                   systemPrompt: SAFEGUARD_SYSTEM_PROMPT,
@@ -879,7 +883,7 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
                   ...thinkingOpts,
                   signal: attemptSignal,
                 },
-              );
+              ));
               const response = await Promise.race([interrupted, request]);
 
               attemptSignal.throwIfAborted();
@@ -893,10 +897,12 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
                   typeof response.errorMessage === "string" && response.errorMessage.trim()
                     ? response.errorMessage.trim()
                     : "Audit model request returned an error";
-                retryable = isRetryableAuditFailure(lastFailure, response.errorStatus);
+                retryable = !response.retryStopped && isRetryableAuditFailure(lastFailure, response.errorStatus);
                 break;
               }
 
+              // The next tool result changes the conversation; it is not a replay.
+              budget.unsafe = false;
               const parsed = extractOutputResult(response);
               if (parsed) {
                 finalDecision = parsed;
@@ -954,7 +960,7 @@ export function registerSafeguard(pi: SafeguardExtensionApi, options: RegisterSa
             attemptSignal.removeEventListener("abort", interrupt);
           }
 
-          if (finalDecision || !retryable) break;
+          if (finalDecision || !retryable || budget.stop || budget.sent >= budget.limit) break;
         }
       } finally {
         ui?.setWorkingMessage?.();

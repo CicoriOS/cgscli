@@ -1,4 +1,5 @@
 // Binary HTTP-in-WS envelope and local IPC packet framing (ADR 0064 / cgsapi ADR 0025).
+import type { Permit } from "../providers/inference.ts";
 
 export const GATEWAY_WS_PATH = "/cgi/gateway/ws";
 export const DEFAULT_CHUNK_BYTES = 65_536;
@@ -44,7 +45,7 @@ export type GatewayInboundCtrl =
 
 /** Local-only IPC control frames carried inside the exact same binary envelope over `infer:` daemon tunnels. */
 export type IpcGatewayCtrl =
-  | GatewayOutboundCtrl
+  | (GatewayOutboundCtrl & { permit?: Permit })
   | GatewayInboundCtrl
   | {
       type: "ipc_hello";

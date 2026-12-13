@@ -46,7 +46,7 @@ import {
   type SitePrice,
   type VendorFamily,
 } from "@cgscli/connect";
-import { candidatesFrom, cloudflareFrom, logicalOrigin } from "./defaults.ts";
+import { candidatesFrom, cloudflareFrom, hasCustomBaseUrl, logicalOrigin } from "./defaults.ts";
 import { createUsageProvider } from "./usage.ts";
 import { registerInstant } from "./instant.ts";
 import { noteDesktopAutoAccountInfo, registerDesktopAuto } from "./desktop-auto.ts";
@@ -136,7 +136,7 @@ export function cgsLoginProvider(
         await fetchSiteDomains(via, trafficBase, cb.signal),
         candidatesFrom(env),
         {
-          allowServerListed: !env.CGS_BASE_URL?.trim(),
+          allowServerListed: !hasCustomBaseUrl(env),
           fetch: via,
           env,
           signal: cb.signal,
@@ -626,6 +626,7 @@ export default async function cgsExtension(pi: ExtensionApi & ConnectExtensionAp
     dataDir: connectDir,
     tokenManager,
     transport: (req) => gateway.fetch(req),
+    muxTransport: true,
     onUntrustedPackNeeded: promptDecoy.ensurePromptPackForUntrusted,
   });
   routerFetch = (r) => connect.router.fetch(r);

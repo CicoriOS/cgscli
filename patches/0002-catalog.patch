@@ -1,69 +1,24 @@
-From 6a5dd389f700638f85cb775b03be9dafe7c906b4 Mon Sep 17 00:00:00 2001
-From: cgscli <cgscli@localhost>
-Date: Wed, 25 Nov 2026 21:38:31 +0800
-Subject: [PATCH 4/6] P8: CGS channels take their vendor's request style
+From c77c881aec9a817e6b0bae6e4b689e863b891f11 Mon Sep 17 00:00:00 2001
+From: Creeper23456 <Creeper23456@outlook.com>
+Date: Sun, 13 Dec 2026 23:58:57 +0800
+Subject: [PATCH 02/13] catalog
 
-The CGS channels speak their vendor's own wire, but omp keys vendor rules on
-the provider id, so cgs-antigravity and cgs-codex fell back to the generic
-wire of their api:
-
-- cgs-antigravity resolves under google-antigravity's rules (Gemini needs the
-  skip-thought-signature sentinel on the first function call) and runs the
-  Antigravity request path: envelope, VALIDATED tool mode, client headers.
-  The updater-manifest lookup stays with the official provider so a relay-bound
-  channel does not reach past its gateway.
-- cgs-codex borrows only apply-patch-tool-type from openai-codex: the freeform
-  apply_patch tool. Codex's dollar prices and windows are not taken.
-- cgs-claude already gets Claude Code's shape from its api; cgs-openai
-  (deepseek and others) has no vendor style.
-
-Reason: omp keys vendor request rules on the provider id, so the CGS channels, which speak a vendor's own wire under a cgs-* id, fell back to the generic wire of their api.
-Upstream: none yet (CGS-specific provider prefix, not a candidate PR)
-Remove-when: upstream resolves vendor style from the model's wire instead of the provider id, or the build no longer ships the cgs extension
+Reason: Resolve vendor wire styles for CGS model identifiers.
+Upstream: not submitted; distribution integration (P8, P30).
+Remove-when: model metadata selects compatible request styles independently of provider id.
 ---
- .../ai/src/providers/google-gemini-cli.ts     |  7 ++-
  packages/catalog/src/compat/cgs-style.ts      | 28 +++++++++++
  packages/catalog/src/compat/resolve.ts        | 21 ++++++--
+ packages/catalog/src/types.ts                 |  5 ++
  packages/catalog/test/cgs-style.test.ts       | 48 +++++++++++++++++++
- 4 files changed, 99 insertions(+), 5 deletions(-)
+ .../test/codex-client-version-xdg.test.ts     |  6 +--
+ 5 files changed, 102 insertions(+), 6 deletions(-)
  create mode 100644 packages/catalog/src/compat/cgs-style.ts
  create mode 100644 packages/catalog/test/cgs-style.test.ts
 
-diff --git a/packages/ai/src/providers/google-gemini-cli.ts b/packages/ai/src/providers/google-gemini-cli.ts
-index 9ea7615c94..e309bde41a 100644
---- a/packages/ai/src/providers/google-gemini-cli.ts
-+++ b/packages/ai/src/providers/google-gemini-cli.ts
-@@ -7,6 +7,7 @@ import { scheduler } from "node:timers/promises";
- import { type } from "@oh-my-pi/omptype";
- import { calculateCost } from "@oh-my-pi/pi-catalog/models";
- import { isReviewedTierVariantWireId } from "@oh-my-pi/pi-catalog/compat/collapse";
-+import { isAntigravityProvider } from "@oh-my-pi/pi-catalog/compat/cgs-style";
- import {
- 	ensureAntigravityVersion,
- 	getAntigravityHeaders,
-@@ -524,7 +525,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
- 				);
- 			}
- 
--			const isAntigravity = model.provider === "google-antigravity";
-+			const isAntigravity = isAntigravityProvider(model.provider);
- 			const parsedCredentials = parseGeminiCliCredentials(apiKeyRaw);
- 			const { accessToken, projectId } = parsedCredentials;
- 			// AuthStorage already refreshed credentials before threading them
-@@ -607,7 +608,9 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
- 			}
- 			// The backend gates newer models on the client version; a process that
- 			// skipped discovery (fresh model cache) must still send the current one.
--			if (isAntigravity) await ensureAntigravityVersion(options?.fetch ?? fetch, options?.signal);
-+			// Only the official host asks Google's updater for the client version: a relay-bound channel keeps the
-+			// pinned fallback instead of reaching past its gateway.
-+			if (model.provider === "google-antigravity") await ensureAntigravityVersion(options?.fetch ?? fetch, options?.signal);
- 			// Antigravity mirrors the native Go client: no `Accept`, gzip only, and
- 			// no Claude-thinking beta on Claude 5.x (the compat flag scopes it).
- 			const requestHeaders = {
 diff --git a/packages/catalog/src/compat/cgs-style.ts b/packages/catalog/src/compat/cgs-style.ts
 new file mode 100644
-index 0000000000..d39f6e0aa2
+index 0000000..d39f6e0
 --- /dev/null
 +++ b/packages/catalog/src/compat/cgs-style.ts
 @@ -0,0 +1,28 @@
@@ -96,7 +51,7 @@ index 0000000000..d39f6e0aa2
 +	"cgs-codex": { host: "openai-codex", axes: ["applyPatchToolType"] },
 +};
 diff --git a/packages/catalog/src/compat/resolve.ts b/packages/catalog/src/compat/resolve.ts
-index cbdd48ae7c..7dd29f3967 100644
+index cbdd48a..7dd29f3 100644
 --- a/packages/catalog/src/compat/resolve.ts
 +++ b/packages/catalog/src/compat/resolve.ts
 @@ -43,6 +43,7 @@ import {
@@ -151,9 +106,25 @@ index cbdd48ae7c..7dd29f3967 100644
  	let compat: CompatOf<Api>;
  	if (specUsesApi(spec, "openrouter")) {
  		const chat = resolveOpenAICompletionsPolicy(spec, facts, axes);
+diff --git a/packages/catalog/src/types.ts b/packages/catalog/src/types.ts
+index 9ba9465..748d53f 100644
+--- a/packages/catalog/src/types.ts
++++ b/packages/catalog/src/types.ts
+@@ -1623,6 +1623,11 @@ export interface AntigravityModelWireProfile {
+ // Model interface for the unified model system
+ export interface Model<TApi extends Api = Api> {
+ 	id: string;
++	capabilities?: {
++		instant?: boolean;
++		auto_compact?: { idle_seconds: number; tool_use_threshold: number };
++		auto_compact_threshold?: number;
++	};
+ 	/** Role-specific runner capability; omitted for ordinary chat models. */
+ 	kind?: ModelKind;
+ 	/**
 diff --git a/packages/catalog/test/cgs-style.test.ts b/packages/catalog/test/cgs-style.test.ts
 new file mode 100644
-index 0000000000..46184fd5f8
+index 0000000..46184fd
 --- /dev/null
 +++ b/packages/catalog/test/cgs-style.test.ts
 @@ -0,0 +1,48 @@
@@ -205,3 +176,36 @@ index 0000000000..46184fd5f8
 +		expect(deepseek.compat).not.toHaveProperty("requiresSkipThoughtSignatureOnFirstFunctionCall", true);
 +	});
 +});
+diff --git a/packages/catalog/test/codex-client-version-xdg.test.ts b/packages/catalog/test/codex-client-version-xdg.test.ts
+index deb7c6b..aca5011 100644
+--- a/packages/catalog/test/codex-client-version-xdg.test.ts
++++ b/packages/catalog/test/codex-client-version-xdg.test.ts
+@@ -49,7 +49,7 @@ describe("Codex client version cache", () => {
+ 		configDir = `.omp-codex-version-${crypto.randomUUID()}`;
+ 		defaultAgentDir = path.join(os.homedir(), configDir, "agent");
+ 		const xdgCache = path.join(tempRoot, "cache");
+-		await fs.mkdir(path.join(xdgCache, "omp"), { recursive: true });
++		await fs.mkdir(path.join(xdgCache, "cgs"), { recursive: true });
+ 		process.env.PI_CONFIG_DIR = configDir;
+ 		delete process.env.PI_CODING_AGENT_DIR;
+ 		delete process.env.PI_AI_CODEX_CLIENT_VERSION;
+@@ -77,7 +77,7 @@ describe("Codex client version cache", () => {
+ 	});
+ 
+ 	it.skipIf(!xdgPlatform)("reads the recorded version from $XDG_CACHE_HOME/omp without refetching", async () => {
+-		const recordPath = path.join(process.env.XDG_CACHE_HOME!, "omp", "codex-client-version.json");
++		const recordPath = path.join(process.env.XDG_CACHE_HOME!, "cgs", "codex-client-version.json");
+ 		await Bun.write(recordPath, JSON.stringify({ version: "99.0.0", checkedAt: Date.now() }));
+ 		const fetch = stubFetch("1.0.0");
+ 		try {
+@@ -89,7 +89,7 @@ describe("Codex client version cache", () => {
+ 	});
+ 
+ 	it.skipIf(!xdgPlatform)("refreshes a stale record into $XDG_CACHE_HOME/omp, not the agent dir", async () => {
+-		const recordPath = path.join(process.env.XDG_CACHE_HOME!, "omp", "codex-client-version.json");
++		const recordPath = path.join(process.env.XDG_CACHE_HOME!, "cgs", "codex-client-version.json");
+ 		const fetch = stubFetch("98.1.2");
+ 		try {
+ 			expect(getCodexClientVersion()).toBe(CODEX_CLIENT_VERSION);
+-- 
+2.47.3

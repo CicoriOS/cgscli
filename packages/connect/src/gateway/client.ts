@@ -1,6 +1,7 @@
 // Shared HTTP-in-WS multiplexed client with fixed connection_id, anti-blocking entry rotation,
 // 15s ping/pong keepalive, resumable replay cursors, and explicit-only CANCEL (ADR 0064).
 import { randomUUID } from "node:crypto";
+import { inferenceStore, permits, type Permit } from "../providers/inference.ts";
 import { TokenRevokedError, type TokenManager } from "../account.ts";
 import { loadRanges, preferIps, probeIp, type CloudflarePreset } from "../router/cloudflare.ts";
 import type { SocketInit } from "../router/index.ts";
@@ -75,6 +76,7 @@ export interface GatewayStatus {
 }
 
 export interface GatewayRequestSpec {
+  permit?: Permit;
   requestId?: string;
   method: string;
   path: string;
@@ -112,6 +114,7 @@ export interface GatewayMuxOptions {
   log?: (msg: string) => void;
 }
 interface TrackedRequest {
+  permit?: Permit;
   requestId: string;
   method: string;
   path: string;
@@ -264,6 +267,7 @@ export class GatewayMuxClient {
       this.#lastAccessToken = spec.accessToken;
     }
     const req: TrackedRequest = {
+      permit: spec.permit,
       requestId,
       method: spec.method.toUpperCase(),
       path: spec.path,
@@ -345,6 +349,7 @@ export class GatewayMuxClient {
       const handle = this.submit(
         {
           method: req.method,
+          permit: permits.get(req),
           path: `${u.pathname}${u.search}`,
           headers,
           body,
@@ -999,9 +1004,7 @@ export class GatewayMuxClient {
         const end = Math.min(chunkSize, req.body.byteLength);
         const slice = req.body.subarray(0, end);
         const eof = end >= req.body.byteLength;
-        const ok = this.#sendRaw(
-          socket,
-          encodeEnvelope(
+        const packet = encodeEnvelope(
             {
               type: "req_head",
               request_id: req.requestId,
@@ -1011,8 +1014,22 @@ export class GatewayMuxClient {
               eof,
             },
             slice,
-          ),
-        );
+          );
+        let ok = false;
+        if (req.permit) {
+          try {
+            const blocked = inferenceStore(this.#dataDir).send(req.permit, () => ok = this.#sendRaw(socket, packet));
+            if (blocked) {
+              this.#finish(req);
+              req.sink.onHead(blocked.status, Array.from(blocked.headers.entries()));
+              void blocked.arrayBuffer().then(body => req.sink.onBody(new Uint8Array(body), true));
+              continue;
+            }
+          } catch (error) {
+            this.#finishWithError(req, error instanceof Error ? error : new Error(String(error)));
+            continue;
+          }
+        } else ok = this.#sendRaw(socket, packet);
         if (!ok) {
           this.#uploadRing.unshift(id);
           return;

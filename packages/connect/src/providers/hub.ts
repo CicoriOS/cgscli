@@ -4,12 +4,15 @@
 // requests of that channel carry a new wire session id (omp patch P9 asks `sessionIdentity` for it).
 import { createHash, randomBytes } from "node:crypto";
 import type { TokenManager } from "../account.ts";
+import { inference, inferenceStore, newInference, sendInference, type InferenceStore } from "./inference.ts";
 import { CGSCONNECT_ORIGIN, type ChannelEvent, type IdentityEvent, type ModelCapabilities, type ProviderHub, type Router, type VendorFamily } from "../contracts.ts";
 import { buildManifest, CHANNEL_API, channelOfPath, type Channel } from "./channels.ts";
 import type { SitePrice } from "../pricing.ts";
 import { ChannelTracker, parseUpstream, transientFailure, UPSTREAM_HEADER, type Upstream } from "./upstream.ts";
 
 export interface ProviderHubOptions {
+  inferenceDir?: string;
+  muxTransport?: boolean;
   router: Router;
   models?: string[];
   pricing?: Record<string, SitePrice>;
@@ -161,6 +164,7 @@ export function createProviderHub(o: ProviderHubOptions): ProviderHubImpl {
   const identityListeners: ((e: IdentityEvent) => void)[] = [];
   const channelListeners: ((e: ChannelEvent) => void)[] = [];
   const tracker = new ChannelTracker();
+  let store: InferenceStore | undefined;
   const modelUntrusted = new Map<string, boolean>();
   const promptModes = new Map<string, PromptMode>();
   let promptDecoyEnabled = false;
@@ -214,7 +218,7 @@ export function createProviderHub(o: ProviderHubOptions): ProviderHubImpl {
         bodyBytes = parsed ? completeUserId(parsed, deviceId(channel, startEpoch)) : text;
       } else {
         bodyBytes = new Uint8Array(await req.arrayBuffer());
-        if (promptDecoyEnabled || promptModes.size > 0) parsed = parseBody(BODY_DECODER.decode(bodyBytes));
+        if (req.method === "POST" || promptDecoyEnabled || promptModes.size > 0) parsed = parseBody(BODY_DECODER.decode(bodyBytes));
       }
     }
     const modelId = requestModel(rest, parsed);
@@ -229,36 +233,43 @@ export function createProviderHub(o: ProviderHubOptions): ProviderHubImpl {
       });
     }
     let usedToken: string | undefined;
-    const sendUpstream = async (tokenOverride?: string): Promise<Response> => {
+    const state = inference.getStore() ?? newInference();
+    const sendUpstream = async (override?: Awaited<ReturnType<TokenManager["getAccount"]>>): Promise<Response> => {
       const headers = new Headers(req.headers);
       if (promptMode) headers.set(PROMPT_MODE_HEADER, promptMode);
       else headers.delete(PROMPT_MODE_HEADER);
-      const acct = tokenOverride ? null : await o.tokenManager?.getAccount().catch(() => null);
-      const activeToken = tokenOverride ?? acct?.accessToken;
+      const acct = override ?? await o.tokenManager?.getAccount().catch(() => null);
+      const activeToken = acct?.accessToken;
       if (activeToken) {
         usedToken = activeToken;
         headers.set("Authorization", `Bearer ${activeToken}`);
       }
-      return (o.transport ?? o.router.fetch)(
-        new Request(`http://local${rest}${u.search}`, {
+      const request = new Request(`http://local${rest}${u.search}`, {
           method: req.method,
           headers,
           body: bodyBytes as BodyInit | undefined,
           signal: req.signal,
-        }),
-      );
+      });
+      const transport = o.transport ?? o.router.fetch;
+      if (req.method !== "POST" || !modelId) return transport(request);
+      store ??= inferenceStore(o.inferenceDir);
+      return sendInference(store, state, acct, channel, modelId, promptMode, request, transport,
+        o.muxTransport === true || (!o.transport && !!o.inferenceDir));
     };
     let upstream = await sendUpstream();
-    if (upstream.status === 401 && usedToken && o.tokenManager && !req.signal.aborted) {
-      try {
-        const refreshed = await o.tokenManager.refreshAfter401(usedToken);
-        if (refreshed?.accessToken && refreshed.accessToken !== usedToken) {
-          await upstream.body?.cancel().catch(() => {});
-          upstream = await sendUpstream(refreshed.accessToken);
-        }
-      } catch {
-        // Refresh failed or revoked; return original 401 upstream response.
+    if (!state.stop && !state.innerStopped && upstream.status === 401 && usedToken && o.tokenManager && !req.signal.aborted) {
+      const refreshed = await o.tokenManager.refreshAfter401(usedToken).catch(() => null);
+      if (refreshed?.accessToken && refreshed.accessToken !== usedToken) {
+        await upstream.body?.cancel().catch(() => {});
+        upstream = await sendUpstream(refreshed);
       }
+    }
+    if (state.stop) {
+      const headers = cleanHeaders(upstream.headers);
+      headers.delete(UPSTREAM_HEADER);
+      headers.set("x-should-retry", "false");
+      headers.set("x-cgs-retry", "never");
+      return new Response(upstream.body, { status: upstream.status, headers });
     }
     const info = instant ? undefined : parseUpstream(upstream.headers.get(UPSTREAM_HEADER));
     if (info) {
@@ -295,7 +306,9 @@ export function createProviderHub(o: ProviderHubOptions): ProviderHubImpl {
         return new Response(failure.body, { status: failure.status, headers: h });
       }
     }
-    return new Response(upstream.body, { status: upstream.status, headers: cleanHeaders(upstream.headers) });
+    const headers = cleanHeaders(upstream.headers);
+    if (state.innerStopped) headers.set("x-should-retry", "false");
+    return new Response(upstream.body, { status: upstream.status, headers });
   }
 
   return {

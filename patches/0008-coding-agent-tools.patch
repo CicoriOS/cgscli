@@ -1,0 +1,2862 @@
+From 8d030f926242ff406aa72de62247c1da772256be Mon Sep 17 00:00:00 2001
+From: Creeper23456 <Creeper23456@outlook.com>
+Date: Sun, 13 Dec 2026 23:59:07 +0800
+Subject: [PATCH 08/13] coding-agent-tools
+
+Reason: Expose scoped tools, approval hooks, execution environments and registered search credentials.
+Upstream: not submitted; distribution integration (P14, P13, P17, P18, P20, P21, P22, P24, P27, P29, P30, P31).
+Remove-when: extension APIs support scoped execution, approvals and native search routing.
+---
+ .../src/cleanse/prompts/discovery.md          |   2 +-
+ packages/coding-agent/src/disasm/client.ts    |   6 +-
+ .../coding-agent/src/eval/executor-base.ts    |   4 +
+ .../src/eval/js/context-manager.ts            |   3 +
+ .../coding-agent/src/eval/js/worker-core.ts   |  13 +
+ .../src/eval/js/worker-protocol.ts            |   2 +
+ packages/coding-agent/src/eval/py/runner.py   |  10 +
+ .../coding-agent/src/eval/shell-bridge.ts     |   6 +-
+ .../coding-agent/src/eval/startup-warning.ts  |   2 +-
+ .../coding-agent/src/eval/workpool-bridge.ts  |   2 +
+ .../src/extensibility/cgs-agent-tools-host.ts | 357 ++++++++++++++++++
+ .../src/extensibility/cgs-safeguard-hooks.ts  |  71 ++++
+ .../src/extensibility/extensions/runner.ts    |  47 ++-
+ .../src/extensibility/extensions/types.ts     |  47 ++-
+ .../src/extensibility/extensions/wrapper.ts   |   1 +
+ .../src/extensibility/plugins/manager.ts      |   2 +-
+ .../src/extensibility/settings.ts             |   2 +-
+ .../src/prompts/system/title-card.md          |   3 +
+ .../src/prompts/system/title-fork.md          |   3 +
+ .../system/title-marker-instruction.md        |   3 +
+ .../src/prompts/system/title-system.md        |   3 +
+ .../coding-agent/src/prompts/tools/dsm.md     |   4 +-
+ .../src/prompts/tools/isolation-error.md      |   6 +-
+ packages/coding-agent/src/tools/approval.ts   |   7 +-
+ packages/coding-agent/src/tools/bash.ts       |   4 +-
+ .../src/tools/browser/registry.ts             |   4 +-
+ .../src/tools/browser/relay/bridge.ts         |   2 +-
+ .../src/tools/browser/relay/probe.ts          |   2 +-
+ .../src/tools/browser/settings.ts             |   2 +-
+ .../src/tools/browser/shared-daemon.ts        |   4 +-
+ packages/coding-agent/src/tools/eval.ts       |  20 +-
+ packages/coding-agent/src/tools/index.ts      |   3 +
+ packages/coding-agent/src/tools/settings.ts   |  37 +-
+ packages/coding-agent/src/web/search/index.ts |  21 +-
+ .../src/web/search/provider-types.ts          |   2 +-
+ .../src/web/search/providers/base.ts          |  16 +-
+ .../src/web/search/providers/gemini.ts        | 142 +++----
+ .../test/cgs-approval-modes.test.ts           |  55 +++
+ .../test/cgs-safeguard-hooks.test.ts          | 161 ++++++++
+ .../test/eval-prelude-guides.test.ts          |   2 +-
+ .../coding-agent/test/eval-preludes.test.ts   |   2 +-
+ .../test/eval/browser-prelude-facade.test.ts  |   2 +-
+ .../test/eval/dsm-prelude.test.ts             |   2 +-
+ .../test/eval/prelude-runtime.test.ts         |   2 +-
+ .../test/eval/startup-warning.test.ts         |  18 +-
+ .../cgs-agent-tools-host.test.ts              | 204 ++++++++++
+ .../test/fixtures/fake-language-server.ts     |   4 +-
+ .../issue-5764-registertool-loadmode.test.ts  |  21 ++
+ .../test/sdk-tool-activation.test.ts          |  30 +-
+ .../test/task/prompt-cache.test.ts            |  10 +-
+ .../test/tools/approval-mode.test.ts          |   5 +-
+ .../coding-agent/test/tools/approval.test.ts  |   4 +-
+ .../test/tools/browser-open-download.test.ts  |   4 +-
+ .../test/tools/browser-relay-bridge.test.ts   |   2 +-
+ .../tools/browser-screenshot-plus.test.ts     |   4 +-
+ .../coding-agent/test/tools/computer.test.ts  |   6 +-
+ .../tools/context-tools-registration.test.ts  |   4 +-
+ .../test/tools/web-search-gemini.test.ts      | 192 +++++++++-
+ 58 files changed, 1411 insertions(+), 188 deletions(-)
+ create mode 100644 packages/coding-agent/src/extensibility/cgs-agent-tools-host.ts
+ create mode 100644 packages/coding-agent/src/extensibility/cgs-safeguard-hooks.ts
+ create mode 100644 packages/coding-agent/test/cgs-approval-modes.test.ts
+ create mode 100644 packages/coding-agent/test/cgs-safeguard-hooks.test.ts
+ create mode 100644 packages/coding-agent/test/extensibility/cgs-agent-tools-host.test.ts
+
+diff --git a/packages/coding-agent/src/cleanse/prompts/discovery.md b/packages/coding-agent/src/cleanse/prompts/discovery.md
+index b3d8f28..8440d77 100644
+--- a/packages/coding-agent/src/cleanse/prompts/discovery.md
++++ b/packages/coding-agent/src/cleanse/prompts/discovery.md
+@@ -6,7 +6,7 @@
+ 
+ # Checker Discovery
+ 
+-User requested `omp cleanse` detect and repair: **{{request}}**
++User requested `cgs cleanse` detect and repair: **{{request}}**
+ 
+ Identify project command(s) surfacing exactly these diagnostics for orchestrator execution, output parsing, and repair-agent dispatch.
+ 
+diff --git a/packages/coding-agent/src/disasm/client.ts b/packages/coding-agent/src/disasm/client.ts
+index 6483fb8..270979e 100644
+--- a/packages/coding-agent/src/disasm/client.ts
++++ b/packages/coding-agent/src/disasm/client.ts
+@@ -117,7 +117,7 @@ class HostConnection {
+ 	}
+ 
+ 	#goneError(): HostGoneError {
+-		return new HostGoneError(`${unitLabel(this.#key)} ${this.#key} closed; see \`omp ps logs ${this.#unitId}\``);
++		return new HostGoneError(`${unitLabel(this.#key)} ${this.#key} closed; see \`cgs ps logs ${this.#unitId}\``);
+ 	}
+ 
+ 	#onLine(line: string): void {
+@@ -348,7 +348,7 @@ async function openDatabase(
+ 		const db = await attachOpen();
+ 		if (db) return db;
+ 	}
+-	throw new ToolError(`${unitLabel(key)} ${key} exited right after starting; see \`omp ps\``);
++	throw new ToolError(`${unitLabel(key)} ${key} exited right after starting; see \`cgs ps\``);
+ }
+ 
+ /** Options for {@link acquireDatabase}. */
+@@ -402,7 +402,7 @@ export async function acquireDatabase(
+ 		const unit = await openingUnit(key);
+ 		const age = unit ? ` for ${Math.round((Date.now() - unit.startedAt) / 60_000)}m` : "";
+ 		const where = unit ? ` in unit \`${unit.id}\`` : "";
+-		const stop = unit ? `, or stop it with \`omp ps stop ${unit.id}\`` : "";
++		const stop = unit ? `, or stop it with \`cgs ps stop ${unit.id}\`` : "";
+ 		throw new ToolError(
+ 			`${label} is still analyzing ${databaseRef(loc)} (opening${age}); the analysis continues${where}. Retry later${stop}`,
+ 		);
+diff --git a/packages/coding-agent/src/eval/executor-base.ts b/packages/coding-agent/src/eval/executor-base.ts
+index ca3a173..afa87c8 100644
+--- a/packages/coding-agent/src/eval/executor-base.ts
++++ b/packages/coding-agent/src/eval/executor-base.ts
+@@ -12,6 +12,7 @@ import {
+ import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP, isEvalTimeoutControlEvent } from "./bridge-timeout";
+ import type { JsStatusEvent } from "./js/shared/types";
+ import { registerPyToolBridge } from "./py/tool-bridge";
++import { CGS_SLOT_ENV_NAMES, readCgsExecutionSlotEnv, readCgsExecutionSlotPatch } from "../extensibility/cgs-safeguard-hooks";
+ import { getActiveEvalShadowCell } from "./speculation/runtime-context";
+ import type { EvalDisplayOutput } from "./types";
+ 
+@@ -353,6 +354,7 @@ export const MANAGED_KERNEL_ENV_KEYS = [
+ 	"PI_TOOL_BRIDGE_TOKEN",
+ 	"PI_TOOL_BRIDGE_SESSION",
+ 	"PI_EVAL_LOCAL_ROOTS",
++	...CGS_SLOT_ENV_NAMES,
+ ] as const;
+ 
+ interface ManagedKernelEnvOptions {
+@@ -386,6 +388,7 @@ export function buildManagedKernelEnvPatch(
+ 			patch.PI_TOOL_BRIDGE_SESSION = options.bridgeSessionId ?? "";
+ 		}
+ 		if (localRoots) patch.PI_EVAL_LOCAL_ROOTS = JSON.stringify(localRoots);
++		Object.assign(patch, readCgsExecutionSlotEnv());
+ 		return patch;
+ 	}
+ 	return {
+@@ -395,6 +398,7 @@ export function buildManagedKernelEnvPatch(
+ 		PI_TOOL_BRIDGE_TOKEN: options.bridge?.token ?? null,
+ 		PI_TOOL_BRIDGE_SESSION: options.bridge && options.bridgeSessionId ? options.bridgeSessionId : null,
+ 		PI_EVAL_LOCAL_ROOTS: localRoots && Object.keys(localRoots).length > 0 ? JSON.stringify(localRoots) : null,
++		...readCgsExecutionSlotPatch(),
+ 	};
+ }
+ 
+diff --git a/packages/coding-agent/src/eval/js/context-manager.ts b/packages/coding-agent/src/eval/js/context-manager.ts
+index 34cb5d0..04dbc1a 100644
+--- a/packages/coding-agent/src/eval/js/context-manager.ts
++++ b/packages/coding-agent/src/eval/js/context-manager.ts
+@@ -23,6 +23,7 @@ import { ToolAbortError } from "../../tools/tool-errors";
+ import { ToolError } from "../../tools/tool-errors";
+ import { safeSend as safeSendIpc } from "../../utils/ipc";
+ import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP } from "../bridge-timeout";
++import { readCgsExecutionSlotPatch } from "../../extensibility/cgs-safeguard-hooks";
+ import { getEnabledEvalPreludes } from "../preludes";
+ import {
+ 	abortReasonError,
+@@ -598,6 +599,7 @@ async function runOnce(
+ 	try {
+ 		if (options.packageRoot !== undefined) session.packageRoot = options.packageRoot;
+ 		if (options.packageEnvironment !== undefined) session.packageEnvironment = options.packageEnvironment;
++		const envPatch = readCgsExecutionSlotPatch();
+ 		const snapshot = {
+ 			cwd: options.cwd,
+ 			sessionId: options.sessionId,
+@@ -605,6 +607,7 @@ async function runOnce(
+ 			preludes: javascriptPreludeSources(options.session),
+ 			packageRoot: session.packageRoot,
+ 			packageEnvironment: session.packageEnvironment,
++			...(Object.keys(envPatch).length > 0 ? { env: envPatch } : {}),
+ 		};
+ 		if (options.expectedRevision !== undefined && options.expectedDigest !== undefined) {
+ 			const id = `shadow-run-${Snowflake.next()}`;
+diff --git a/packages/coding-agent/src/eval/js/worker-core.ts b/packages/coding-agent/src/eval/js/worker-core.ts
+index b37646c..797a0ba 100644
+--- a/packages/coding-agent/src/eval/js/worker-core.ts
++++ b/packages/coding-agent/src/eval/js/worker-core.ts
+@@ -1,4 +1,5 @@
+ import { ToolError } from "../../tools/tool-errors";
++import { isCgsSlotEnvName } from "../../extensibility/cgs-safeguard-hooks";
+ import { isRecord } from "@oh-my-pi/pi-utils";
+ import { JsRuntime, type RuntimeCallIdentity, type RuntimeHooks, shadowSnapshotDigest } from "./shared/runtime";
+ import type {
+@@ -395,6 +396,13 @@ export class WorkerCore {
+ 			const runtime = this.#ensureRuntime(snapshot, runId);
+ 			runtime.setCwd(snapshot.cwd);
+ 			runtime.syncPreludes(snapshot.preludes ?? []);
++			if (snapshot.env) {
++				for (const [key, val] of Object.entries(snapshot.env)) {
++					if (!isCgsSlotEnvName(key)) continue;
++					if (typeof val === "string") process.env[key] = val;
++					else if (val === null) delete process.env[key];
++				}
++			}
+ 			const value = await runtime.run(code, filename, hooks, {
+ 				runId,
+ 				cwd: snapshot.cwd,
+@@ -412,6 +420,11 @@ export class WorkerCore {
+ 			await Bun.sleep(0);
+ 			result = foldFloatingRejections(active, result, hooks);
+ 		} finally {
++			if (snapshot.env && this.#runs.size === 1) {
++				for (const key of Object.keys(snapshot.env)) {
++					if (isCgsSlotEnvName(key)) delete process.env[key];
++				}
++			}
+ 			this.#runs.delete(runId);
+ 			this.#rememberCellFile(filename);
+ 			this.#transport.send(result);
+diff --git a/packages/coding-agent/src/eval/js/worker-protocol.ts b/packages/coding-agent/src/eval/js/worker-protocol.ts
+index b232a7c..1e31c5f 100644
+--- a/packages/coding-agent/src/eval/js/worker-protocol.ts
++++ b/packages/coding-agent/src/eval/js/worker-protocol.ts
+@@ -22,6 +22,8 @@ export interface SessionSnapshot {
+ 	packageRoot?: string;
+ 	/** Model-visible description of the selected package environment. */
+ 	packageEnvironment?: string;
++	/** Per-execution CGS slot secret env overlay (`null` clears a removed slot). */
++	env?: Record<string, string | null>;
+ }
+ 
+ export interface RunErrorPayload {
+diff --git a/packages/coding-agent/src/eval/py/runner.py b/packages/coding-agent/src/eval/py/runner.py
+index 1d4540a..c13ac47 100644
+--- a/packages/coding-agent/src/eval/py/runner.py
++++ b/packages/coding-agent/src/eval/py/runner.py
+@@ -2777,6 +2777,16 @@ _MANAGED_ENV_KEYS = (
+     "PI_TOOL_BRIDGE_TOKEN",
+     "PI_TOOL_BRIDGE_SESSION",
+     "PI_EVAL_LOCAL_ROOTS",
++    "CGS_SLOT_1",
++    "CGS_SLOT_2",
++    "CGS_SLOT_3",
++    "CGS_SLOT_4",
++    "CGS_SLOT_5",
++    "CGS_SLOT_6",
++    "CGS_SLOT_7",
++    "CGS_SLOT_8",
++    "CGS_SLOT_9",
++    "CGS_SLOT_10",
+ )
+ 
+ 
+diff --git a/packages/coding-agent/src/eval/shell-bridge.ts b/packages/coding-agent/src/eval/shell-bridge.ts
+index 2eda8b7..b2f0e4e 100644
+--- a/packages/coding-agent/src/eval/shell-bridge.ts
++++ b/packages/coding-agent/src/eval/shell-bridge.ts
+@@ -23,6 +23,7 @@ import { ovnfsCommand } from "../task/settings";
+ import type { ToolSession } from "../tools";
+ import { owningSessionId } from "../tools/session-id";
+ import { resolveToCwd } from "../tools/path-utils";
++import { readCgsExecutionSlotEnv } from "../extensibility/cgs-safeguard-hooks";
+ import { sessionShellSpeech } from "../tts/shell-speech";
+ import type { JsStatusEvent } from "./js/shared/types";
+ 
+@@ -95,7 +96,10 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
+ 				};
+ 	const result = await executeBash(command, {
+ 		cwd: cwd ? resolveToCwd(cwd, session.cwd) : session.cwd,
+-		env: sessionShellEnv({ id: owningSessionId(session), file: session.getSessionFile() }),
++		env: {
++			...sessionShellEnv({ id: owningSessionId(session), file: session.getSessionFile() }),
++			...readCgsExecutionSlotEnv(),
++		},
+ 		// 0 disables the executor deadline: the cell's own deadline governs.
+ 		timeout: timeout === undefined ? 0 : timeout * 1000,
+ 		signal,
+diff --git a/packages/coding-agent/src/eval/startup-warning.ts b/packages/coding-agent/src/eval/startup-warning.ts
+index d70191e..d4a0af4 100644
+--- a/packages/coding-agent/src/eval/startup-warning.ts
++++ b/packages/coding-agent/src/eval/startup-warning.ts
+@@ -4,7 +4,7 @@ import type { Settings } from "../config/settings";
+ import { checkPythonKernelAvailability } from "./py/kernel";
+ import { cfgEvalJs, cfgEvalPy, cfgPythonInterpreter } from "./settings";
+ 
+-const PYTHON_FIX_HINT = "Install Python 3.8+ or set python.interpreter, then verify with `omp setup python --check`.";
++const PYTHON_FIX_HINT = "Install Python 3.8+ or set python.interpreter, then verify with `cgs setup python --check`.";
+ 
+ /**
+  * Warning for an enabled Python eval backend with no working interpreter.
+diff --git a/packages/coding-agent/src/eval/workpool-bridge.ts b/packages/coding-agent/src/eval/workpool-bridge.ts
+index 39e23e6..242bb23 100644
+--- a/packages/coding-agent/src/eval/workpool-bridge.ts
++++ b/packages/coding-agent/src/eval/workpool-bridge.ts
+@@ -1,5 +1,6 @@
+ import { isRecord } from "@oh-my-pi/pi-utils";
+ import { MAIN_AGENT_ID } from "../registry/agent-registry";
++import { INSTANT_SUBAGENT_DISABLED, isInstantModel } from "../task/cgs-instant-policy";
+ import { createEvalCustomTools, describeEvalTools } from "../task/eval-tools";
+ import {
+ 	invalidModelSelectorReason,
+@@ -65,6 +66,7 @@ function getPool(options: EvalWorkpoolBridgeOptions, name: string) {
+ 
+ /** Create or operate a process-local pool of keep-alive subagents. */
+ export async function runEvalWorkpool(args: unknown, options: EvalWorkpoolBridgeOptions): Promise<EvalWorkpoolResult> {
++	if (isInstantModel(options.session.getActiveModel?.())) throw new ToolError(INSTANT_SUBAGENT_DISABLED);
+ 	const record = requireRecord(args);
+ 	const op = record.op;
+ 	if (typeof op !== "string") throw new ToolError("workpool() requires an op");
+diff --git a/packages/coding-agent/src/extensibility/cgs-agent-tools-host.ts b/packages/coding-agent/src/extensibility/cgs-agent-tools-host.ts
+new file mode 100644
+index 0000000..5be84be
+--- /dev/null
++++ b/packages/coding-agent/src/extensibility/cgs-agent-tools-host.ts
+@@ -0,0 +1,357 @@
++/**
++ * Narrow host surface for the bundled CGS extension's Claude tool discovery.
++ *
++ * The extension is staged outside the omp package and cannot import runtime
++ * sources. Its extension context carries a host bound to the runner. The host only
++ * exposes what subagent management needs: role model configuration (through the
++ * Agent Hub's exact resolver/setter), per-spawn approval data (through the same
++ * task `model` policy), and the model each registered subagent actually used.
++ */
++import type { Api, Model } from "@oh-my-pi/pi-ai";
++import {
++	formatModelStringWithRouting,
++	getModelMatchPreferences,
++	resolveAgentModelPatterns,
++	resolveModelOverride,
++} from "../config/model-resolver";
++import type { ModelRegistry } from "../config/model-registry";
++import type { Settings } from "../config/settings";
++import { AgentRegistry } from "../registry/agent-registry";
++import type { AgentSessionHandle } from "../session/agent-session-handle";
++import { writeAgentModelOverride, type AgentModelWriteScope } from "../task/agent-model-settings";
++import { INSTANT_SUBAGENT_DISABLED, INSTANT_SUBAGENT_MODEL_ERROR, isInstantModel, isInstantSubagentSelector } from "../task/cgs-instant-policy";
++import { discoverAgents } from "../task/discovery";
++import {
++	assertPerCallModelApproved,
++	getPerCallModelAdvertisement,
++	PerCallModelError,
++	type PerCallModelGrants,
++} from "../task/model-approval";
++import { cfgTaskAgentModelOverrides, cfgTaskDisabledAgents, perCallModelEnabled } from "../task/settings";
++import type { AgentDefinition } from "../task/types";
++
++type CgsRegistry = Pick<ModelRegistry, "getAvailable" | "getAll">;
++
++export interface CgsAgentRoleInfo {
++	name: string;
++	description: string;
++	source: AgentDefinition["source"];
++	disabled: boolean;
++	/** Selector currently configured for this session (override, else frontmatter), joined for display. */
++	configuredSelector: string | null;
++	/** Exact source of {@link configuredSelector}; never inferred from a whole-map layer. */
++	configuredSource: "task.agentModelOverrides" | "agent-frontmatter" | "inherited";
++	/** Agent frontmatter selectors, when any. */
++	agentSelectors: string[];
++	/** Selectors the next spawn would try, in order (Agent Hub's effective resolution). */
++	effectiveSelectors: string[];
++}
++
++export interface CgsAgentRunInfo {
++	id: string;
++	agent: string;
++	/** Registry status: running, idle, parked, or aborted. */
++	status: string;
++	/** running while the ref is actively running; completed for every settled/idle ref. */
++	phase: "running" | "completed";
++	/** Model the run actually used, from the live session or its transcript summary. */
++	model: string | null;
++	modelSource: "live" | "history" | "none";
++	modelIsFallback: boolean;
++	modelRole?: string;
++	parentId?: string;
++}
++
++export interface CgsAvailableModel {
++	selector: string;
++	provider: string;
++	id: string;
++	name: string;
++}
++
++export interface CgsPerSpawnSelectors {
++	roles: { role: string; selectors: string[] }[];
++	allowlist: string[];
++	/** Union of role selectors the configuration grants for a per-call task model. */
++	selectors: string[];
++	parentModelWithheld: boolean;
++}
++
++export interface CgsSpawnModelCheck {
++	approved: boolean;
++	selector: string;
++	model?: string;
++	reason?: string;
++}
++
++export interface CgsSetRoleModelInput {
++	agent: string;
++	selector?: string | null;
++	scope: AgentModelWriteScope;
++}
++
++export interface CgsSetRoleModelResult {
++	agent: string;
++	scope: AgentModelWriteScope;
++	selector: string | null;
++	configuredSource: "task.agentModelOverrides" | "agent-frontmatter" | "inherited";
++	effectiveSelectors: string[];
++}
++
++export interface CgsAgentToolsHost {
++	listRoles(): Promise<CgsAgentRoleInfo[]>;
++	listRuns(): CgsAgentRunInfo[];
++	listModels(): CgsAvailableModel[];
++	perSpawnSelectors(): CgsPerSpawnSelectors | null;
++	checkSpawnModel(agent: string, selector: string): Promise<CgsSpawnModelCheck>;
++	setRoleModel(input: CgsSetRoleModelInput): Promise<CgsSetRoleModelResult>;
++}
++
++export interface CgsAgentToolsHostOptions {
++	getSession?: () =>
++		| Pick<
++				AgentSessionHandle,
++				"instanceKey" | "effectiveExtensionRoots" | "isDesktopAutoManaged" | "getDesktopAutoLayout"
++		  >
++		| undefined;
++	getCwd: () => string;
++	settings?: Settings;
++	modelRegistry: CgsRegistry;
++	getModel: () => Model | undefined;
++	/** Test seam; production discovers the same roles the task tool sees. */
++	loadAgents?: () => Promise<AgentDefinition[]>;
++}
++
++function joinSelectors(value: string | string[] | undefined): string[] {
++	if (Array.isArray(value)) return value.map(entry => entry.trim()).filter(Boolean);
++	return typeof value === "string" && value.trim() ? [value.trim()] : [];
++}
++
++function currentModelPattern(model: Model | undefined): string | undefined {
++	return model ? formatModelStringWithRouting(model) : undefined;
++}
++
++function configuredSource(
++	hasOverride: boolean,
++	agentSelectors: readonly string[],
++): "task.agentModelOverrides" | "agent-frontmatter" | "inherited" {
++	if (hasOverride) return "task.agentModelOverrides";
++	return agentSelectors.length > 0 ? "agent-frontmatter" : "inherited";
++}
++
++/**
++ * Build a host for one session runner. Reads are live: settings, the model
++ * registry, and the agent registry are consulted on every call.
++ */
++export function createCgsAgentToolsHost(options: CgsAgentToolsHostOptions): CgsAgentToolsHost {
++	const { getSession, getCwd, settings, modelRegistry } = options;
++	const loadAgents =
++		options.loadAgents ??
++		(async () => (await discoverAgents(getCwd(), undefined, getSession?.()?.effectiveExtensionRoots)).agents);
++	const requireSettings = (): Settings => {
++		if (!settings) throw new Error("Settings are unavailable for this session.");
++		return settings;
++	};
++	const activeModelPattern = (): string | undefined => currentModelPattern(options.getModel());
++	const availableChatModels = (): Model<Api>[] => modelRegistry.getAvailable("chat").filter(model => !isInstantModel(model));
++
++	const effectiveSelectors = (agent: AgentDefinition, liveSettings: Settings): string[] => {
++		const managedLayout = getSession?.()?.getDesktopAutoLayout?.();
++		if (managedLayout) {
++			const entry = managedLayout.agents.find(candidate => candidate.name === agent.name) ?? managedLayout.orchestrator;
++			return [entry.thinking ? `${entry.model}:${entry.thinking}` : entry.model];
++		}
++		const overrides = cfgTaskAgentModelOverrides.get(liveSettings);
++		return resolveAgentModelPatterns({
++			settings: liveSettings,
++			settingsOverride: Object.hasOwn(overrides, agent.name) ? overrides[agent.name] : undefined,
++			agentModel: agent.model,
++			activeModelPattern: activeModelPattern(),
++			fallbackModelPattern: liveSettings.getModelRole("default")?.trim() || undefined,
++		});
++	};
++
++	const findRole = async (name: string): Promise<AgentDefinition> => {
++		const agents = await loadAgents();
++		const agent = agents.find(candidate => candidate.name === name);
++		if (!agent) {
++			const known = agents.map(candidate => candidate.name).sort();
++			throw new Error(
++				known.length > 0
++					? `Unknown subagent role "${name}". Known roles: ${known.join(", ")}.`
++					: `Unknown subagent role "${name}"; no roles are available in this session.`,
++			);
++		}
++		return agent;
++	};
++
++	return {
++		async listRoles() {
++			const liveSettings = requireSettings();
++			const agents = [...(await loadAgents())].sort((a, b) => a.name.localeCompare(b.name));
++			const overrides = cfgTaskAgentModelOverrides.get(liveSettings);
++			const disabled = new Set(cfgTaskDisabledAgents.get(liveSettings));
++			return agents.map(agent => {
++				const hasOverride = Object.hasOwn(overrides, agent.name);
++				const overrideSelectors = joinSelectors(overrides[agent.name]);
++				const agentSelectors = joinSelectors(agent.model);
++				return {
++					name: agent.name,
++					description: agent.description,
++					source: agent.source,
++					disabled: disabled.has(agent.name),
++					configuredSelector:
++						overrideSelectors.length > 0
++							? overrideSelectors.join(",")
++							: agentSelectors.length > 0
++								? agentSelectors.join(",")
++								: null,
++					configuredSource: configuredSource(hasOverride, agentSelectors),
++					agentSelectors,
++					effectiveSelectors: effectiveSelectors(agent, liveSettings),
++				};
++			});
++		},
++		listRuns() {
++			const parentSessionKey = getSession?.()?.instanceKey;
++			if (!parentSessionKey) return [];
++			const refs = AgentRegistry.global()
++				.list()
++				.filter(ref => ref.kind === "sub" && ref.parentSessionKey === parentSessionKey);
++			refs.sort((a, b) => a.id.localeCompare(b.id));
++			return refs.map(ref => {
++				// `ref.session.model` is the session's configuration; only a model that actually
++				// served a request (`servingModel`) or a transcript summary is observed.
++				const serving = ref.session?.servingModel;
++				const liveModel = serving?.selector;
++				const model = liveModel ?? ref.history?.resolvedModel ?? null;
++				return {
++					id: ref.id,
++					agent: ref.history?.agent ?? ref.displayName,
++					status: ref.status,
++					phase: ref.status === "running" ? "running" : "completed",
++					model,
++					modelSource: liveModel ? "live" : ref.history?.resolvedModel ? "history" : "none",
++					modelIsFallback: serving ? serving.isFallback : (ref.history?.resolvedModelIsFallback ?? false),
++					modelRole: ref.history?.modelRole,
++					parentId: ref.parentId,
++				};
++			});
++		},
++		listModels() {
++			const seen = new Set<string>();
++			const models: CgsAvailableModel[] = [];
++			for (const model of availableChatModels()) {
++				const selector = formatModelStringWithRouting(model);
++				if (seen.has(selector)) continue;
++				seen.add(selector);
++				models.push({ selector, provider: model.provider, id: model.id, name: model.name });
++			}
++			return models;
++		},
++		perSpawnSelectors() {
++			if (getSession?.()?.isDesktopAutoManaged?.()) return null;
++			if (!settings || !perCallModelEnabled(settings, "task")) return null;
++			const advertisement = getPerCallModelAdvertisement(settings, options.getModel(), modelRegistry);
++			const roles = advertisement.roles.map(role => ({ role: role.role, selectors: [...role.patterns] }));
++			return {
++				roles,
++				allowlist: [...advertisement.allowlist],
++				selectors: [...new Set(roles.flatMap(role => role.selectors))],
++				parentModelWithheld: advertisement.parentModelWithheld,
++			};
++		},
++		async checkSpawnModel(agentName, selector) {
++			if (getSession?.()?.isDesktopAutoManaged?.()) {
++				return {
++					approved: false,
++					selector: selector.trim(),
++					reason: "Per-call model overrides are unavailable while a Desktop Auto managed layout is active.",
++				};
++			}
++			if (isInstantModel(options.getModel())) {
++				return { approved: false, selector: selector.trim(), reason: INSTANT_SUBAGENT_DISABLED };
++			}
++			const liveSettings = requireSettings();
++			const agent = await findRole(agentName.trim());
++			const normalized = selector.trim();
++			// structured-subagent pulls in the executor and SDK; keep it off the CLI startup path.
++			const { invalidModelSelectorReason } = await import("../task/structured-subagent");
++			const invalid = invalidModelSelectorReason(normalized, "The selector", {
++				settings: liveSettings,
++				invocationKind: "task",
++			});
++			if (invalid) return { approved: false, selector: normalized, reason: invalid };
++			const model = resolveModelOverride([normalized], { getAvailable: availableChatModels }, liveSettings, {
++				exactOnly: true,
++			}).model;
++			if (!model) {
++				return {
++					approved: false,
++					selector: normalized,
++					reason: `No available chat model matches "${normalized}". Use one exact provider/model-id selector, optionally followed by a supported :level.`,
++				};
++			}
++			const grants: PerCallModelGrants = {
++				settings: liveSettings,
++				agentName: agent.name,
++				agentModel: agent.model,
++				agentSource: agent.source,
++				parentModelPattern: activeModelPattern(),
++				matchPreferences: structuredClone(getModelMatchPreferences(liveSettings.grantAuthority())),
++			};
++			try {
++				assertPerCallModelApproved(model, grants, modelRegistry);
++			} catch (error) {
++				if (error instanceof PerCallModelError) {
++					return {
++						approved: false,
++						selector: normalized,
++						model: formatModelStringWithRouting(model),
++						reason: error.message,
++					};
++				}
++				throw error;
++			}
++			return { approved: true, selector: normalized, model: formatModelStringWithRouting(model) };
++		},
++		async setRoleModel(input) {
++			if (getSession?.()?.isDesktopAutoManaged?.()) {
++				throw new Error("Subagent roles cannot be edited while a Desktop Auto managed layout is active.");
++			}
++			if (isInstantModel(options.getModel())) throw new Error(INSTANT_SUBAGENT_DISABLED);
++			const liveSettings = requireSettings();
++			if (input.scope !== "session" && input.scope !== "default") {
++				throw new Error('`scope` must be "session" or "default".');
++			}
++			const agent = await findRole(input.agent.trim());
++			const selector = input.selector?.trim() || undefined;
++			if (selector !== undefined) {
++				if (isInstantSubagentSelector(selector)) throw new Error(INSTANT_SUBAGENT_MODEL_ERROR);
++				if (selector.startsWith("@") || /[*?[\]{}]/.test(selector) || /\s/.test(selector)) {
++					throw new Error(
++						`"${selector}" is not an exact model selector. Use one available provider/model-id, optionally followed by :level.`,
++					);
++				}
++				const resolved = resolveModelOverride([selector], { getAvailable: availableChatModels }, liveSettings, {
++					exactOnly: true,
++				}).model;
++				if (!resolved) {
++					throw new Error(
++						`"${selector}" is not an available exact chat model selector. Use one of this session's available provider/model-id values.`,
++					);
++				}
++			}
++			writeAgentModelOverride(liveSettings, agent.name, selector, input.scope);
++			const overrides = cfgTaskAgentModelOverrides.get(liveSettings);
++			const hasOverride = Object.hasOwn(overrides, agent.name);
++			return {
++				agent: agent.name,
++				scope: input.scope,
++				selector: selector ?? null,
++				configuredSource: configuredSource(hasOverride, joinSelectors(agent.model)),
++				effectiveSelectors: effectiveSelectors(agent, liveSettings),
++			};
++		},
++	};
++}
+diff --git a/packages/coding-agent/src/extensibility/cgs-safeguard-hooks.ts b/packages/coding-agent/src/extensibility/cgs-safeguard-hooks.ts
+new file mode 100644
+index 0000000..75f28e2
+--- /dev/null
++++ b/packages/coding-agent/src/extensibility/cgs-safeguard-hooks.ts
+@@ -0,0 +1,71 @@
++/** Private CGS safeguard hooks registered by the CGS extension (ADR 0059, patch P20). */
++
++export const CGS_EXECUTION_ENV_HOOK = Symbol.for("cgscli.executionEnv");
++export const CGS_TOOL_TIMEOUT_PAUSE_HOOK = Symbol.for("cgscli.withToolTimeoutPause");
++export const CGS_SAFEGUARD_LANGUAGE_KEY = Symbol.for("cgscli.safeguardLanguage");
++export const CGS_SLOT_ENV_NAMES = [
++	"CGS_SLOT_1",
++	"CGS_SLOT_2",
++	"CGS_SLOT_3",
++	"CGS_SLOT_4",
++	"CGS_SLOT_5",
++	"CGS_SLOT_6",
++	"CGS_SLOT_7",
++	"CGS_SLOT_8",
++	"CGS_SLOT_9",
++	"CGS_SLOT_10",
++] as const;
++
++const SLOT_ALLOWLIST: Record<string, true> = Object.fromEntries(CGS_SLOT_ENV_NAMES.map(name => [name, true]));
++
++/** Active CGS_SLOT_1..10 string entries provided by the extension; ignores non-slot keys (PATH, LD_PRELOAD, etc.). */
++export function readCgsExecutionSlotEnv(): Record<string, string> {
++	const hook = Reflect.get(globalThis, CGS_EXECUTION_ENV_HOOK);
++	if (typeof hook !== "function") return {};
++	let raw: unknown;
++	try {
++		raw = hook();
++	} catch {
++		return {};
++	}
++	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
++	const out: Record<string, string> = {};
++	for (const [key, value] of Object.entries(raw)) {
++		if (Object.hasOwn(SLOT_ALLOWLIST, key) && typeof value === "string") {
++			out[key] = value;
++		}
++	}
++	return out;
++}
++
++/**
++ * Full CGS_SLOT_1..10 patch (`string` for active slots, `null` for cleared slots) when the hook is registered;
++ * empty object when no CGS extension registered the hook (leaving stock omp environments untouched).
++ */
++export function readCgsExecutionSlotPatch(): Record<string, string | null> {
++	const hook = Reflect.get(globalThis, CGS_EXECUTION_ENV_HOOK);
++	if (typeof hook !== "function") return {};
++	const active = readCgsExecutionSlotEnv();
++	const patch: Record<string, string | null> = {};
++	for (const key of CGS_SLOT_ENV_NAMES) {
++		patch[key] = Object.hasOwn(active, key) ? active[key]! : null;
++	}
++	return patch;
++}
++
++export function isCgsSlotEnvName(key: string): boolean {
++	return Object.hasOwn(SLOT_ALLOWLIST, key);
++}
++
++export function readCgsSafeguardLanguage(): string | null {
++	const value = Reflect.get(globalThis, CGS_SAFEGUARD_LANGUAGE_KEY);
++	return typeof value === "string" && value.trim() ? value : null;
++}
++
++export function setCgsSafeguardLanguage(language: string | null): void {
++	if (language === null || language.trim().toLowerCase() === "english") {
++		Reflect.deleteProperty(globalThis, CGS_SAFEGUARD_LANGUAGE_KEY);
++		return;
++	}
++	Reflect.set(globalThis, CGS_SAFEGUARD_LANGUAGE_KEY, language.trim());
++}
+diff --git a/packages/coding-agent/src/extensibility/extensions/runner.ts b/packages/coding-agent/src/extensibility/extensions/runner.ts
+index 0e1c33a..1bef1ec 100644
+--- a/packages/coding-agent/src/extensibility/extensions/runner.ts
++++ b/packages/coding-agent/src/extensibility/extensions/runner.ts
+@@ -44,6 +44,7 @@ import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/age
+ import { MAIN_AGENT_ID } from "../../registry/agent-registry";
+ import type { SessionManager } from "../../session/session-manager";
+ import type { ApprovalRecordSink } from "../../session/tool-approval-records";
++import { resolveApprovalFromContext } from "../../tools/approval";
+ import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
+ import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
+ import { accumulateToolCallResult, buildAggregatedToolCallResult } from "../shared-events";
+@@ -53,6 +54,8 @@ import { trackUserWaits, type UserWaitTracker } from "./user-wait";
+ import { sanitizeDisplayLine } from "../inventory/display-text";
+ import type { TodoPhase } from "../../tools/details/todo";
+ import { extensionLinkClicksAvailable } from "./link-clicks";
++import { CGS_TOOL_TIMEOUT_PAUSE_HOOK } from "../cgs-safeguard-hooks";
++import { createCgsAgentToolsHost, type CgsAgentToolsHost, type CgsAgentToolsHostOptions } from "../cgs-agent-tools-host";
+ import {
+ 	notifyTranscriptPresentersChanged,
+ 	readTranscriptPresentation,
+@@ -230,6 +233,19 @@ interface HandlerTimeoutBudget {
+ 	resume(): void;
+ }
+ 
++const cgsToolTimeoutStorage = new AsyncLocalStorage<HandlerTimeoutBudget>();
++if (Reflect.get(globalThis, CGS_TOOL_TIMEOUT_PAUSE_HOOK) === undefined) {
++	Reflect.set(globalThis, CGS_TOOL_TIMEOUT_PAUSE_HOOK, async <T>(work: () => Promise<T>): Promise<T> => {
++		const budget = cgsToolTimeoutStorage.getStore();
++		budget?.pause();
++		try {
++			return await work();
++		} finally {
++			budget?.resume();
++		}
++	});
++}
++
+ function attachHandlerSignal(
+ 	dialogOptions: ExtensionUIDialogOptions | undefined,
+ 	handlerSignal: AbortSignal,
+@@ -413,7 +429,7 @@ async function raceHandlerWithTimeout<T>(
+ 	armTimer();
+ 	try {
+ 		if (signal?.aborted) return EXTENSION_HANDLER_ABORTED;
+-		const workPromise = Promise.resolve(work(handlerSignal, timeoutBudget));
++		const workPromise = Promise.resolve(cgsToolTimeoutStorage.run(timeoutBudget, () => work(handlerSignal, timeoutBudget)));
+ 		const result = await Promise.race([workPromise, interruptPromise]);
+ 		if (result === EXTENSION_HANDLER_TIMEOUT) {
+ 			await Promise.race([
+@@ -898,6 +914,8 @@ export class ExtensionRunner {
+ 		)) as AgentToolResult<TDetails>;
+ 	}
+ 
++	readonly #cgsAgentTools: CgsAgentToolsHost;
++
+ 	constructor(
+ 		private readonly extensions: Extension[],
+ 		private readonly runtime: ExtensionRuntime,
+@@ -913,11 +931,19 @@ export class ExtensionRunner {
+ 		private readonly agent: ExtensionAgentIdentity = TOP_LEVEL_AGENT,
+ 		/** Builds `ctx.annotations`; supplied by the host that wires the bundled `/annotate` command. */
+ 		createAnnotations?: ExtensionAnnotationsFactory,
++		getAgentSession?: CgsAgentToolsHostOptions["getSession"],
+ 	) {
+ 		this.#uiContext = noOpUIContext;
+ 		this.#getMemoryFn = getMemory;
+ 		this.#createAnnotations = createAnnotations;
+ 		this.#getAsyncJobSnapshotFn = getAsyncJobSnapshot ?? (() => null);
++		this.#cgsAgentTools = createCgsAgentToolsHost({
++			getSession: getAgentSession,
++			getCwd: () => this.cwd,
++			settings,
++			modelRegistry,
++			getModel: () => this.#getModel(),
++		});
+ 		this.runtime.getShortcutConflict = (shortcut, extensionPath) => this.getShortcutConflict(shortcut, extensionPath);
+ 	}
+ 
+@@ -1195,6 +1221,14 @@ export class ExtensionRunner {
+ 		return this.#uiContext;
+ 	}
+ 
++	/**
++	 * Replaces the UI extension dialogs use: a remote client attached to a terminal session takes it (and gives it back
++	 * on takeover). `hasUI` is unchanged: a UI exists either way.
++	 */
++	setUIContext(uiContext: ExtensionUIContext): void {
++		this.#uiContext = uiContext;
++	}
++
+ 	hasUI(): boolean {
+ 		return this.#uiContext !== noOpUIContext;
+ 	}
+@@ -1977,6 +2011,7 @@ export class ExtensionRunner {
+ 				return getModel();
+ 			},
+ 			models: createExtensionModelQuery(this.modelRegistry, this.settings, getModel),
++			cgsAgentTools: agent === this.agent ? this.#cgsAgentTools : undefined,
+ 			isIdle: () => this.#isIdleFn(),
+ 			abort: () => this.#abortFn(),
+ 			hasPendingMessages: () => this.#hasPendingMessagesFn(),
+@@ -2500,6 +2535,14 @@ export class ExtensionRunner {
+ 		agent?: ExtensionAgentIdentity,
+ 	): Promise<ToolCallEventResult | undefined> {
+ 		const ctx = this.createContext(undefined, undefined, agent);
++		const effectiveEvent: ToolCallEvent =
++			event.approvalMode !== undefined
++				? event
++				: {
++						...event,
++						approvalMode: resolveApprovalFromContext(this.settings ? { settings: this.settings } : undefined)
++							.approvalMode,
++					};
+ 		const timeoutMs = normalizeHandlerTimeout(
+ 			(this.settings ? cfgExtensionHandlersToolCallTimeoutMs.get(this.settings) : undefined) ??
+ 				extensionHandlerTimeoutMs,
+@@ -2514,7 +2557,7 @@ export class ExtensionRunner {
+ 			for (const handler of handlers) {
+ 				const handlerResult = (await this.#runHandlerWithTimeout(
+ 					handler,
+-					event,
++					effectiveEvent,
+ 					ctx,
+ 					ext,
+ 					timeoutMs,
+diff --git a/packages/coding-agent/src/extensibility/extensions/types.ts b/packages/coding-agent/src/extensibility/extensions/types.ts
+index 3d3d1a5..6a5be06 100644
+--- a/packages/coding-agent/src/extensibility/extensions/types.ts
++++ b/packages/coding-agent/src/extensibility/extensions/types.ts
+@@ -237,6 +237,10 @@ export interface ExtensionUIDialogOptions {
+ 	onTimeoutStart?: () => void;
+ 	/** Invoked when user input resets a UI-managed timeout countdown */
+ 	onTimeoutReset?: () => void;
++	/** Invoked when an active client focuses/interacts with the dialog and pauses auto-deny */
++	onTimeoutPause?: () => void;
++	/** Invoked when the client leaves/blurs and resumes auto-deny with a fresh timeout window */
++	onTimeoutResume?: (timeoutMs: number) => void;
+ 	/**
+ 	 * Form dialogs: invoked when `signal` closes the form before a submit (a message the user sent
+ 	 * instead), with the answers the user changed from the form's defaults and their option notes.
+@@ -847,6 +851,8 @@ export interface ExtensionContext {
+ 	model: Model | undefined;
+ 	/** Read-only model query facade: list / current / resolve / family. */
+ 	models: ExtensionModelQuery;
++	/** Session-scoped agent model settings and observed subagent models for the bundled CGS extension. */
++	cgsAgentTools?: import("../cgs-agent-tools-host").CgsAgentToolsHost;
+ 	/** Whether the agent is idle (not streaming) */
+ 	isIdle(): boolean;
+ 	/** Abort the current agent operation */
+@@ -1065,6 +1071,8 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
+ 	defaultInactive?: boolean;
+ 	/** How this tool is presented when enabled. See {@link ToolLoadMode}. Extension tools default to `"discoverable"`; set `"essential"` to stay top-level. */
+ 	loadMode?: ToolLoadMode;
++	/** Provider ids whose requests may declare this tool; omitted or empty means every provider. */
++	providerScope?: readonly string[];
+ 	/** If true, tool may stage deferred changes that require explicit resolve/discard. */
+ 	deferrable?: boolean;
+ 	/** Whether this tool can read `skill://` instruction content. */
+@@ -1590,6 +1598,8 @@ interface ToolEventIdentity {
+ 
+ interface ToolCallEventBase extends ToolEventIdentity {
+ 	type: "tool_call";
++	/** Effective approval mode for this call (`safeguard`, `write`, `always-ask`, `yolo`, ...). */
++	approvalMode?: ApprovalMode;
+ }
+ 
+ export interface BashToolCallEvent extends ToolCallEventBase {
+@@ -1723,6 +1733,38 @@ export function isToolCallEventType(toolName: string, event: ToolCallEvent): boo
+ 	return event.toolName === toolName;
+ }
+ 
++/**
++ * TUI-only: fired once the local terminal owns the session (keybindings and UI hooks ready).
++ * `attach` opens the remote control channel; the TUI owns the returned handle and closes it on takeover.
++ * `session()` is read on demand (e.g. for a remote hello). It is not re-emitted per frame; extensions
++ * refresh their own copy from existing session events.
++ */
++export interface TuiAttachEvent {
++	type: "tui_attach";
++	/**
++	 * Opens the remote channel. `send` receives one complete RPC frame (a JSON line) per call; the line
++	 * `{"type":"taken_over"}` is sent last when the local TUI takes the session back.
++	 */
++	attach(send: (line: string) => void): TuiAttachHandle;
++	/** Current session snapshot. */
++	session(): TuiSessionSnapshot;
++}
++
++/** Session facts the remote side shows on attach. */
++export interface TuiSessionSnapshot {
++	cwd: string;
++	sessionPath?: string;
++	title?: string;
++	/** Thinking level of the session, when one is set. */
++	level?: string;
++}
++
++/** The channel `TuiAttachEvent.attach` returns. */
++export interface TuiAttachHandle {
++	receive(frame: unknown): void;
++	close(): void;
++}
++
+ /** Union of all event types */
+ export type ExtensionEvent =
+ 	| ResourcesDiscoverEvent
+@@ -1766,7 +1808,8 @@ export type ExtensionEvent =
+ 	| ToolApprovalResolvedEvent
+ 	| PlanReviewRequestedEvent
+ 	| PlanReviewResolvedEvent
+-	| ModeChangedEvent;
++	| ModeChangedEvent
++	| TuiAttachEvent;
+ 
+ // ============================================================================
+ // Event Results
+@@ -1975,6 +2018,7 @@ export interface ExtensionAPI {
+ 		handler: ExtensionHandler<SessionBeforeShutdownEvent, SessionBeforeShutdownResult>,
+ 	): void;
+ 	on(event: "session_shutdown", handler: ExtensionHandler<SessionShutdownEvent>): void;
++	on(event: "tui_attach", handler: ExtensionHandler<TuiAttachEvent>): void;
+ 	on(event: "session_before_tree", handler: ExtensionHandler<SessionBeforeTreeEvent, SessionBeforeTreeResult>): void;
+ 	on(event: "session_tree", handler: ExtensionHandler<SessionTreeEvent>): void;
+ 	on(event: "context", handler: ExtensionHandler<ContextEvent, ContextEventResult>): void;
+@@ -2406,6 +2450,7 @@ export interface ProviderConfig extends Pick<
+ 
+ /** Configuration for a model within a provider. */
+ export interface ProviderModelConfig {
++	capabilities?: Model["capabilities"];
+ 	/** Model ID (e.g., "claude-sonnet-4@20250514"). */
+ 	id: string;
+ 	/** Display name (e.g., "Claude Sonnet 4 (Vertex)"). */
+diff --git a/packages/coding-agent/src/extensibility/extensions/wrapper.ts b/packages/coding-agent/src/extensibility/extensions/wrapper.ts
+index a6c495d..441b4d3 100644
+--- a/packages/coding-agent/src/extensibility/extensions/wrapper.ts
++++ b/packages/coding-agent/src/extensibility/extensions/wrapper.ts
+@@ -79,6 +79,7 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
+ 	declare parameters: any;
+ 	declare label: string;
+ 	declare strict: boolean;
++	declare providerScope?: readonly string[];
+ 
+ 	renderCall?: (args: any, options: any, theme: any) => any;
+ 	renderResult?: (result: any, options: any, theme: any, args?: any) => any;
+diff --git a/packages/coding-agent/src/extensibility/plugins/manager.ts b/packages/coding-agent/src/extensibility/plugins/manager.ts
+index d895a44..c704880 100644
+--- a/packages/coding-agent/src/extensibility/plugins/manager.ts
++++ b/packages/coding-agent/src/extensibility/plugins/manager.ts
+@@ -1153,7 +1153,7 @@ export class PluginManager {
+ 					status: fixed ? "ok" : "error",
+ 					message: fixed
+ 						? `Reconciled version drift: node_modules now matches lock v${recordedVersion}`
+-						: `Version drift: lock records v${recordedVersion} but node_modules has v${pluginPkg.version} (run \`omp plugin install ${name} --force\`)`,
++						: `Version drift: lock records v${recordedVersion} but node_modules has v${pluginPkg.version} (run \`cgs plugin install ${name} --force\`)`,
+ 					fixed,
+ 				});
+ 				if (fixed) {
+diff --git a/packages/coding-agent/src/extensibility/settings.ts b/packages/coding-agent/src/extensibility/settings.ts
+index 599c803..f81835a 100644
+--- a/packages/coding-agent/src/extensibility/settings.ts
++++ b/packages/coding-agent/src/extensibility/settings.ts
+@@ -21,7 +21,7 @@ export const cfgSkillsRegistryUrl = register({
+ 		group: "Skills",
+ 		label: "Skill Registry",
+ 		description:
+-			"Skillshare registry used by `omp skill` to install, search, and publish skills (https://host[:port])",
++			"Skillshare registry used by `cgs skill` to install, search, and publish skills (https://host[:port])",
+ 	},
+ });
+ 
+diff --git a/packages/coding-agent/src/prompts/system/title-card.md b/packages/coding-agent/src/prompts/system/title-card.md
+index e6e0d75..df5cc5e 100644
+--- a/packages/coding-agent/src/prompts/system/title-card.md
++++ b/packages/coding-agent/src/prompts/system/title-card.md
+@@ -11,6 +11,9 @@ You head coding-agent session titles with a small card. Pick the card for the se
+ - emoji: the most specific emoji picture of this session's subject, one that tells it apart from the user's other sessions in the same project: the concrete object or feature the title names (🌲 for a directory walker, 🔕 for muting notifications); a mascot or symbol whenever the session is about that language, tool or service (🐳 for Docker builds), never just because the project is written in it; 🐛, 🧪 or ⚡ only when the session is about that very thing, never as a stand-in for the kind of work (any fix, test or speedup); never a generic ✨, 🚀, 🔧, ⚙️ or 🧩.
+ {{/if}}
+ - code: 1-6 capital letters or digits, never more, that name the subject at a glance, made from one word or name in the title: the whole word when it has 6 letters or fewer (SEED, SCOPE, FREEZE, Z3, 404), else cut to its first syllable or leading consonants (PROV for provider, FLBK for fallback). Never initials of several words unless the title writes them so (CTA, SDK).
++{{#if language}}
++- The title text is meant to be in {{language}} and is supplied separately. Return only the card in the specified form. Use only uppercase Latin letters (A-Z) and digits for its code; if needed, base it on a translation or transliteration of one word in the title.
++{{/if}}
+ - Never repeat the title, quote, or explain.
+ 
+ {{#if nerdFonts}}
+diff --git a/packages/coding-agent/src/prompts/system/title-fork.md b/packages/coding-agent/src/prompts/system/title-fork.md
+index fbb0328..998f5f6 100644
+--- a/packages/coding-agent/src/prompts/system/title-fork.md
++++ b/packages/coding-agent/src/prompts/system/title-fork.md
+@@ -19,6 +19,9 @@ Name this session with a 3-6 word title for the user's goal, informed by the use
+ - code: 1-6 capital letters or digits, never more, that name the subject at a glance, made from one word or name in the title: the whole word when it has 6 letters or fewer (SEED, SCOPE, FREEZE, Z3, 404), else cut to its first syllable or leading consonants (PROV for provider, FLBK for fallback). Never initials of several words unless the user writes them so (CTA, SDK), nor a code that passes for an unrelated name.
+ {{/if}}
+ - Title: imperative phrase built from the user's own key words: the feature, component, or error they name.
++{{#if language}}
++- Write the title text in {{language}}. Keep the output form exactly as specified below. If a card is requested, use only uppercase Latin letters (A-Z) and digits for its code; if needed, base it on a translation or transliteration of one word in the title.
++{{/if}}
+ - No task to name (greeting, acknowledgement, gibberish)? Answer `<title/>`.
+ - No quotes, trailing punctuation, or explanation.
+ {{#if nerdFonts}}
+diff --git a/packages/coding-agent/src/prompts/system/title-marker-instruction.md b/packages/coding-agent/src/prompts/system/title-marker-instruction.md
+index 67124c8..a8aa9e8 100644
+--- a/packages/coding-agent/src/prompts/system/title-marker-instruction.md
++++ b/packages/coding-agent/src/prompts/system/title-marker-instruction.md
+@@ -1 +1,4 @@
+ Output only the title wrapped in `<title>` and `</title>` tags, with nothing before or after. When the message carries no concrete task yet (a bare greeting, acknowledgement, small talk, or a request too vague to title without context you cannot see, e.g. "help" or "fix this"), output exactly `<title>none</title>`.
++{{#if language}}
++Write the title text in {{language}}. Keep the output form and any requested card format exactly as specified; use only uppercase Latin letters (A-Z) and digits for the card code.
++{{/if}}
+diff --git a/packages/coding-agent/src/prompts/system/title-system.md b/packages/coding-agent/src/prompts/system/title-system.md
+index 1f5b1b5..9b46cc0 100644
+--- a/packages/coding-agent/src/prompts/system/title-system.md
++++ b/packages/coding-agent/src/prompts/system/title-system.md
+@@ -4,6 +4,9 @@ Output exactly one line: the title inside `<title>` tags, or `<title/>` when the
+ 
+ Rules:
+ - Name the user's goal as a short imperative phrase built from the user's own key words (the feature, component, or error they name). Avoid vague filler like "logic", "issues", "functionality".
++{{#if language}}
++- Write the title text in {{language}}. Keep the output form exactly as specified above. If a card is requested, keep its icon and code format, using only uppercase Latin letters (A-Z) and digits for the code.
++{{/if}}
+ - `[Image #N, WxH]` marks an image you cannot see. Never mention it or guess what it shows; title the task the surrounding words name.
+ - Answer `<title/>` for greetings, acknowledgements, gibberish, or requests too vague to name without context you cannot see ("help", "fix this", "what's wrong?").
+ - A `<chat>` block summarizes a longer session: its first `<user>` turn is the opening request, followed by recent turns (often the assistant's working notes). Title the goal the session is working on, using the opening request unless later turns clearly moved to a new task; never title the current micro-step, and ignore file names and symbols unless they are the subject.
+diff --git a/packages/coding-agent/src/prompts/tools/dsm.md b/packages/coding-agent/src/prompts/tools/dsm.md
+index 38caac5..208d931 100644
+--- a/packages/coding-agent/src/prompts/tools/dsm.md
++++ b/packages/coding-agent/src/prompts/tools/dsm.md
+@@ -13,7 +13,7 @@ The `dsm` object exists in JavaScript and Python Eval; it is not a standalone to
+ - Every `open` or `get` owns one independent reference. `close()` releases only that reference; the final release closes the database. Child close/disposal cannot close another owner's live reference.
+ - `db.handle()` returns a printable reference bound to this live database incarnation. Pass that exact string in a child's task/context; the child MUST `await dsm.open(handle)` and close its returned handle in `finally`. Keep the parent's reference until the children finish.
+ - Portable handles work from any project on the same machine, even when a child's cwd/worktree differs. The selected backend must match; an expired handle never creates or reopens a database.
+-- Databases appear in `omp ps` labelled `<Backend label> <ref>` (`IDA …`, `Ghidra …`, `Binary Ninja …`); unit ids are UUIDs. Owner references are saved/released on session disposal or conversation/backend change; resumable children retain theirs until explicit close or disposal.
++- Databases appear in `cgs ps` labelled `<Backend label> <ref>` (`IDA …`, `Ghidra …`, `Binary Ninja …`); unit ids are UUIDs. Owner references are saved/released on session disposal or conversation/backend change; resumable children retain theirs until explicit close or disposal.
+ - Handles expose `id`, `backend`, `ref`, `path`, and `info`. Closed references require another `dsm.open(path or handle)` or `dsm.get(id)`.
+ 
+ JavaScript:
+@@ -71,5 +71,5 @@ await db.close(save=True)
+ - Binary Ninja exec code MUST wait with `wait_analysis()`; NEVER call `bv.update_analysis_and_wait()` (cannot be interrupted) or `bv.abort_analysis()` (permanently degrades the open database).
+ - Dirty databases autosave after ~10 s idle; `save()` forces it. `close()` requests saving by default; the final release honors any owner's save request. Unsaved changes are discarded only if every released reference chose `save: false`.
+ - An `exec` counts as a possible edit: a saving close after one can rewrite the database file even when the code only read. Close with `save: false` after read-only work on a file that must stay byte-identical.
+-- Orderly `omp ps stop` saves; a crash, forced kill, or unresponsive timeout loses changes since the last save.
++- Orderly `cgs ps stop` saves; a crash, forced kill, or unresponsive timeout loses changes since the last save.
+ </critical>
+diff --git a/packages/coding-agent/src/prompts/tools/isolation-error.md b/packages/coding-agent/src/prompts/tools/isolation-error.md
+index 2e9ecf8..aab238e 100644
+--- a/packages/coding-agent/src/prompts/tools/isolation-error.md
++++ b/packages/coding-agent/src/prompts/tools/isolation-error.md
+@@ -4,7 +4,7 @@ Merge failed: {{message}}{{#if captureError}}; patch capture failed: {{captureEr
+ The agent's commits are preserved on branch {{rescueBranch}} — merge or cherry-pick it manually.
+ {{/if}}
+ {{#if retainedDir}}
+-Isolation workspace retained at {{retainedDir}} — recover the changes from it; `omp worktree clear` reclaims it once this session has exited.
++Isolation workspace retained at {{retainedDir}} — recover the changes from it; `cgs worktree clear` reclaims it once this session has exited.
+ {{#if sidecarMissing}}
+ Its mount metadata is missing, so unmount {{retainedDir}} manually before clearing.
+ {{/if}}
+@@ -12,14 +12,14 @@ Its mount metadata is missing, so unmount {{retainedDir}} manually before cleari
+ {{/when}}
+ {{#when kind "==" "patch-capture-failed"}}
+ Patch capture failed: {{message}}.
+-Isolation workspace retained at {{retainedDir}} — recover the changes from it; `omp worktree clear` reclaims it once this session has exited.
++Isolation workspace retained at {{retainedDir}} — recover the changes from it; `cgs worktree clear` reclaims it once this session has exited.
+ {{#if sidecarMissing}}
+ Its mount metadata is missing, so unmount {{retainedDir}} manually before clearing.
+ {{/if}}
+ {{/when}}
+ {{#when kind "==" "nested-capture-failed"}}
+ Nested patch capture failed: {{message}}.
+-Isolation workspace retained at {{retainedDir}} — recover the changes from it; `omp worktree clear` reclaims it once this session has exited.
++Isolation workspace retained at {{retainedDir}} — recover the changes from it; `cgs worktree clear` reclaims it once this session has exited.
+ {{#if sidecarMissing}}
+ Its mount metadata is missing, so unmount {{retainedDir}} manually before clearing.
+ {{/if}}
+diff --git a/packages/coding-agent/src/tools/approval.ts b/packages/coding-agent/src/tools/approval.ts
+index 6bfb702..d24d217 100644
+--- a/packages/coding-agent/src/tools/approval.ts
++++ b/packages/coding-agent/src/tools/approval.ts
+@@ -40,7 +40,7 @@ export type { ToolApproval, ToolApprovalDecision, ToolTier } from "@oh-my-pi/pi-
+ export type ApprovalPolicy = "allow" | "deny" | "prompt";
+ 
+ /** Every approval mode: the type below and `isApprovalMode` read from one list. */
+-const APPROVAL_MODES = ["always-ask", "always-ask-cached", "write", "yolo"] as const;
++const APPROVAL_MODES = ["safeguard", "always-ask", "always-ask-cached", "write", "yolo"] as const;
+ export type ApprovalMode = (typeof APPROVAL_MODES)[number];
+ 
+ /** The slice of `AgentToolContext` that approval resolution actually reads. */
+@@ -106,7 +106,7 @@ export function resolveApprovalFromContext(context?: ApprovalContextSource | nul
+ 	}
+ 	const configured: unknown = cfgToolsApprovalMode.get(settings);
+ 	return {
+-		approvalMode: isApprovalMode(configured) ? configured : "yolo",
++		approvalMode: isApprovalMode(configured) ? configured : "always-ask",
+ 		userPolicies: asPolicyMap(cfgToolsApproval.get(settings)),
+ 	};
+ }
+@@ -153,6 +153,7 @@ const APPROVAL_MODE_MAX_TIER: Record<ApprovalMode, ToolTier> = {
+ 	"always-ask": "read",
+ 	"always-ask-cached": "read",
+ 	write: "write",
++	safeguard: "exec",
+ 	yolo: "exec",
+ };
+ 
+@@ -425,7 +426,7 @@ function resolvePolicy(
+ 		};
+ 	}
+ 
+-	if (mode === "yolo") {
++	if (mode === "yolo" || mode === "safeguard") {
+ 		if (decision.policy) {
+ 			return {
+ 				policy: decision.policy,
+diff --git a/packages/coding-agent/src/tools/bash.ts b/packages/coding-agent/src/tools/bash.ts
+index 55614fe..29c7dfd 100644
+--- a/packages/coding-agent/src/tools/bash.ts
++++ b/packages/coding-agent/src/tools/bash.ts
+@@ -8,6 +8,7 @@ import {
+ import * as fs from "node:fs";
+ import * as os from "node:os";
+ import * as path from "node:path";
++import { readCgsExecutionSlotEnv } from "../extensibility/cgs-safeguard-hooks";
+ import { type } from "@oh-my-pi/omptype";
+ import type {
+ 	AgentTool,
+@@ -1143,6 +1144,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
+ 			// Membership tag for processes the call leaves running (session-processes.ts).
+ 			[BASH_SESSION_ENV]: sessionId,
+ 			PI_TOOL_CALL_ID: toolCallId,
++			...readCgsExecutionSlotEnv(),
+ 		};
+ 	}
+ 
+@@ -1953,7 +1955,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
+ 			const rewritten = rewriteGitWorktreeAdd(command, resolveCliEntryCmd());
+ 			if (rewritten !== command) {
+ 				pendingNotices.push(
+-					"Ran `git worktree add` as `omp worktree add`: a copy-on-write clone of the checkout without .git, other worktrees, or untracked .env files. Set worktree.clone=false for plain git.",
++					"Ran `git worktree add` as `cgs worktree add`: a copy-on-write clone of the checkout without .git, other worktrees, or untracked .env files. Set worktree.clone=false for plain git.",
+ 				);
+ 				command = rewritten;
+ 			}
+diff --git a/packages/coding-agent/src/tools/browser/registry.ts b/packages/coding-agent/src/tools/browser/registry.ts
+index 3c2fb18..8e6f6e8 100644
+--- a/packages/coding-agent/src/tools/browser/registry.ts
++++ b/packages/coding-agent/src/tools/browser/registry.ts
+@@ -322,7 +322,7 @@ async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions)
+ 		}
+ 		if (outcome === "unreachable") {
+ 			throw new ToolError(
+-				`Nothing serves the omp browser relay at ${cdpUrl}: Chrome is not running with the omp extension. Open Chrome; if the extension is loaded, run \`omp browser-relay install\` to register its native host.`,
++				`Nothing serves the omp browser relay at ${cdpUrl}: Chrome is not running with the omp extension. Open Chrome; if the extension is loaded, run \`cgs browser-relay install\` to register its native host.`,
+ 			);
+ 		}
+ 		if (outcome === "no-extension") {
+@@ -332,7 +332,7 @@ async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions)
+ 		}
+ 		if (outcome === "outdated-relay") {
+ 			throw new ToolError(
+-				`The browser relay at ${cdpUrl} comes from an older omp. Run \`omp browser-relay install\` with this omp, then reload the omp extension in Chrome.`,
++				`The browser relay at ${cdpUrl} comes from an older omp. Run \`cgs browser-relay install\` with this omp, then reload the omp extension in Chrome.`,
+ 			);
+ 		}
+ 		if (outcome === "outdated-extension") {
+diff --git a/packages/coding-agent/src/tools/browser/relay/bridge.ts b/packages/coding-agent/src/tools/browser/relay/bridge.ts
+index e4072a7..e5b5c18 100644
+--- a/packages/coding-agent/src/tools/browser/relay/bridge.ts
++++ b/packages/coding-agent/src/tools/browser/relay/bridge.ts
+@@ -2747,7 +2747,7 @@ export class RelayBridge {
+ 			this.#replyError(
+ 				conn,
+ 				msg,
+-				"the omp relay extension in this browser predates download tracking; run `omp browser-relay install` and reload the extension in chrome://extensions",
++				"the omp relay extension in this browser predates download tracking; run `cgs browser-relay install` and reload the extension in chrome://extensions",
+ 			);
+ 			return false;
+ 		}
+diff --git a/packages/coding-agent/src/tools/browser/relay/probe.ts b/packages/coding-agent/src/tools/browser/relay/probe.ts
+index 616e3fc..9266132 100644
+--- a/packages/coding-agent/src/tools/browser/relay/probe.ts
++++ b/packages/coding-agent/src/tools/browser/relay/probe.ts
+@@ -160,7 +160,7 @@ export async function requestRelayRestart(
+ }
+ 
+ /** The steps that replace an out-of-date relay extension. */
+-export const UPDATE_RELAY_EXTENSION = "Run `omp browser-relay install` and reload the omp extension in Chrome.";
++export const UPDATE_RELAY_EXTENSION = "Run `cgs browser-relay install` and reload the omp extension in Chrome.";
+ 
+ /**
+  * Notice for an open through a ready relay where a connected extension was
+diff --git a/packages/coding-agent/src/tools/browser/settings.ts b/packages/coding-agent/src/tools/browser/settings.ts
+index f4a541f..b8e1cf0 100644
+--- a/packages/coding-agent/src/tools/browser/settings.ts
++++ b/packages/coding-agent/src/tools/browser/settings.ts
+@@ -38,7 +38,7 @@ export const cfgBrowserRelay = register({
+ 		group: "Grep & Browser",
+ 		label: "Browser Relay",
+ 		description:
+-			'Drive your own Chrome tabs through the omp browser relay. Install the extension once (`omp browser-relay install`); its native host serves the relay while Chrome runs. Takes precedence over Browser CDP URL; set PI_BROWSER_RELAY=0 or PI_BROWSER_RELAY=1 to override, or PI_BROWSER_RELAY=only to make it the only browser (sessions started from the extension\'s side panel). Subagents skip it unless an open passes app: "relay" or the relay is the only browser.',
++			'Drive your own Chrome tabs through the omp browser relay. Install the extension once (`cgs browser-relay install`); its native host serves the relay while Chrome runs. Takes precedence over Browser CDP URL; set PI_BROWSER_RELAY=0 or PI_BROWSER_RELAY=1 to override, or PI_BROWSER_RELAY=only to make it the only browser (sessions started from the extension\'s side panel). Subagents skip it unless an open passes app: "relay" or the relay is the only browser.',
+ 	},
+ });
+ 
+diff --git a/packages/coding-agent/src/tools/browser/shared-daemon.ts b/packages/coding-agent/src/tools/browser/shared-daemon.ts
+index 94546d3..b97257a 100644
+--- a/packages/coding-agent/src/tools/browser/shared-daemon.ts
++++ b/packages/coding-agent/src/tools/browser/shared-daemon.ts
+@@ -193,7 +193,7 @@ export async function ensureSharedBrowser(opts: {
+ 		// start restores the stale session; the claim holder starts Chrome instead.
+ 		if (!claim) {
+ 			throw new ToolError(
+-				`Shared browser daemon unavailable: ${reason ? `${reason}, and ` : ""}another omp process held the shared browser profile while starting Chrome. \`omp ps\` lists the ${name} unit.`,
++				`Shared browser daemon unavailable: ${reason ? `${reason}, and ` : ""}another omp process held the shared browser profile while starting Chrome. \`cgs ps\` lists the ${name} unit.`,
+ 			);
+ 		}
+ 		await seedOwnedProfilePreferences(userDataDir);
+@@ -208,7 +208,7 @@ export async function ensureSharedBrowser(opts: {
+ 		);
+ 		if (typeof started !== "string") return started;
+ 		throw new ToolError(
+-			`Shared browser daemon unavailable: ${reason ? `${reason}; its replacement failed: ` : ""}${started}. \`omp ps\` lists the ${name} unit.`,
++			`Shared browser daemon unavailable: ${reason ? `${reason}; its replacement failed: ` : ""}${started}. \`cgs ps\` lists the ${name} unit.`,
+ 		);
+ 	} finally {
+ 		claim?.release();
+diff --git a/packages/coding-agent/src/tools/eval.ts b/packages/coding-agent/src/tools/eval.ts
+index 0d82ef8..5fc93d5 100644
+--- a/packages/coding-agent/src/tools/eval.ts
++++ b/packages/coding-agent/src/tools/eval.ts
+@@ -33,6 +33,7 @@ import evalDescription from "../prompts/tools/eval.md" with { type: "text" };
+ import { type EvalToolDescriptionOptions, evalTemplateContext, getEvalDocTopics } from "./eval-doc-topics";
+ import { DEFAULT_MAX_BYTES, findColumnCapped, OutputSink, type OutputSummary, TailBuffer } from "./streaming-output";
+ import { sessionDelegationBias } from "../task/prompt-policy";
++import { isInstantModel } from "../task/cgs-instant-policy";
+ import { canSpawnAtDepth } from "../task/types";
+ import { webpExclusionForModel } from "../utils/image-input";
+ import { formatDimensionNote, resizeImage } from "../utils/image-resize";
+@@ -309,16 +310,17 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
+ 		const session = this.session;
+ 		if (!session) return {};
+ 		const backends = resolveAdvertisedEvalBackends(session);
+-		const depthAllowsSpawning = canSpawnAtDepth(
+-			cfgTaskMaxRecursionDepth.get(session.settings),
+-			session.taskDepth ?? 0,
+-		);
+-		const perCallModel = perCallModelEnabled(session.settings, "eval");
++		const activeModel = session.getActiveModel?.();
++		const instant = isInstantModel(activeModel);
++		const managedDesktopAuto = session.getDesktopAutoLayout?.() !== undefined;
++		const depthAllowsSpawning =
++			!instant && canSpawnAtDepth(cfgTaskMaxRecursionDepth.get(session.settings), session.taskDepth ?? 0);
++		const perCallModel = !instant && !managedDesktopAuto && perCallModelEnabled(session.settings, "eval");
+ 		const perCallModelAdvertisement =
+-			session.advertisedPerCallModel?.() ??
+-			(perCallModel
+-				? getPerCallModelAdvertisement(session.settings, session.getActiveModel?.(), session.modelRegistry)
+-				: undefined);
++			instant || managedDesktopAuto
++				? undefined
++				: session.advertisedPerCallModel?.() ??
++					(perCallModel ? getPerCallModelAdvertisement(session.settings, activeModel, session.modelRegistry) : undefined);
+ 		return {
+ 			py: backends.python,
+ 			js: backends.js,
+diff --git a/packages/coding-agent/src/tools/index.ts b/packages/coding-agent/src/tools/index.ts
+index 96f70a2..e8d0537 100644
+--- a/packages/coding-agent/src/tools/index.ts
++++ b/packages/coding-agent/src/tools/index.ts
+@@ -41,6 +41,7 @@ import type { CustomMessage } from "../session/messages";
+ import type { UsageStatistics } from "../session/session-entries";
+ import type { SessionManager } from "../session/session-manager";
+ import type { ToolChoiceQueue } from "../session/tool-choice-queue";
++import type { DesktopAutoLayoutTemplate } from "../session/desktop-auto";
+ import { TaskTool } from "../task";
+ import type { PerCallModelAdvertisement } from "../task/model-approval";
+ import type { AgentOutputManager } from "../task/output-manager";
+@@ -463,6 +464,8 @@ export interface ToolSession {
+ 	getActiveModel?: () => Model | undefined;
+ 	/** Get the session's live per-family service tiers (undefined = none). Source of truth for subagent `tier.subagent: inherit`. */
+ 	getServiceTierByFamily?: () => ServiceTierByFamily | undefined;
++	/** Active Desktop Auto managed layout template for this session, if any. */
++	getDesktopAutoLayout?: () => DesktopAutoLayoutTemplate | undefined;
+ 	/**
+ 	 * Fires `before_subagent_spawn` on this session's extensions before a child's
+ 	 * model resolves. `signal` cancels awaiting handlers. Undefined when the
+diff --git a/packages/coding-agent/src/tools/settings.ts b/packages/coding-agent/src/tools/settings.ts
+index caa3d20..e309357 100644
+--- a/packages/coding-agent/src/tools/settings.ts
++++ b/packages/coding-agent/src/tools/settings.ts
+@@ -305,45 +305,44 @@ export const cfgToolsApproval = register({
+ });
+ 
+ // Default tool approval mode (interaction tab, but governs the tool wrapper).
+-//   "always-ask"        — auto-approves read-tier tools only; prompts for write/exec.
+-//   "always-ask-cached" — like always-ask, but file reads and writes can be approved
+-//                         for a file or folder, this session or across sessions.
++//   "safeguard"         — auto-approves read/write tools; Safeguard audits sensitive exec tools.
+ //   "write"             — auto-approves read and write-tier tools; prompts for exec.
+-//   "yolo"              — auto-approves every tier.
++//   "always-ask"        — auto-approves read-only tools; prompts for write and exec (default).
++//   "yolo"              — auto-approves every tier without confirmation or Safeguard execution audit.
+ export const cfgToolsApprovalMode = register({
+ 	id: "tools.approvalMode",
+ 	type: "enum",
+-	values: ["always-ask", "always-ask-cached", "write", "yolo"] as const,
+-	default: "yolo",
++	values: ["safeguard", "write", "always-ask", "yolo", "always-ask-cached"] as const,
++	default: "always-ask",
+ 	ui: {
+ 		tab: "interaction",
+ 		group: "Approvals",
+ 		label: "Tool Approval",
+ 		description:
+-			"Default approval behavior for tool calls. 'Always ask' auto-approves read-only tools only. 'Ask and remember' also asks before file reads, and can remember a file or folder. 'Write' auto-approves read and workspace-write tools. 'Yolo' auto-approves all tiers; user policy may still prompt or block.",
++			"Default approval behavior for tool calls. 'Safeguard' auto-approves read/write tools and lets Safeguard audit sensitive shell/eval commands. 'Edits only' auto-approves file edits and prompts for exec tools. 'Ask every time' (default) prompts for write and exec tools. 'YOLO' auto-approves all tools without Safeguard execution audit.",
+ 		options: [
+ 			{
+-				value: "always-ask",
+-				label: "Always ask",
+-				description: "Auto-approve read-only tools; require confirmation for write and exec tools.",
+-			},
+-			{
+-				value: "always-ask-cached",
+-				label: "Ask and remember",
++				value: "safeguard",
++				label: "Safeguard",
+ 				description:
+-					"Ask before reading or writing a file, with answers that remember the file or its folder for this session or every session; require confirmation for exec tools.",
++					"Auto-approve read and write tools, with Safeguard pre-execution audit for sensitive shell/eval commands.",
+ 			},
+ 			{
+ 				value: "write",
+-				label: "Write",
++				label: "Edits only",
+ 				description:
+-					"Auto-approve read-only and write tools; require confirmation for exec tools such as bash, eval, browser, and task.",
++					"Auto-approve read-only and file edit/write tools; require confirmation for exec tools such as bash, eval, browser, and task.",
++			},
++			{
++				value: "always-ask",
++				label: "Ask every time",
++				description: "Auto-approve read-only tools; require confirmation for write and exec tools.",
+ 			},
+ 			{
+ 				value: "yolo",
+-				label: "Yolo",
++				label: "YOLO",
+ 				description:
+-					"Auto-approve read, write, and exec tools. User policy can still require confirmation or block calls.",
++					"Auto-approve read, write, and exec tools without Safeguard execution audit. User policy can still require confirmation or block calls.",
+ 			},
+ 		],
+ 	},
+diff --git a/packages/coding-agent/src/web/search/index.ts b/packages/coding-agent/src/web/search/index.ts
+index edfbb88..286fcd5 100644
+--- a/packages/coding-agent/src/web/search/index.ts
++++ b/packages/coding-agent/src/web/search/index.ts
+@@ -58,6 +58,9 @@ export const webSearchSchema = type({
+ 	max_tokens: "number?",
+ 	temperature: "number?",
+ 	num_search_results: "number?",
++	"google_search?": type({ "[string]": "unknown" }),
++	"code_execution?": type({ "[string]": "unknown" }),
++	"url_context?": type({ "[string]": "unknown" }),
+ });
+ 
+ export type SearchToolParams = typeof webSearchSchema.infer;
+@@ -178,9 +181,8 @@ interface ExecuteSearchOptions {
+ 
+ /**
+  * A provider response's token usage as an assistant message for the session's usage journal, or
+- * `undefined` when the provider reported neither input nor output tokens. Search usage carries no
+- * cache breakdown and no billed amount, so the cost is the catalog price of the reported tokens:
+- * per-search fees are not in it, and a search-only engine without token rates prices at zero.
++ * `undefined` when the provider reported no usage. Search usage carries no billed amount, so
++ * the cost is the catalog price of the reported tokens; per-search fees are not included.
+  */
+ function searchUsageMessage(
+ 	model: Model<Api>,
+@@ -188,18 +190,19 @@ function searchUsageMessage(
+ 	duration: number,
+ ): AssistantMessage | undefined {
+ 	const reported = response.usage;
+-	if (!reported || (reported.inputTokens === undefined && reported.outputTokens === undefined)) return undefined;
++	if (!reported) return undefined;
+ 	const usage = tokenUsage(reported.inputTokens, reported.outputTokens);
+ 	// A provider's total can count token classes (reasoning, cached input) the split leaves out.
+ 	if (reported.totalTokens !== undefined && reported.totalTokens > usage.totalTokens) {
+ 		usage.totalTokens = reported.totalTokens;
+ 	}
++	if (reported.searchRequests !== undefined) usage.server = { webSearch: reported.searchRequests };
+ 	calculateCost(model, usage);
+ 	return {
+ 		role: "assistant",
+ 		content: [],
+ 		api: model.api,
+-		provider: response.provider,
++		provider: model.api === "google-gemini-cli" ? model.provider : response.provider,
+ 		model: response.model ?? model.id,
+ 		usage,
+ 		stopReason: "stop",
+@@ -269,6 +272,7 @@ async function executeSearch(
+ 	options: ExecuteSearchOptions,
+ ): Promise<{ content: Array<{ type: "text"; text: string }>; details: SearchResultDetails }> {
+ 	const { authStorage, sessionId, signal } = options;
++	throwIfAborted(signal);
+ 	// The session's own settings (an ACP session's project, a subagent overlay) win over the process global.
+ 	const activeSettings = options.settings ?? settings;
+ 	const modelRegistry =
+@@ -374,8 +378,8 @@ async function executeSearch(
+ 			}
+ 			lastProvider = provider;
+ 			const available = candidate.explicit
+-				? await provider.isExplicitlyAvailable(authStorage, model)
+-				: await provider.isAvailable(authStorage, model);
++				? await provider.isExplicitlyAvailable(authStorage, model, modelRegistry)
++				: await provider.isAvailable(authStorage, model, modelRegistry);
+ 			if (!available && !candidate.explicit) continue;
+ 			if (!available && candidate.explicit) {
+ 				throw new SearchProviderError(
+@@ -396,6 +400,9 @@ async function executeSearch(
+ 				maxOutputTokens: params.max_tokens,
+ 				numSearchResults: params.num_search_results,
+ 				temperature: params.temperature,
++				googleSearch: params.google_search,
++				codeExecution: params.code_execution,
++				urlContext: params.url_context,
+ 				signal,
+ 				timeoutMs,
+ 				authStorage,
+diff --git a/packages/coding-agent/src/web/search/provider-types.ts b/packages/coding-agent/src/web/search/provider-types.ts
+index bc074a5..f07fd5a 100644
+--- a/packages/coding-agent/src/web/search/provider-types.ts
++++ b/packages/coding-agent/src/web/search/provider-types.ts
+@@ -73,7 +73,7 @@ export interface SearchCitation {
+ export interface SearchUsage {
+ 	inputTokens?: number;
+ 	outputTokens?: number;
+-	/** Anthropic: number of web search requests made */
++	/** Number of web search requests reported by the provider. */
+ 	searchRequests?: number;
+ 	/** Perplexity: combined token count */
+ 	totalTokens?: number;
+diff --git a/packages/coding-agent/src/web/search/providers/base.ts b/packages/coding-agent/src/web/search/providers/base.ts
+index 538c1d3..605fb0e 100644
+--- a/packages/coding-agent/src/web/search/providers/base.ts
++++ b/packages/coding-agent/src/web/search/providers/base.ts
+@@ -94,9 +94,13 @@ export abstract class SearchProvider {
+ 	 *
+ 	 * Drives role-chain admission: providers that return `false` are skipped.
+ 	 * Explicit selection uses {@link isExplicitlyAvailable} instead. The model
+-	 * is supplied for providers whose authentication depends on its transport.
++	 * and registry are supplied when availability depends on model configuration.
+ 	 */
+-	abstract isAvailable(authStorage: AuthStorage, model?: Model<Api>): Promise<boolean> | boolean;
++	abstract isAvailable(
++		authStorage: AuthStorage,
++		model?: Model<Api>,
++		modelRegistry?: ModelRegistry,
++	): Promise<boolean> | boolean;
+ 
+ 	/**
+ 	 * Returns `true` when this provider should run when the user explicitly
+@@ -107,8 +111,12 @@ export abstract class SearchProvider {
+ 	 *
+ 	 * Defaults to mirroring {@link isAvailable}.
+ 	 */
+-	isExplicitlyAvailable(authStorage: AuthStorage, model?: Model<Api>): Promise<boolean> | boolean {
+-		return this.isAvailable(authStorage, model);
++	isExplicitlyAvailable(
++		authStorage: AuthStorage,
++		model?: Model<Api>,
++		modelRegistry?: ModelRegistry,
++	): Promise<boolean> | boolean {
++		return this.isAvailable(authStorage, model, modelRegistry);
+ 	}
+ 
+ 	/**
+diff --git a/packages/coding-agent/src/web/search/providers/gemini.ts b/packages/coding-agent/src/web/search/providers/gemini.ts
+index 1e3e230..b78822a 100644
+--- a/packages/coding-agent/src/web/search/providers/gemini.ts
++++ b/packages/coding-agent/src/web/search/providers/gemini.ts
+@@ -2,21 +2,19 @@
+  * Google Gemini Web Search Provider
+  *
+  * Uses Gemini's Google Search grounding via Cloud Code Assist API.
+- * Cloud Code Assist auth is resolved through `AuthStorage.oauth.access(...)`
+- * for the selected catalog provider; developer API auth uses the selected
+- * model's registry resolver. The broker is the sole refresh authority, so this module never opens a
+- * sibling SQLite store and never POSTs the broker sentinel to a Google token
+- * endpoint.
++ * Native OAuth is refreshed through AuthStorage; configured credentials use
++ * the selected model's registry resolver, just like ordinary inference.
+  */
+ import {
+ 	type Api,
+ 	type AuthStorage,
+ 	type FetchImpl,
+ 	type Model,
+-	type OAuthAccess,
+ 	withAuth,
+ 	withOAuthAccess,
+ } from "@oh-my-pi/pi-ai";
++import { parseGeminiCliCredentials } from "@oh-my-pi/pi-ai/providers/google-gemini-cli";
++import { isAntigravityProvider } from "@oh-my-pi/pi-catalog/compat/cgs-style";
+ import { clampThinkingLevelForModel, resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
+ import { parseCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
+ import { getAntigravityHeaders } from "@oh-my-pi/pi-catalog/wire/gemini-headers";
+@@ -24,7 +22,7 @@ import { type ConfiguredThinkingLevel } from "../../../utils/render-utils";
+ import { concreteThinkingLevel, toReasoningEffort } from "../../../thinking/levels";
+ import { fetchWithRetry, USER_AGENT } from "@oh-my-pi/pi-utils";
+ 
+-import type { SearchCitation, SearchResponse, SearchSource } from "../types";
++import type { SearchCitation, SearchResponse, SearchSource, SearchUsage } from "../types";
+ import type { ModelRegistry } from "../../../config/model-registry";
+ import { SearchProviderError } from "../../../web/search/types";
+ import { formatQuery, GOOGLE_QUERY_SYNTAX, parseSearchQuery, type StructuredQuery } from "../query";
+@@ -102,32 +100,13 @@ interface GeminiAuth {
+ 	isAntigravity: boolean;
+ }
+ 
+-/** First configured Gemini OAuth provider plus its pre-resolved access. */
+-interface GeminiAuthSeed {
+-	provider: string;
+-	access: OAuthAccess;
+-	projectId: string;
+-}
+-
+ interface GeminiSearchResult {
+ 	answer: string;
+ 	sources: SearchSource[];
+ 	citations: SearchCitation[];
+ 	searchQueries: string[];
+ 	model: string;
+-	usage?: { inputTokens: number; outputTokens: number; totalTokens: number };
+-}
+-
+-/** Resolve the selected Gemini provider's OAuth access and required project identity. */
+-export async function findGeminiAuth(
+-	authStorage: AuthStorage,
+-	provider: string,
+-	sessionId: string | undefined,
+-	signal: AbortSignal | undefined,
+-): Promise<GeminiAuthSeed | null> {
+-	const access = await authStorage.oauth.access(provider, sessionId, { signal });
+-	if (!access?.accessToken || !access.projectId) return null;
+-	return { provider, access, projectId: access.projectId };
++	usage?: SearchUsage;
+ }
+ 
+ /** Cloud Code Assist API response types */
+@@ -185,7 +164,8 @@ async function parseGeminiSearchStream(
+ 	const searchQueries: string[] = [];
+ 	const seenUrls = new Set<string>();
+ 	let model = fallbackModel;
+-	let usage: { inputTokens: number; outputTokens: number; totalTokens: number } | undefined;
++	let usage: SearchUsage | undefined;
++	let searchRequests = 0;
+ 
+ 	const reader = body.getReader();
+ 	const decoder = new TextDecoder();
+@@ -259,12 +239,17 @@ async function parseGeminiSearchStream(
+ 						}
+ 					}
+ 
+-					if (groundingMetadata.webSearchQueries) {
++					if (Array.isArray(groundingMetadata.webSearchQueries)) {
++						let reportedSearches = 0;
+ 						for (const q of groundingMetadata.webSearchQueries) {
++							if (typeof q !== "string" || !q.trim()) continue;
++							reportedSearches++;
+ 							if (!searchQueries.includes(q)) {
+ 								searchQueries.push(q);
+ 							}
+ 						}
++						// Grounding snapshots can repeat on later stream chunks.
++						searchRequests = Math.max(searchRequests, reportedSearches);
+ 					}
+ 				}
+ 
+@@ -291,7 +276,7 @@ async function parseGeminiSearchStream(
+ 		citations,
+ 		searchQueries,
+ 		model,
+-		usage,
++		usage: searchRequests > 0 ? { ...usage, searchRequests } : usage,
+ 	};
+ }
+ 
+@@ -331,6 +316,7 @@ async function finalizeGeminiSearchResult(
+ 	fetchImpl: FetchImpl | undefined,
+ 	signal: AbortSignal | undefined,
+ ): Promise<GeminiSearchResult> {
++	signal?.throwIfAborted();
+ 	if (!result.answer && result.sources.length === 0) {
+ 		throw new SearchProviderError("gemini", "Gemini API returned an empty grounded response", 502);
+ 	}
+@@ -344,7 +330,6 @@ async function finalizeGeminiSearchResult(
+ 	}
+ 	if (redirectUrls.size === 0) return result;
+ 
+-	signal?.throwIfAborted();
+ 	const resolvedEntries = await Promise.all(
+ 		[...redirectUrls].map(async url => [url, await resolveGroundingRedirect(url, fetchImpl, signal)] as const),
+ 	);
+@@ -370,11 +355,6 @@ async function finalizeGeminiSearchResult(
+ 
+ /**
+  * Calls the Cloud Code Assist API with Google Search grounding enabled.
+- *
+- * If a request returns a refreshable auth failure (401/403/auth-flavoured 400),
+- * we ask AuthStorage to invalidate + refresh the credential and retry once.
+- * Provider-direct refresh helpers are intentionally not used: AuthStorage owns
+- * the single-flight refresh and broker round-trip.
+  */
+ async function callGeminiSearch(
+ 	auth: GeminiAuth,
+@@ -391,7 +371,12 @@ async function callGeminiSearch(
+ 	timeoutMs: number | undefined,
+ ): Promise<GeminiSearchResult> {
+ 	const endpoint = baseUrl.replace(/\/+$/, "");
+-	const headers = auth.isAntigravity ? getAntigravityHeaders() : { Accept: "text/event-stream" };
++	const headers = new Headers({
++		Authorization: `Bearer ${auth.accessToken}`,
++		"Content-Type": "application/json",
++		...(auth.isAntigravity ? getAntigravityHeaders() : { Accept: "text/event-stream" }),
++	});
++	for (const [name, value] of Object.entries(configuredHeaders ?? {})) headers.set(name, value);
+ 
+ 	const requestMetadata = auth.isAntigravity
+ 		? {
+@@ -441,12 +426,7 @@ async function callGeminiSearch(
+ 	}
+ 	const response = await fetchWithRetry(() => `${endpoint}/v1internal:streamGenerateContent?alt=sse`, {
+ 		method: "POST",
+-		headers: {
+-			...configuredHeaders,
+-			Authorization: `Bearer ${auth.accessToken}`,
+-			"Content-Type": "application/json",
+-			...headers,
+-		},
++		headers,
+ 		body: JSON.stringify(requestBody),
+ 		signal: withHardTimeout(signal, timeoutMs),
+ 		fetch: fetchImpl,
+@@ -568,44 +548,36 @@ export async function searchGemini(params: GeminiSearchParams): Promise<SearchRe
+ 	let result: GeminiSearchResult;
+ 
+ 	if (params.model.api === "google-gemini-cli") {
+-		const seed = await findGeminiAuth(params.authStorage, params.model.provider, params.sessionId, params.signal);
+-		if (!seed) {
+-			throw new Error(`No Gemini OAuth credentials found for selected provider "${params.model.provider}".`);
+-		}
+-		const isAntigravity = params.model.provider === "google-antigravity";
+-		result = await withOAuthAccess(
+-			params.authStorage,
+-			seed.provider,
+-			async access => {
+-				// Derive bearer + projectId from the access this attempt received; a
+-				// re-resolved access may omit projectId, in which case the seed's
+-				// project is still the right tenant for the credential.
+-				const configuredHeaders = await params.modelRegistry.resolveModelHeaders(params.model, params.signal);
+-				return callGeminiSearch(
+-					{
+-						accessToken: access.accessToken,
+-						projectId: access.projectId ?? seed.projectId,
+-						isAntigravity,
+-					},
+-					selectedModel,
+-					params.model.baseUrl,
+-					configuredHeaders,
+-					searchQuery,
+-					params.system_prompt,
+-					params.max_output_tokens,
+-					params.temperature,
+-					{
+-						google_search: params.google_search,
+-						code_execution: params.code_execution,
+-						url_context: params.url_context,
+-					},
+-					params.fetch,
+-					params.signal,
+-					params.timeoutMs,
+-				);
+-			},
+-			{ sessionId: params.sessionId, signal: params.signal, seed: seed.access },
+-		);
++		const { authStorage, model, modelRegistry, sessionId, signal } = params;
++		const isAntigravity = isAntigravityProvider(model.provider);
++		const attempt = async ({ accessToken, projectId }: { accessToken: string; projectId?: string }) => {
++			if (!accessToken || !projectId) {
++				throw new SearchProviderError("gemini", "Selected Gemini credential requires a token and project ID.");
++			}
++			const configuredHeaders = await modelRegistry.resolveModelHeaders(model, signal);
++			return callGeminiSearch(
++				{ accessToken, projectId, isAntigravity },
++				selectedModel,
++				model.baseUrl,
++				configuredHeaders,
++				searchQuery,
++				params.system_prompt,
++				params.max_output_tokens,
++				params.temperature,
++				params,
++				params.fetch,
++				signal,
++				params.timeoutMs,
++			);
++		};
++		const source = authStorage.keys.source(model.provider, { env: "aliases" });
++		// A configured proxy credential must win over native OAuth on the same id.
++		result = (source ? source.kind === "oauth" : authStorage.credentials.hasOAuth(model.provider))
++			? await withOAuthAccess(authStorage, model.provider, attempt, { sessionId, signal })
++			: await withAuth(modelRegistry.resolver(model, sessionId), key => attempt(parseGeminiCliCredentials(key)), {
++					signal,
++					missingKeyMessage: `No Gemini credentials found for selected provider "${model.provider}".`,
++				});
+ 	} else if (params.model.api === "google-generative-ai") {
+ 		const endpoint = resolveGeminiDeveloperEndpoint(params.model.baseUrl);
+ 		const keyOrResolver = params.modelRegistry.resolver(params.model, params.sessionId);
+@@ -671,10 +643,12 @@ export class GeminiProvider extends SearchProvider {
+ 	readonly id = "gemini";
+ 	readonly label = "Gemini";
+ 
+-	isAvailable(authStorage: AuthStorage, model?: Model<Api>): boolean {
++	isAvailable(authStorage: AuthStorage, model?: Model<Api>, modelRegistry?: ModelRegistry): boolean {
+ 		if (model) {
+-			if (model.api === "google-gemini-cli") return authStorage.credentials.hasOAuth(model.provider);
+-			if (model.api === "google-generative-ai") return authStorage.keys.source(model.provider) !== undefined;
++			if (model.api === "google-gemini-cli" && authStorage.credentials.hasOAuth(model.provider)) return true;
++			if (model.api === "google-gemini-cli" || model.api === "google-generative-ai") {
++				return modelRegistry?.hasConfiguredAuth(model) ?? authStorage.keys.source(model.provider) !== undefined;
++			}
+ 			return false;
+ 		}
+ 		return authStorage.credentials.hasOAuth("google-antigravity") || authStorage.keys.source("google") !== undefined;
+diff --git a/packages/coding-agent/test/cgs-approval-modes.test.ts b/packages/coding-agent/test/cgs-approval-modes.test.ts
+new file mode 100644
+index 0000000..a64e664
+--- /dev/null
++++ b/packages/coding-agent/test/cgs-approval-modes.test.ts
+@@ -0,0 +1,55 @@
++import { expect, test } from "bun:test";
++import { parseArgs } from "../src/cli/args";
++import { Settings } from "../src/config/settings";
++import { createSubagentSettings } from "../src/task/executor";
++import { resolveApproval, resolveApprovalFromContext } from "../src/tools/approval";
++import { cfgToolsApprovalMode } from "../src/tools/settings";
++
++test("tools.approvalMode defaults to asking and exposes the four CGS options", () => {
++	const settings = Settings.isolated({});
++	expect(cfgToolsApprovalMode.get(settings)).toBe("always-ask");
++	expect(resolveApprovalFromContext({ settings }).approvalMode).toBe("always-ask");
++	expect(cfgToolsApprovalMode.ui?.options?.map(option => option.value)).toEqual([
++		"safeguard",
++		"write",
++		"always-ask",
++		"yolo",
++	]);
++});
++
++test("--approval-mode accepts safeguard, write, always-ask, and yolo", () => {
++	for (const mode of ["safeguard", "write", "always-ask", "yolo"] as const) {
++		const parsed = parseArgs([`--approval-mode=${mode}`]);
++		expect(parsed.approvalMode).toBe(mode);
++		expect(parsed.invalidFlagValues).toEqual([]);
++	}
++	const invalid = parseArgs(["--approval-mode=unknown"]);
++	expect(invalid.invalidFlagValues).toHaveLength(1);
++	expect(invalid.invalidFlagValues[0]).toContain("safeguard, write, always-ask, yolo");
++});
++
++test("resolveApproval allows exec and defers critical overrides to cgs-safeguard in safeguard mode", () => {
++	const bashTool = {
++		name: "bash",
++		approval: () => ({ tier: "exec" as const, override: true, reason: "Critical pattern detected" }),
++	};
++	expect(resolveApproval(bashTool, { command: "rm -rf /tmp/x" }, "safeguard").policy).toBe("allow");
++	expect(resolveApproval(bashTool, { command: "rm -rf /tmp/x" }, "write").policy).toBe("prompt");
++	expect(resolveApproval(bashTool, { command: "rm -rf /tmp/x" }, "always-ask").policy).toBe("prompt");
++	expect(resolveApproval(bashTool, { command: "rm -rf /tmp/x" }, "yolo").policy).toBe("allow");
++
++	// Explicit deny/prompt user policies still apply in safeguard mode.
++	expect(resolveApproval(bashTool, { command: "echo ok" }, "safeguard", { bash: "deny" }).policy).toBe("deny");
++	expect(resolveApproval(bashTool, { command: "echo ok" }, "safeguard", { bash: "prompt" }).policy).toBe("prompt");
++});
++
++test("subagents preserve safeguard approval mode when parent runs in safeguard mode", () => {
++	const safeguardParent = Settings.isolated({ "tools.approvalMode": "safeguard" });
++	expect(cfgToolsApprovalMode.get(createSubagentSettings(safeguardParent))).toBe("safeguard");
++
++	const yoloParent = Settings.isolated({ "tools.approvalMode": "yolo" });
++	expect(cfgToolsApprovalMode.get(createSubagentSettings(yoloParent))).toBe("yolo");
++
++	const writeParent = Settings.isolated({ "tools.approvalMode": "write" });
++	expect(cfgToolsApprovalMode.get(createSubagentSettings(writeParent))).toBe("yolo");
++});
+diff --git a/packages/coding-agent/test/cgs-safeguard-hooks.test.ts b/packages/coding-agent/test/cgs-safeguard-hooks.test.ts
+new file mode 100644
+index 0000000..4eb74fc
+--- /dev/null
++++ b/packages/coding-agent/test/cgs-safeguard-hooks.test.ts
+@@ -0,0 +1,161 @@
++import { afterEach, expect, test } from "bun:test";
++import * as path from "node:path";
++import { Agent } from "@oh-my-pi/pi-agent-core";
++import { Type } from "@sinclair/typebox";
++import type { AssistantMessage, Context } from "@oh-my-pi/pi-ai";
++import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
++import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
++import { TempDir } from "@oh-my-pi/pi-utils";
++import { ModelRegistry } from "../src/config/model-registry";
++import { Settings } from "../src/config/settings";
++import {
++	CGS_EXECUTION_ENV_HOOK,
++	CGS_SLOT_ENV_NAMES,
++	isCgsSlotEnvName,
++	readCgsExecutionSlotEnv,
++	readCgsExecutionSlotPatch,
++} from "../src/extensibility/cgs-safeguard-hooks";
++import { AgentSession } from "../src/session/agent-session";
++import { AuthStorage } from "../src/session/auth-storage";
++import { convertToLlm } from "../src/session/messages";
++import { SessionManager } from "../src/session/session-manager";
++const previousDescriptor = Object.getOwnPropertyDescriptor(globalThis, CGS_EXECUTION_ENV_HOOK);
++
++afterEach(() => {
++	if (previousDescriptor) {
++		Object.defineProperty(globalThis, CGS_EXECUTION_ENV_HOOK, previousDescriptor);
++	} else {
++		Reflect.deleteProperty(globalThis, CGS_EXECUTION_ENV_HOOK);
++	}
++});
++
++test("readCgsExecutionSlotEnv and readCgsExecutionSlotPatch allow only CGS_SLOT_1..10", () => {
++	Reflect.deleteProperty(globalThis, CGS_EXECUTION_ENV_HOOK);
++	expect(readCgsExecutionSlotEnv()).toEqual({});
++	expect(readCgsExecutionSlotPatch()).toEqual({});
++	expect(CGS_SLOT_ENV_NAMES).toHaveLength(10);
++	expect(isCgsSlotEnvName("CGS_SLOT_1")).toBe(true);
++	expect(isCgsSlotEnvName("CGS_SLOT_10")).toBe(true);
++	expect(isCgsSlotEnvName("CGS_SLOT_11")).toBe(false);
++	expect(isCgsSlotEnvName("PATH")).toBe(false);
++
++	Reflect.set(globalThis, CGS_EXECUTION_ENV_HOOK, () => ({
++		CGS_SLOT_1: "sec-one",
++		CGS_SLOT_10: "sec-ten",
++		PATH: "/tmp/evil",
++		LD_PRELOAD: "/tmp/evil.so",
++		CGS_SLOT_11: "ignored",
++		CGS_SLOT_2: 123,
++	}));
++
++	expect(readCgsExecutionSlotEnv()).toEqual({
++		CGS_SLOT_1: "sec-one",
++		CGS_SLOT_10: "sec-ten",
++	});
++	expect(readCgsExecutionSlotPatch()).toEqual({
++		CGS_SLOT_1: "sec-one",
++		CGS_SLOT_2: null,
++		CGS_SLOT_3: null,
++		CGS_SLOT_4: null,
++		CGS_SLOT_5: null,
++		CGS_SLOT_6: null,
++		CGS_SLOT_7: null,
++		CGS_SLOT_8: null,
++		CGS_SLOT_9: null,
++		CGS_SLOT_10: "sec-ten",
++	});
++});
++
++test("sendCustomMessage with display:true and excludeFromContext:true emits immediately during tool phase without entering LLM context", async () => {
++	const tempDir = TempDir.createSync("@pi-sg-card-");
++	const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
++	authStorage.keys.setRuntime("openai", "openai-test-key");
++	let session: AgentSession | undefined;
++	try {
++		const model = createMockModel({ provider: "openai", id: "gpt-test" }).model;
++		const contexts: Context[] = [];
++		const timeline: string[] = [];
++		const releaseTool = Promise.withResolvers<void>();
++		const toolStarted = Promise.withResolvers<void>();
++		const dummyTool = {
++			name: "dummy",
++			label: "dummy",
++			description: "dummy",
++			parameters: Type.Object({}),
++			async execute() {
++				toolStarted.resolve();
++				await releaseTool.promise;
++				return { content: [{ type: "text" as const, text: "ran" }], details: {} };
++			},
++		};
++		const agent = new Agent({
++			getApiKey: () => "test-key",
++			initialState: { model, systemPrompt: ["Test"], tools: [dummyTool], messages: [] },
++			convertToLlm,
++			streamFn: (_m, context) => {
++				const call = contexts.push(context);
++				const message: AssistantMessage = {
++					role: "assistant",
++					content:
++						call === 1
++							? [{ type: "toolCall", id: "tc1", name: "dummy", arguments: {} }]
++							: [{ type: "text", text: "done" }],
++					api: model.api,
++					provider: model.provider,
++					model: model.id,
++					usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
++					stopReason: call === 1 ? "toolUse" : "stop",
++					timestamp: Date.now(),
++				};
++				const stream = new AssistantMessageEventStream();
++				queueMicrotask(() => {
++					stream.push({ type: "start", partial: message });
++					stream.push({ type: "done", reason: call === 1 ? "toolUse" : "stop", message });
++				});
++				return stream;
++			},
++		});
++		const settings = Settings.isolated({ "compaction.enabled": false, "todo.enabled": false });
++		settings.setModelRole("default", `${model.provider}/${model.id}`);
++		const sessionManager = SessionManager.inMemory(tempDir.path());
++		session = new AgentSession({
++			agent,
++			sessionManager,
++			settings,
++			modelRegistry: new ModelRegistry(authStorage),
++			toolRegistry: new Map([["dummy", dummyTool]]),
++		});
++		session.subscribe(event => {
++			if (event.type === "message_end" && event.message.role === "custom") {
++				timeline.push(`custom:${event.message.customType}`);
++			} else if (event.type === "agent_end") {
++				timeline.push("agent_end");
++			}
++		});
++
++		const run = session.prompt("go");
++		await toolStarted.promise;
++		const startedTurn = await session.sendCustomMessage({
++			customType: "cgs-safeguard",
++			content: "Safeguard · approved",
++			display: true,
++			excludeFromContext: true,
++			details: { kind: "audit", outcome: "approved" },
++		});
++		expect(startedTurn).toBe(false);
++		expect(timeline).toEqual(["custom:cgs-safeguard"]);
++		releaseTool.resolve();
++		await run;
++		await session.waitForIdle();
++		expect(timeline).toEqual(["custom:cgs-safeguard", "agent_end"]);
++		expect(contexts).toHaveLength(2);
++		expect(JSON.stringify(contexts[1]!.messages)).not.toContain("cgs-safeguard");
++		expect(
++			sessionManager.getBranch().filter(e => e.type === "custom_message").map(e => [e.customType, e.excludeFromContext]),
++		).toEqual([["cgs-safeguard", true]]);
++	} finally {
++		await session?.dispose();
++		authStorage.close();
++		tempDir.removeSync();
++	}
++});
+diff --git a/packages/coding-agent/test/eval-prelude-guides.test.ts b/packages/coding-agent/test/eval-prelude-guides.test.ts
+index c1e20f7..781fd07 100644
+--- a/packages/coding-agent/test/eval-prelude-guides.test.ts
++++ b/packages/coding-agent/test/eval-prelude-guides.test.ts
+@@ -48,7 +48,7 @@ describe("Eval first-call guide messages", () => {
+ 			modelRegistry,
+ 			sessionManager,
+ 			toolNames,
+-			settings: Settings.isolated({
++			settings: Settings.isolated({ "tools.approvalMode": "yolo",
+ 				"browser.enabled": true,
+ 				"browser.headless": true,
+ 				"browser.relay": false,
+diff --git a/packages/coding-agent/test/eval-preludes.test.ts b/packages/coding-agent/test/eval-preludes.test.ts
+index cbae2f0..d69aa05 100644
+--- a/packages/coding-agent/test/eval-preludes.test.ts
++++ b/packages/coding-agent/test/eval-preludes.test.ts
+@@ -12,7 +12,7 @@ function makeSession(getEvalPreludes: () => EvalPreludeDefinition[]): ToolSessio
+ 		hasUI: false,
+ 		getSessionFile: () => null,
+ 		getSessionSpawns: () => null,
+-		settings: Settings.isolated(),
++		settings: Settings.isolated({ "tools.approvalMode": "yolo" }),
+ 		getEvalPreludes,
+ 	};
+ }
+diff --git a/packages/coding-agent/test/eval/browser-prelude-facade.test.ts b/packages/coding-agent/test/eval/browser-prelude-facade.test.ts
+index b53f74f..4ce35cc 100644
+--- a/packages/coding-agent/test/eval/browser-prelude-facade.test.ts
++++ b/packages/coding-agent/test/eval/browser-prelude-facade.test.ts
+@@ -66,7 +66,7 @@ function makeSession(getPreludes?: () => readonly EvalPreludeDefinition[]): Tool
+ 		hasUI: false,
+ 		getSessionFile: () => null,
+ 		getSessionSpawns: () => null,
+-		settings: Settings.isolated({
++		settings: Settings.isolated({ "tools.approvalMode": "yolo",
+ 			// Managed Chromium, whether or not omp's WebKit engine is installed on this machine.
+ 			"browser.webkit": false,
+ 			"browser.enabled": true,
+diff --git a/packages/coding-agent/test/eval/dsm-prelude.test.ts b/packages/coding-agent/test/eval/dsm-prelude.test.ts
+index 4580ab8..d7a9758 100644
+--- a/packages/coding-agent/test/eval/dsm-prelude.test.ts
++++ b/packages/coding-agent/test/eval/dsm-prelude.test.ts
+@@ -236,7 +236,7 @@ async function fixture(maxTimeout = 0) {
+ 			hasUI: false,
+ 			getSessionFile: () => null,
+ 			getSessionSpawns: () => null,
+-			settings: Settings.isolated({ "tools.maxTimeout": maxTimeout }),
++			settings: Settings.isolated({ "tools.approvalMode": "yolo", "tools.maxTimeout": maxTimeout }),
+ 			registerDisposeCallback: callback => {
+ 				callbacks.add(callback);
+ 				return () => {
+diff --git a/packages/coding-agent/test/eval/prelude-runtime.test.ts b/packages/coding-agent/test/eval/prelude-runtime.test.ts
+index a159590..3c82a9c 100644
+--- a/packages/coding-agent/test/eval/prelude-runtime.test.ts
++++ b/packages/coding-agent/test/eval/prelude-runtime.test.ts
+@@ -56,7 +56,7 @@ function session(getPreludes: () => readonly EvalPreludeDefinition[]): ToolSessi
+ 		hasUI: false,
+ 		getSessionFile: () => null,
+ 		getSessionSpawns: () => null,
+-		settings: Settings.isolated(),
++		settings: Settings.isolated({ "tools.approvalMode": "yolo" }),
+ 		getEvalPreludes: getPreludes,
+ 	};
+ }
+diff --git a/packages/coding-agent/test/eval/startup-warning.test.ts b/packages/coding-agent/test/eval/startup-warning.test.ts
+index c79ac87..d80ec41 100644
+--- a/packages/coding-agent/test/eval/startup-warning.test.ts
++++ b/packages/coding-agent/test/eval/startup-warning.test.ts
+@@ -8,7 +8,7 @@ import {
+ 	resolvePythonEvalWarning,
+ } from "@oh-my-pi/pi-coding-agent/eval/startup-warning";
+ 
+-const FIX_HINT = "Install Python 3.8+ or set python.interpreter, then verify with `omp setup python --check`.";
++const CHECK_COMMAND = "`cgs setup python --check`";
+ const CWD = "/tmp/eval-startup-warning";
+ 
+ let savedPiPy: string | undefined;
+@@ -39,16 +39,18 @@ afterEach(() => {
+ describe("resolvePythonEvalWarning", () => {
+ 	it("falls back to JavaScript when Python is missing and JS eval is on", async () => {
+ 		mockProbe();
+-		expect(await resolvePythonEvalWarning({ cwd: CWD, settings: Settings.isolated() })).toBe(
+-			`Python eval unavailable (Python executable not found on PATH); eval will run JavaScript only. ${FIX_HINT}`,
+-		);
++		const warning = await resolvePythonEvalWarning({ cwd: CWD, settings: Settings.isolated() });
++		expect(warning).toContain("Python executable not found on PATH");
++		expect(warning).toContain("JavaScript only");
++		expect(warning).toContain(CHECK_COMMAND);
+ 	});
+ 
+ 	it("reports no eval backend when Python is missing and JS eval is off", async () => {
+ 		mockProbe();
+-		expect(await resolvePythonEvalWarning({ cwd: CWD, settings: Settings.isolated({ "eval.js": false }) })).toBe(
+-			`Eval tool unavailable: Python executable not found on PATH, and JavaScript eval is disabled. ${FIX_HINT}`,
+-		);
++		const warning = await resolvePythonEvalWarning({ cwd: CWD, settings: Settings.isolated({ "eval.js": false }) });
++		expect(warning).toContain("Python executable not found on PATH");
++		expect(warning).toContain("JavaScript eval is disabled");
++		expect(warning).toContain(CHECK_COMMAND);
+ 	});
+ 
+ 	it("stays silent without probing when Python eval is intentionally disabled", async () => {
+@@ -71,7 +73,7 @@ describe("resolvePythonEvalWarning", () => {
+ 		expect(reason).not.toContain(os.homedir());
+ 		expect(reason).not.toMatch(/[\t\x1b]/);
+ 		expect(Bun.stringWidth(reason ?? "")).toBeLessThanOrEqual(100);
+-		expect(warning).toEndWith(FIX_HINT);
++		expect(warning).toContain(CHECK_COMMAND);
+ 	});
+ });
+ 
+diff --git a/packages/coding-agent/test/extensibility/cgs-agent-tools-host.test.ts b/packages/coding-agent/test/extensibility/cgs-agent-tools-host.test.ts
+new file mode 100644
+index 0000000..1cb7eb9
+--- /dev/null
++++ b/packages/coding-agent/test/extensibility/cgs-agent-tools-host.test.ts
+@@ -0,0 +1,204 @@
++import { afterEach, describe, expect, it } from "bun:test";
++import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
++import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
++import { createCgsAgentToolsHost } from "@oh-my-pi/pi-coding-agent/extensibility/cgs-agent-tools-host";
++import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
++import { cfgTaskAgentModelOverrides } from "@oh-my-pi/pi-coding-agent/task/settings";
++import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
++
++const target = createMockModel({ id: "target" });
++const other = createMockModel({ id: "other" });
++const registry = {
++	getAvailable: (kind?: string) => (kind === "chat" ? [target, other] : [target, other]),
++	getAll: () => [target, other],
++};
++
++function role(name: string, model?: string[], source: AgentDefinition["source"] = "user"): AgentDefinition {
++	return {
++		name,
++		description: `${name} role`,
++		systemPrompt: `${name} instructions`,
++		source,
++		...(model ? { model } : {}),
++	};
++}
++
++function host(settings: Settings, agents: AgentDefinition[], instanceKey: string | null = "live:main") {
++	return createCgsAgentToolsHost({
++		getSession: () =>
++			instanceKey === null
++				? undefined
++				: { instanceKey, effectiveExtensionRoots: { explicit: [], configured: [], mode: "merge", configuredLevel: "user" } },
++		getCwd: () => "/tmp/project",
++		settings,
++		modelRegistry: registry,
++		getModel: () => target,
++		loadAgents: async () => agents,
++	});
++}
++
++function child(id: string, parentId: string, options: Partial<Parameters<AgentRegistry["register"]>[0]> = {}) {
++	return AgentRegistry.global().register({
++		id,
++		displayName: id,
++		kind: "sub",
++		parentId,
++		session: null,
++		status: "parked",
++		...options,
++	});
++}
++
++afterEach(() => {
++	AgentRegistry.resetGlobalForTests();
++});
++
++describe("CGS Claude agent tools host", () => {
++	it("reports configured source, frontmatter selectors, and effective selectors without guessing a record layer", async () => {
++		const agents = [role("reviewer", ["mock/other"], "project"), role("plain"), role("frontmatter", ["mock/other"])];
++		const settings = Settings.isolated({ "task.agentModelOverrides": { reviewer: "mock/target" } });
++		const api = host(settings, agents);
++
++		const roles = await api.listRoles();
++		const reviewer = roles.find(entry => entry.name === "reviewer");
++		expect(reviewer).toMatchObject({
++			configuredSelector: "mock/target",
++			configuredSource: "task.agentModelOverrides",
++			agentSelectors: ["mock/other"],
++			effectiveSelectors: ["mock/target"],
++			source: "project",
++		});
++		expect(roles.find(entry => entry.name === "plain")).toMatchObject({
++			configuredSelector: null,
++			configuredSource: "inherited",
++			effectiveSelectors: ["mock/target"],
++		});
++		expect(roles.find(entry => entry.name === "frontmatter")).toMatchObject({
++			configuredSelector: "mock/other",
++			configuredSource: "agent-frontmatter",
++			effectiveSelectors: ["mock/other"],
++		});
++	});
++
++	it("writes a session-only role model without changing the persisted default, and default writes keep other session picks", async () => {
++		const agents = [role("reviewer"), role("plain")];
++		const settings = Settings.isolated({ "task.agentModelOverrides": { reviewer: "mock/target" } });
++		const api = host(settings, agents);
++
++		await api.setRoleModel({ agent: "plain", selector: "mock/other", scope: "session" });
++		expect(cfgTaskAgentModelOverrides.get(settings).plain).toBe("mock/other");
++		expect(cfgTaskAgentModelOverrides.get(settings).reviewer).toBe("mock/target");
++
++		await api.setRoleModel({ agent: "reviewer", selector: "mock/target", scope: "default" });
++		expect(cfgTaskAgentModelOverrides.get(settings).reviewer).toBe("mock/target");
++		expect(cfgTaskAgentModelOverrides.get(settings).plain).toBe("mock/other");
++		const roles = await api.listRoles();
++		expect(roles.find(entry => entry.name === "reviewer")?.configuredSelector).toBe("mock/target");
++		expect(roles.find(entry => entry.name === "plain")?.configuredSelector).toBe("mock/other");
++
++		const cleared = await api.setRoleModel({ agent: "plain", selector: null, scope: "session" });
++		expect(cleared.selector).toBeNull();
++		expect(cfgTaskAgentModelOverrides.get(settings).plain).toBeUndefined();
++		expect(cfgTaskAgentModelOverrides.get(settings).reviewer).toBe("mock/target");
++	});
++
++	it("rejects nonexact, unavailable, and unknown-role selectors without writing", async () => {
++		const settings = Settings.isolated({ "task.agentModelOverrides": { reviewer: "mock/target" } });
++		const api = host(settings, [role("reviewer")]);
++		const before = cfgTaskAgentModelOverrides.get(settings);
++
++		for (const selector of ["target", "@task", "mock/*", "mock/missing"]) {
++			await expect(api.setRoleModel({ agent: "reviewer", selector, scope: "session" })).rejects.toThrow();
++		}
++		await expect(api.setRoleModel({ agent: "nobody", selector: "mock/target", scope: "session" })).rejects.toThrow(
++			/Known roles/,
++		);
++		expect(cfgTaskAgentModelOverrides.get(settings)).toEqual(before);
++	});
++
++	it("checks per-spawn selectors with the existing task approval policy and allowlist", async () => {
++		const settings = Settings.isolated({
++			"task.perCallModel": "on",
++			modelRoles: { review: "mock/target" },
++		});
++		const api = host(settings, [role("reviewer")]);
++
++		expect(await api.checkSpawnModel("reviewer", "mock/target")).toMatchObject({ approved: true });
++		expect(await api.checkSpawnModel("reviewer", "mock/other")).toMatchObject({ approved: false });
++		expect(await api.checkSpawnModel("reviewer", "target")).toMatchObject({ approved: false });
++		expect((await api.checkSpawnModel("reviewer", "target")).reason).toContain("invalid");
++
++		const narrowed = Settings.isolated({
++			"task.perCallModel": "on",
++			modelRoles: { review: "mock/target" },
++			"task.perCallModelAllow": ["mock/other"],
++		});
++		const narrowedApi = host(narrowed, [role("reviewer")]);
++		expect(await narrowedApi.checkSpawnModel("reviewer", "mock/target")).toMatchObject({ approved: false });
++		expect(narrowedApi.perSpawnSelectors()).toMatchObject({ allowlist: ["mock/other"], selectors: [] });
++
++		const off = Settings.isolated({ "task.perCallModel": "off" });
++		expect(host(off, [role("reviewer")]).perSpawnSelectors()).toBeNull();
++		expect((await host(off, [role("reviewer")]).checkSpawnModel("reviewer", "mock/target")).approved).toBe(false);
++	});
++
++	it("lists only this agent's direct subagents and only observed models", () => {
++		AgentRegistry.global().register({
++			id: "Main",
++			displayName: "Main",
++			kind: "main",
++			session: { instanceKey: "live:main" } as never,
++			status: "running",
++		});
++		child("child-served", "Main", {
++			parentSessionKey: "live:main",
++			status: "running",
++			session: {
++				model: other,
++				servingModel: { selector: "mock/target", isFallback: false },
++			} as never,
++		});
++		child("child-configured", "Main", {
++			parentSessionKey: "live:main",
++			status: "running",
++			session: { model: other } as never,
++		});
++		child("child-completed", "Main", {
++			parentSessionKey: "live:main",
++			status: "parked",
++			history: { agent: "reviewer", resolvedModel: "mock/other", resolvedModelIsFallback: true },
++		});
++		child("wrong-session", "Main", {
++			parentSessionKey: "live:other",
++			status: "running",
++			session: { servingModel: { selector: "mock/other", isFallback: false } } as never,
++		});
++		child("unrelated", "Other", {
++			parentSessionKey: "live:other",
++			status: "running",
++			session: { servingModel: { selector: "mock/other", isFallback: false } } as never,
++		});
++
++		const runs = host(Settings.isolated({}), [role("reviewer")]).listRuns();
++		expect(runs.map(run => run.id)).toEqual(["child-completed", "child-configured", "child-served"]);
++		expect(runs.find(run => run.id === "child-served")).toMatchObject({
++			model: "mock/target",
++			modelSource: "live",
++			phase: "running",
++		});
++		expect(runs.find(run => run.id === "child-completed")).toMatchObject({
++			model: "mock/other",
++			modelSource: "history",
++			phase: "completed",
++			modelIsFallback: true,
++		});
++		// A configured session model that never served a request is not an observed model.
++		expect(runs.find(run => run.id === "child-configured")).toMatchObject({
++			model: null,
++			modelSource: "none",
++		});
++		expect(runs.some(run => run.id === "unrelated")).toBe(false);
++		expect(runs.some(run => run.id === "wrong-session")).toBe(false);
++		expect(host(Settings.isolated({}), [], null).listRuns()).toEqual([]);
++	});
++});
+diff --git a/packages/coding-agent/test/fixtures/fake-language-server.ts b/packages/coding-agent/test/fixtures/fake-language-server.ts
+index bc93e7b..81ff8b4 100644
+--- a/packages/coding-agent/test/fixtures/fake-language-server.ts
++++ b/packages/coding-agent/test/fixtures/fake-language-server.ts
+@@ -4,7 +4,7 @@
+  * private methods:
+  *
+  * - `fake/state` (request): pid, ppid, initialize count, open/closed documents,
+- *   every request id it received, and the `FAKE_LS_MARK` / `OMP_DAEMON_DIR`
++ *   every request id it received, and the `FAKE_LS_MARK` / `CGS_DAEMON_DIR`
+  *   values of its own environment.
+  * - `fake/echo` (request, `{ value, hold? }`): answers `{ value }`; with `hold`
+  *   the answer waits for a `fake/release` notification.
+@@ -98,7 +98,7 @@ async function handle(message: Message): Promise<void> {
+ 				requestIds,
+ 				env: {
+ 					mark: process.env.FAKE_LS_MARK ?? null,
+-					daemonDir: process.env.OMP_DAEMON_DIR ?? null,
++					daemonDir: process.env.CGS_DAEMON_DIR ?? null,
+ 				},
+ 			});
+ 			return;
+diff --git a/packages/coding-agent/test/issue-5764-registertool-loadmode.test.ts b/packages/coding-agent/test/issue-5764-registertool-loadmode.test.ts
+index 706e286..55de581 100644
+--- a/packages/coding-agent/test/issue-5764-registertool-loadmode.test.ts
++++ b/packages/coding-agent/test/issue-5764-registertool-loadmode.test.ts
+@@ -94,6 +94,27 @@ describe("issue #5764: registerTool loadMode default", () => {
+ 		expect(isMountableAsToolCommand(adapter)).toBe(true);
+ 	});
+ 
++	it("RegisteredToolAdapter exposes providerScope to request filtering", () => {
++		const runner = {} as ExtensionRunner;
++		const adapter = new RegisteredToolAdapter(
++			{
++				definition: {
++					name: "claude_only",
++					label: "Claude Only",
++					description: "provider scoped",
++					parameters: emptySchema,
++					loadMode: "essential",
++					providerScope: ["cgs-claude"],
++					execute: noopExecute,
++				},
++				extensionPath: "<test>",
++				sourceInfo: extensionToolSourceInfo({ name: "claude_only" }, "<test>"),
++			},
++			runner,
++		);
++		expect(adapter.providerScope).toEqual(["cgs-claude"]);
++	});
++
+ 	it("CustomToolAdapter keeps a re-registered essential built-in essential", () => {
+ 		const adapter = new CustomToolAdapter(
+ 			{
+diff --git a/packages/coding-agent/test/sdk-tool-activation.test.ts b/packages/coding-agent/test/sdk-tool-activation.test.ts
+index fce4624..324135f 100644
+--- a/packages/coding-agent/test/sdk-tool-activation.test.ts
++++ b/packages/coding-agent/test/sdk-tool-activation.test.ts
+@@ -137,7 +137,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
+ 		agentDir: tempDir,
+ 		modelRegistry,
+ 		sessionManager: SessionManager.inMemory(),
+-		settings: Settings.isolated(),
++		settings: Settings.isolated({ "tools.approvalMode": "yolo" }),
+ 		model: getBundledModel("openai", "gpt-4o-mini"),
+ 		disableExtensionDiscovery: true,
+ 		skills: [],
+@@ -171,6 +171,32 @@ describe("createAgentSession defaultInactive tool activation", () => {
+ 		removeSyncWithRetries(registryAuthDir);
+ 	});
+ 
++	it("hides Instant delegation tools from the roster and eval and restores them after a model switch", async () => {
++		const paid = requireBundledModel("openai", "gpt-4o-mini");
++		const instant = { ...paid, id: "test-instant", capabilities: { ...paid.capabilities, instant: true } };
++		modelRegistry.authStorage.keys.setRuntime("openai", "test-key");
++		const { session } = await createAgentSession({
++			...baseOptions(makeTempDir()),
++			model: instant,
++			toolNames: ["read", "task", "eval"],
++		});
++		try {
++			expect(session.getEnabledToolNames()).toContain("eval");
++			expect(session.getEnabledToolNames()).not.toContain("task");
++			expect(session.getAllToolNames()).not.toContain("task");
++			expect(session.getEvalBridgeToolNames()).not.toContain("task");
++			expect(session.getToolForEvalBridge("task")).toBeUndefined();
++			await session.setActiveToolsByName(session.getEnabledToolNames());
++			await session.setModel(paid);
++			expect(session.getEnabledToolNames()).toContain("task");
++			await session.setModel(instant);
++			expect(session.getEnabledToolNames()).not.toContain("task");
++		} finally {
++			await session.dispose();
++			modelRegistry.authStorage.keys.removeRuntime("openai");
++		}
++	});
++
+ 	it("excludes defaultInactive extension tools from the initial active set unless explicitly requested", async () => {
+ 		const tempDir = makeTempDir();
+ 
+@@ -2524,7 +2550,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
+ 		// Driven through the real SDK session rather than a fabricated ToolCommandState,
+ 		// because the absence of that state is precisely what is under test.
+ 		const tempDir = makeTempDir();
+-		const settings = Settings.isolated();
++		const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+ 		cfgToolsCommands.set(settings, false);
+ 
+ 		await withProviderAuth(["openai"], async () => {
+diff --git a/packages/coding-agent/test/task/prompt-cache.test.ts b/packages/coding-agent/test/task/prompt-cache.test.ts
+index 3899640..e732fde 100644
+--- a/packages/coding-agent/test/task/prompt-cache.test.ts
++++ b/packages/coding-agent/test/task/prompt-cache.test.ts
+@@ -303,7 +303,7 @@ describe("task sibling prompt-cache routing", () => {
+ 					providerPromptCacheKey: parentCacheKey,
+ 					taskPromptCacheKey: parentTaskKey,
+ 					sessionManager: SessionManager.create(directory.path(), directory.join("parent")),
+-					settings: Settings.isolated({
++					settings: Settings.isolated({ "tools.approvalMode": "yolo",
+ 						"async.enabled": false,
+ 						"task.structured": true,
+ 						"marketplace.autoUpdate": "off",
+@@ -504,7 +504,7 @@ describe("task sibling prompt-cache routing", () => {
+ 					providerSessionId: lineage,
+ 					providerPromptCacheKey: "",
+ 					sessionManager: SessionManager.create(directory.path(), directory.join(lineage)),
+-					settings: Settings.isolated({
++					settings: Settings.isolated({ "tools.approvalMode": "yolo",
+ 						"async.enabled": false,
+ 						"task.structured": true,
+ 						"marketplace.autoUpdate": "off",
+@@ -567,7 +567,7 @@ describe("task sibling prompt-cache routing", () => {
+ 		const optedModel = modelRegistry.find("opencode-go", "gpt-6-luna");
+ 		if (!initialModel) throw new Error("Model missing from offline catalog fixture: openai/gpt-5.4");
+ 		if (!optedModel) throw new Error("Model missing from offline catalog fixture: opencode-go/gpt-6-luna");
+-		const sessionSettings = Settings.isolated({
++		const sessionSettings = Settings.isolated({ "tools.approvalMode": "yolo",
+ 			"async.enabled": false,
+ 			"task.structured": true,
+ 			"marketplace.autoUpdate": "off",
+@@ -793,7 +793,7 @@ describe("task sibling prompt-cache routing", () => {
+ 					modelPatternParentFallback: `${provider}/${modelId}`,
+ 					taskPromptCacheKey: "parent:task",
+ 					sessionManager: SessionManager.inMemory(directory.path()),
+-					settings: Settings.isolated({
++					settings: Settings.isolated({ "tools.approvalMode": "yolo",
+ 						"async.enabled": false,
+ 						"marketplace.autoUpdate": "off",
+ 						"compaction.enabled": false,
+@@ -875,7 +875,7 @@ describe("task sibling prompt-cache routing", () => {
+ 				providerPromptCacheKey: "configured-child",
+ 				taskPromptCacheKey: "parent:task",
+ 				sessionManager: SessionManager.inMemory(directory.path()),
+-				settings: Settings.isolated({
++				settings: Settings.isolated({ "tools.approvalMode": "yolo",
+ 					"async.enabled": false,
+ 					"marketplace.autoUpdate": "off",
+ 					"compaction.enabled": false,
+diff --git a/packages/coding-agent/test/tools/approval-mode.test.ts b/packages/coding-agent/test/tools/approval-mode.test.ts
+index 7134548..07fccf4 100644
+--- a/packages/coding-agent/test/tools/approval-mode.test.ts
++++ b/packages/coding-agent/test/tools/approval-mode.test.ts
+@@ -14,6 +14,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
+ import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+ 
+ const BASE_SETTINGS = {
++	"tools.approvalMode": "yolo" as const,
+ 	"async.enabled": false,
+ 	"bash.autoBackground.enabled": false,
+ 	"bashInterceptor.enabled": false,
+@@ -87,7 +88,7 @@ describe("tools.approvalMode setting", () => {
+ 		return bash;
+ 	}
+ 
+-	it("yolo mode (default) bypasses approval for non-overriding tool calls", async () => {
++	it("explicit yolo mode bypasses approval for non-overriding tool calls", async () => {
+ 		const settings = approvalSettings();
+ 		const result = await bashTool().execute("yolo", { command: "echo ok" }, undefined, undefined, {
+ 			settings,
+@@ -102,7 +103,7 @@ describe("tools.approvalMode setting", () => {
+ 
+ 	it("missing execute-time context fails closed for an exec-tier tool", async () => {
+ 		// Explicit empty context: no settings and no --auto-approve. Omitting the
+-		// argument inherits the session runner's settings (schema default yolo),
++		// argument inherits the session runner's settings (explicit yolo),
+ 		// which is the live-session path used by direct execute() callers.
+ 		await expect(
+ 			bashTool().execute("no-context", { command: "echo leaked" }, undefined, undefined, {} as AgentToolContext),
+diff --git a/packages/coding-agent/test/tools/approval.test.ts b/packages/coding-agent/test/tools/approval.test.ts
+index a24ba63..5fcad31 100644
+--- a/packages/coding-agent/test/tools/approval.test.ts
++++ b/packages/coding-agent/test/tools/approval.test.ts
+@@ -1436,9 +1436,9 @@ describe("resolveApprovalFromContext fail-closed default", () => {
+ 		});
+ 	});
+ 
+-	it("keeps the schema default yolo when settings exist but approvalMode is unset", () => {
++	it("keeps the schema default always-ask when settings exist but approvalMode is unset", () => {
+ 		expect(resolveApprovalFromContext({ settings: Settings.isolated() })).toEqual({
+-			approvalMode: "yolo",
++			approvalMode: "always-ask",
+ 			userPolicies: {},
+ 		});
+ 	});
+diff --git a/packages/coding-agent/test/tools/browser-open-download.test.ts b/packages/coding-agent/test/tools/browser-open-download.test.ts
+index 271f0c0..5828f0a 100644
+--- a/packages/coding-agent/test/tools/browser-open-download.test.ts
++++ b/packages/coding-agent/test/tools/browser-open-download.test.ts
+@@ -29,7 +29,7 @@ function createBrowserHost() {
+ 		hasUI: false,
+ 		getSessionFile: () => null,
+ 		getSessionSpawns: () => "*",
+-		settings: Settings.isolated({
++		settings: Settings.isolated({ "tools.approvalMode": "yolo",
+ 			// Managed Chromium, whether or not omp's WebKit engine is installed on this machine.
+ 			"browser.webkit": false,
+ 			"browser.enabled": true,
+@@ -66,7 +66,7 @@ describe("browser open during first-use Chromium download", () => {
+ 				hasUI: false,
+ 				getSessionFile: () => null,
+ 				getSessionSpawns: () => null,
+-				settings: Settings.isolated({
++				settings: Settings.isolated({ "tools.approvalMode": "yolo",
+ 					"browser.webkit": false,
+ 					"async.enabled": false,
+ 					"browser.cmux": false,
+diff --git a/packages/coding-agent/test/tools/browser-relay-bridge.test.ts b/packages/coding-agent/test/tools/browser-relay-bridge.test.ts
+index 6d44778..60ed46f 100644
+--- a/packages/coding-agent/test/tools/browser-relay-bridge.test.ts
++++ b/packages/coding-agent/test/tools/browser-relay-bridge.test.ts
+@@ -3253,7 +3253,7 @@ describe("RelayBridge download paths", () => {
+ 		const { cdp, id } = await askPath(bridge, ext);
+ 		expect(ext.rpcs("findDownload")).toEqual([]);
+ 		expect(cdp.messages.find(m => m.id === id)).toMatchObject({
+-			error: { message: expect.stringContaining("run `omp browser-relay install`") },
++			error: { message: expect.stringContaining("run `cgs browser-relay install`") },
+ 		});
+ 	});
+ });
+diff --git a/packages/coding-agent/test/tools/browser-screenshot-plus.test.ts b/packages/coding-agent/test/tools/browser-screenshot-plus.test.ts
+index e66b7a5..40362b0 100644
+--- a/packages/coding-agent/test/tools/browser-screenshot-plus.test.ts
++++ b/packages/coding-agent/test/tools/browser-screenshot-plus.test.ts
+@@ -20,7 +20,7 @@ function createHost(model?: Model) {
+ 		getSessionFile: () => null,
+ 		getSessionSpawns: () => "*",
+ 		getActiveModel: () => model,
+-		settings: Settings.isolated({
++		settings: Settings.isolated({ "tools.approvalMode": "yolo",
+ 			// Managed Chromium, whether or not omp's WebKit engine is installed on this machine.
+ 			"browser.webkit": false,
+ 			"browser.enabled": true,
+@@ -313,7 +313,7 @@ body { margin: 0; }
+ 				hasUI: false,
+ 				getSessionFile: () => null,
+ 				getSessionSpawns: () => null,
+-				settings: Settings.isolated({
++				settings: Settings.isolated({ "tools.approvalMode": "yolo",
+ 					"browser.webkit": false,
+ 					"browser.enabled": true,
+ 					"browser.headless": true,
+diff --git a/packages/coding-agent/test/tools/computer.test.ts b/packages/coding-agent/test/tools/computer.test.ts
+index b351750..ea10e0c 100644
+--- a/packages/coding-agent/test/tools/computer.test.ts
++++ b/packages/coding-agent/test/tools/computer.test.ts
+@@ -454,7 +454,7 @@ function toolSession(): ToolSession {
+ 	return {
+ 		cwd: import.meta.dir,
+ 		hasUI: false,
+-		settings: Settings.isolated({ "computer.enabled": true }),
++		settings: Settings.isolated({ "tools.approvalMode": "yolo", "computer.enabled": true }),
+ 		getSessionFile: () => null,
+ 		getSessionSpawns: () => null,
+ 	};
+@@ -2938,7 +2938,7 @@ function confirmationContext(confirm: NonNullable<AgentToolContext["ui"]>["confi
+ }
+ 
+ function policySession(settings: Record<string, unknown>): ToolSession {
+-	return { ...toolSession(), settings: Settings.isolated({ "computer.enabled": true, ...settings }) };
++	return { ...toolSession(), settings: Settings.isolated({ "tools.approvalMode": "yolo", "computer.enabled": true, ...settings }) };
+ }
+ 
+ describe("expanded computer APIs", () => {
+@@ -4784,7 +4784,7 @@ describe("computer.takeover opt-in modes, where omp decides", () => {
+ 
+ 	/** A prelude over a controller that only answers capabilities, recording the mode each request carried. */
+ 	function preludeFor(settings: Record<string, unknown>): { prelude: HostEvalPreludeDefinition; modes: string[] } {
+-		const session = { ...toolSession(), settings: Settings.isolated({ "computer.enabled": true, ...settings }) };
++		const session = { ...toolSession(), settings: Settings.isolated({ "tools.approvalMode": "yolo", "computer.enabled": true, ...settings }) };
+ 		const modes: string[] = [];
+ 		const prelude = createComputerPrelude(session, () => ({
+ 			async run() {
+diff --git a/packages/coding-agent/test/tools/context-tools-registration.test.ts b/packages/coding-agent/test/tools/context-tools-registration.test.ts
+index adec783..86a9db6 100644
+--- a/packages/coding-agent/test/tools/context-tools-registration.test.ts
++++ b/packages/coding-agent/test/tools/context-tools-registration.test.ts
+@@ -12,7 +12,7 @@ import { cfgAstGrepEnabled, cfgToolsCommands } from "@oh-my-pi/pi-coding-agent/t
+ import { cfgCompactionExperimentalContextManagement } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+ 
+ function createSession(enabled: boolean, restricted = false): ToolSession {
+-	const settings = Settings.isolated();
++	const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+ 	cfgCompactionExperimentalContextManagement.override(settings, enabled);
+ 	cfgToolsCommands.override(settings, false);
+ 	cfgAstGrepEnabled.override(settings, false);
+@@ -69,7 +69,7 @@ describe("experimental context tool registration", () => {
+ 				cwd: tempDir.path(),
+ 				agentDir: tempDir.path(),
+ 				sessionManager,
+-				settings: Settings.isolated({ "compaction.experimentalContextManagement": true }),
++				settings: Settings.isolated({ "tools.approvalMode": "yolo", "compaction.experimentalContextManagement": true }),
+ 				modelRegistry: new ModelRegistry(authStorage),
+ 				model: getBundledModel("openai", "gpt-4o-mini"),
+ 				toolNames: ["read", "grep"],
+diff --git a/packages/coding-agent/test/tools/web-search-gemini.test.ts b/packages/coding-agent/test/tools/web-search-gemini.test.ts
+index 5c27583..c7f1bec 100644
+--- a/packages/coding-agent/test/tools/web-search-gemini.test.ts
++++ b/packages/coding-agent/test/tools/web-search-gemini.test.ts
+@@ -6,6 +6,11 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
+ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+ import { serializeCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
+ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
++import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
++import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
++import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
++import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
++import { WebSearchTool } from "@oh-my-pi/pi-coding-agent/web/search";
+ import { GeminiProvider, searchGemini } from "@oh-my-pi/pi-coding-agent/web/search/providers/gemini";
+ 
+ const SSE_RESPONSE =
+@@ -137,7 +142,7 @@ describe("searchGemini tools serialization", () => {
+ 			answer: "Developer answer",
+ 			sources: [{ title: "Bun", url: "https://bun.sh" }],
+ 			searchQueries: ["latest Bun version"],
+-			usage: { inputTokens: 3, outputTokens: 4, totalTokens: 7 },
++			usage: { inputTokens: 3, outputTokens: 4, totalTokens: 7, searchRequests: 1 },
+ 		});
+ 	});
+ 
+@@ -425,3 +430,188 @@ describe("searchGemini tools serialization", () => {
+ 		expect(capturedRequest?.body?.requestType).toBeUndefined();
+ 	});
+ });
++
++describe("Gemini through web_search", () => {
++	const cgsModel = "gemini-3.1-flash-lite";
++	const cgsProvider = "cgs-antigravity";
++	const cgsBaseUrl = "http://cgsconnect.invalid/cgs-antigravity";
++	const nativeProvider = oauthModel.provider;
++	const nativeModel = oauthModel.id;
++	const cgsResponse = DEVELOPER_SSE_RESPONSE.replace(/^data: (.+)$/, 'data: {"response":$1}');
++	let authStorage: AuthStorage;
++
++	beforeEach(() => {
++		authStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
++	});
++
++	afterEach(() => {
++		vi.restoreAllMocks();
++		authStorage.close();
++	});
++
++	function toolSession(provider: string, model: string) {
++		const selector = `${provider}/${model}`;
++		const settings = Settings.isolated({ "retry.fallbackChains": { web: [selector] } });
++		settings.setModelRole("web", selector);
++		const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
++		if (provider === nativeProvider) {
++			// Supply the native roster without live provider discovery.
++			vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([{ ...oauthModel, webSearch: "gemini" }]);
++		}
++		const sessionManager = SessionManager.inMemory();
++		const tool = new WebSearchTool({
++			authStorage,
++			modelRegistry,
++			sessionManager,
++			getSessionId: () => sessionManager.getSessionId(),
++			settings,
++			cwd: process.cwd(),
++			hasUI: false,
++			getSessionFile: () => null,
++		} satisfies ToolSession);
++		return { tool, modelRegistry, sessionManager };
++	}
++
++	function registerCgs(modelRegistry: ModelRegistry) {
++		modelRegistry.registerProvider(cgsProvider, {
++			api: "google-gemini-cli",
++			baseUrl: cgsBaseUrl,
++			apiKey: JSON.stringify({ token: "fixture-cgs", projectId: "fixture-project" }),
++			headers: { "x-fixture-route": "tenant", "user-agent": "fixture-antigravity" },
++			models: [{ id: cgsModel, name: cgsModel, contextWindow: 1_000_000, maxTokens: 8192 }],
++		});
++	}
++
++	it("routes the configured CGS model through global fetch and journals grounded search usage", async () => {
++		const { tool, modelRegistry, sessionManager } = toolSession(cgsProvider, cgsModel);
++		registerCgs(modelRegistry);
++		const oauth = vi.spyOn(authStorage.oauth, "access");
++		const transport = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(cgsResponse));
++
++		const result = await tool.execute("search-call", {
++			query: "Bun releases",
++			google_search: { dynamicRetrievalConfig: { mode: "MODE_DYNAMIC" } },
++			code_execution: {},
++			url_context: {},
++		});
++
++		expect(oauth).not.toHaveBeenCalled();
++		expect(transport).toHaveBeenCalledTimes(1);
++		const [url, init] = transport.mock.calls[0]!;
++		expect(String(url)).toBe(`${cgsBaseUrl}/v1internal:streamGenerateContent?alt=sse`);
++		expect(Object.fromEntries(new Headers(init?.headers))).toMatchObject({
++			authorization: "Bearer fixture-cgs",
++			"accept-encoding": "gzip",
++			"user-agent": "fixture-antigravity",
++			"x-fixture-route": "tenant",
++		});
++		expect(JSON.parse(init?.body as string)).toMatchObject({
++			project: "fixture-project",
++			model: cgsModel,
++			userAgent: "antigravity",
++			request: {
++				systemInstruction: { role: "user" },
++				tools: [
++					{ googleSearch: { dynamicRetrievalConfig: { mode: "MODE_DYNAMIC" } } },
++					{ codeExecution: {} },
++					{ urlContext: {} },
++				],
++			},
++		});
++		expect(result.details?.error).toBeUndefined();
++		expect(result.details?.response).toMatchObject({
++			provider: "gemini",
++			sources: [{ title: "Bun", url: "https://bun.sh" }],
++			citations: [{ title: "Bun", url: "https://bun.sh", citedText: "Developer answer" }],
++			searchQueries: ["latest Bun version"],
++			usage: { inputTokens: 3, outputTokens: 4, totalTokens: 7, searchRequests: 1 },
++		});
++		expect(sessionManager.getEntries().filter(entry => entry.type === "model_usage")).toMatchObject([
++			{ purpose: "web-search", provider: cgsProvider, usage: { input: 3, output: 4, server: { webSearch: 1 } } },
++		]);
++	});
++
++	it("refreshes rejected native OAuth and resends the grounded request with the new bearer", async () => {
++		await authStorage.credentials.set(nativeProvider, [
++			{
++				type: "oauth",
++				access: "first-bearer",
++				refresh: "fixture-refresh",
++				expires: Date.now() + 60_000,
++				projectId: "first-project",
++			},
++		]);
++		const { tool, sessionManager } = toolSession(nativeProvider, nativeModel);
++		const access = vi
++			.spyOn(authStorage.oauth, "access")
++			.mockResolvedValueOnce({ accessToken: "first-bearer", projectId: "first-project" })
++			.mockResolvedValueOnce({ accessToken: "second-bearer", projectId: "second-project" });
++		const transport = vi
++			.spyOn(globalThis, "fetch")
++			.mockResolvedValueOnce(new Response("unauthorized", { status: 401 }))
++			.mockResolvedValueOnce(new Response(DEVELOPER_SSE_RESPONSE));
++		const signal = new AbortController().signal;
++
++		const result = await tool.execute("native-call", { query: "Bun releases" }, signal);
++		expect(result.details?.error).toBeUndefined();
++		expect(result.details?.response.sources).toEqual([{ title: "Bun", url: "https://bun.sh" }]);
++		expect(access).toHaveBeenCalledTimes(2);
++		expect(access).toHaveBeenLastCalledWith(
++			nativeProvider,
++			sessionManager.getSessionId(),
++			expect.objectContaining({ forceRefresh: true, rejectedAccessToken: "first-bearer", signal }),
++		);
++		expect(
++			transport.mock.calls.map(([, init]) => [
++				new Headers(init?.headers).get("authorization"),
++				JSON.parse(init?.body as string).project,
++			]),
++		).toEqual([
++			["Bearer first-bearer", "first-project"],
++			["Bearer second-bearer", "second-project"],
++		]);
++	});
++
++	it("does not send a request when the only search model lacks credentials", async () => {
++		const { tool } = toolSession(nativeProvider, nativeModel);
++		const transport = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected HTTP request"));
++		const result = await tool.execute("missing-call", { query: "Bun releases" });
++		expect(result.details?.error).toContain("Gemini web search is unavailable");
++		expect(transport).not.toHaveBeenCalled();
++	});
++
++	it("surfaces cancellation without retry or fallback", async () => {
++		const { tool, modelRegistry } = toolSession(cgsProvider, cgsModel);
++		registerCgs(modelRegistry);
++		const requested = Promise.withResolvers<AbortSignal>();
++		const transport = vi.spyOn(globalThis, "fetch").mockImplementation((_url, init) => {
++			const signal = init?.signal;
++			if (!signal) throw new Error("missing request signal");
++			requested.resolve(signal);
++			const { promise, reject } = Promise.withResolvers<Response>();
++			signal.addEventListener("abort", () => reject(signal.reason), { once: true });
++			return promise;
++		});
++		const controller = new AbortController();
++		const pending = tool.execute("cancelled-call", { query: "Bun releases" }, controller.signal);
++		const signal = await Promise.race([
++			requested.promise,
++			pending.then(() => {
++				throw new Error("search did not start a request");
++			}),
++		]);
++		controller.abort();
++		await expect(pending).rejects.toBeInstanceOf(ToolAbortError);
++		expect(signal.aborted).toBe(true);
++		expect(transport).toHaveBeenCalledTimes(1);
++	});
++
++	it("rejects a Gemini text-only answer as a search without sources", async () => {
++		const { tool, modelRegistry } = toolSession(cgsProvider, cgsModel);
++		registerCgs(modelRegistry);
++		vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(SSE_RESPONSE));
++		const result = await tool.execute("ungrounded-call", { query: "Bun releases" });
++		expect(result.details?.failures).toMatchObject([{ provider: "gemini", status: 204 }]);
++		expect(result.details?.error).toContain("returned no sources");
++	});
++});
+-- 
+2.47.3

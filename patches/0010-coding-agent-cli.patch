@@ -1,0 +1,2864 @@
+From 722ea774a255dd8bd691672c46b62e95de0365a9 Mon Sep 17 00:00:00 2001
+From: Creeper23456 <Creeper23456@outlook.com>
+Date: Sun, 13 Dec 2026 23:59:10 +0800
+Subject: [PATCH 10/13] coding-agent-cli
+
+Reason: Integrate distribution defaults, CLI startup, updates and diagnostics in host-owned paths.
+Upstream: not submitted; distribution integration (P4, P7, P14, P12, P16, P11, P17, P19, P20, P21, P22, P23, P29, P30, P31).
+Remove-when: the CLI supports distribution-specific bootstrap, diagnostics and updates.
+---
+ packages/coding-agent/CHANGELOG.cgs.md        |  16 +++
+ .../scripts/generate-docs-index.ts            |   1 +
+ packages/coding-agent/src/cli-commands.ts     |  36 ++----
+ packages/coding-agent/src/cli.ts              |  56 ++++++++-
+ .../coding-agent/src/cli/auth-broker-cli.ts   |   6 +-
+ .../coding-agent/src/cli/auth-gateway-cli.ts  |   6 +-
+ packages/coding-agent/src/cli/bench-cli.ts    |   4 +-
+ .../coding-agent/src/cli/browser-relay-cli.ts |   6 +-
+ packages/coding-agent/src/cli/cgs-release.ts  |  66 ++++++++++
+ packages/coding-agent/src/cli/collab-cli.ts   |   2 +-
+ packages/coding-agent/src/cli/flag-tables.ts  |  10 +-
+ .../src/cli/gallery-screenshot.ts             |   2 +-
+ packages/coding-agent/src/cli/git-tui.tsx     |   2 +-
+ .../coding-agent/src/cli/grievances-cli.ts    |   2 +-
+ packages/coding-agent/src/cli/help-extra.ts   |   2 +-
+ packages/coding-agent/src/cli/models-cli.ts   |   2 +-
+ packages/coding-agent/src/cli/plugin-cli.ts   |   2 +-
+ packages/coding-agent/src/cli/predict-cli.tsx |   4 +-
+ packages/coding-agent/src/cli/ps-cli.ts       |   4 +-
+ packages/coding-agent/src/cli/ps-data.ts      |   2 +-
+ packages/coding-agent/src/cli/render-cli.ts   |   2 +-
+ packages/coding-agent/src/cli/skill-cli.ts    |  30 ++---
+ packages/coding-agent/src/cli/skill-list.ts   |   2 +-
+ packages/coding-agent/src/cli/ssh-cli.ts      |   8 +-
+ packages/coding-agent/src/cli/ttsr-cli.ts     |   2 +-
+ packages/coding-agent/src/cli/update-cli.ts   |  91 +++++++-------
+ packages/coding-agent/src/cli/usage-cli.ts    |  19 +--
+ .../coding-agent/src/cli/worker-selectors.ts  |   2 +
+ packages/coding-agent/src/config.ts           |   2 +-
+ .../coding-agent/src/config/custom-models.ts  |   2 +
+ .../coding-agent/src/config/model-patch.ts    |   2 +
+ .../coding-agent/src/config/model-resolver.ts |   6 +-
+ .../coding-agent/src/debug/report-bundle.ts   |  10 +-
+ .../coding-agent/src/discovery/skillshare.ts  |   4 +-
+ packages/coding-agent/src/if-bench/index.ts   |   2 +-
+ packages/coding-agent/src/if-bench/runner.ts  |   2 +-
+ packages/coding-agent/src/index.ts            |   3 +
+ .../src/internal-urls/docs-index.ts           |   1 +
+ packages/coding-agent/src/main.ts             |  29 ++---
+ packages/coding-agent/src/sdk.ts              |  72 +++++++++--
+ packages/coding-agent/src/skillshare/pack.ts  |   2 +-
+ packages/coding-agent/src/utils/changelog.ts  |   2 +-
+ packages/coding-agent/src/vibe/runtime.ts     |   3 +
+ .../coding-agent/test/cgs-release.test.ts     |  54 ++++++++
+ .../test/cli-max-time-flag.test.ts            |   2 +-
+ .../test/cli-no-context-files.test.ts         |   1 +
+ .../cli-responses-websocket-recovery.test.ts  |   1 +
+ .../test/cli-unsettled-command.test.ts        |   6 +-
+ .../test/cli/build-service.test.ts            |  21 ++--
+ .../coding-agent/test/cli/completions.test.ts |   4 +-
+ .../coding-agent/test/cli/update-cli.test.ts  |  50 +++-----
+ .../test/command-report-text-mode.test.ts     |  31 ++++-
+ .../test/debug/raw-sse-report-bundle.test.ts  |   2 +-
+ .../test/debug/report-bundle-logs.test.ts     |  14 ++-
+ .../test/debug/report-bundle-sessions.test.ts |   2 +-
+ .../claude-plugins-mcp-timeout.test.ts        |   6 +-
+ .../test/discovery/claude-plugins.test.ts     |  18 +--
+ .../coding-agent/test/flag-tables.test.ts     |  10 +-
+ ...e-14518-malformed-plugin-overrides.test.ts |   2 +-
+ ...issue-4197-plugin-resolution-cache.test.ts |   2 +-
+ .../test/plugin-stale-lockfile-entry.test.ts  |   8 +-
+ .../test/plugin-unreadable-root.test.ts       |   2 +-
+ .../test/plugin-verb-launch-leak.test.ts      |  38 +++---
+ .../test/skill-url-plugin-upgrade.test.ts     |  16 +--
+ packages/coding-agent/test/update-cli.test.ts | 115 +++++++-----------
+ packages/coding-agent/test/usage-cli.test.ts  |  14 +--
+ .../coding-agent/test/utils/changelog.test.ts |   5 +-
+ 67 files changed, 599 insertions(+), 354 deletions(-)
+ create mode 100644 packages/coding-agent/CHANGELOG.cgs.md
+ create mode 100644 packages/coding-agent/src/cli/cgs-release.ts
+ create mode 100644 packages/coding-agent/test/cgs-release.test.ts
+
+diff --git a/packages/coding-agent/CHANGELOG.cgs.md b/packages/coding-agent/CHANGELOG.cgs.md
+new file mode 100644
+index 0000000..36bce37
+--- /dev/null
++++ b/packages/coding-agent/CHANGELOG.cgs.md
+@@ -0,0 +1,16 @@
++# Changelog
++
++CGS build of omp. Upstream's changelog is `CHANGELOG.md`; this file is what the startup changelog and `/changelog` show.
++
++## [19.1.1] - 2026-11-25
++
++### Added
++
++- CGS build: CGS logo and `cgs` wordmark on the welcome card.
++- Sign in to CGS from `/login`, with subscription channels registered by the pre-installed CGS extension.
++- `/cgs-doctor` and `/cgs-update` check and install the bundled components.
++
++### Changed
++
++- This build only updates from a CGS build service: `omp update` and the startup update check do nothing unless `PI_BUILD_URL` is set, so it is never replaced by stock omp.
++- Based on upstream omp v19.1.1 (`76b7d84`).
+diff --git a/packages/coding-agent/scripts/generate-docs-index.ts b/packages/coding-agent/scripts/generate-docs-index.ts
+index 25aa869..4c94291 100644
+--- a/packages/coding-agent/scripts/generate-docs-index.ts
++++ b/packages/coding-agent/scripts/generate-docs-index.ts
+@@ -25,6 +25,7 @@ export async function buildDocsIndexPayload(): Promise<DocsIndexPayload> {
+ 	const glob = new Glob("**/*.md");
+ 	const files: string[] = [];
+ 	for await (const relativePath of glob.scan(docsDir)) {
++		if (relativePath === "collab.md") continue;
+ 		files.push(relativePath.split(path.sep).join("/"));
+ 	}
+ 	files.sort();
+diff --git a/packages/coding-agent/src/cli-commands.ts b/packages/coding-agent/src/cli-commands.ts
+index 3efdbad..17cb1ce 100644
+--- a/packages/coding-agent/src/cli-commands.ts
++++ b/packages/coding-agent/src/cli-commands.ts
+@@ -77,13 +77,6 @@ export const commands: CommandEntry[] = [
+ 		load: () => import("./commands/cleanse").then(m => m.default),
+ 		help: commandHelp.cleanseHelp,
+ 	},
+-	{
+-		name: "collab",
+-		// Keep implementation imports behind the command boundary: this table is
+-		// also imported before profile bootstrap and by native-free worker entries.
+-		load: () => import("./commands/collab").then(m => m.default),
+-		help: commandHelp.collabHelp,
+-	},
+ 	{
+ 		name: "commit",
+ 		load: () => import("./commands/commit").then(m => m.default),
+@@ -160,11 +153,6 @@ export const commands: CommandEntry[] = [
+ 		load: () => import("./commands/install").then(m => m.default),
+ 		help: commandHelp.installHelp,
+ 	},
+-	{
+-		name: "join",
+-		load: () => import("./commands/join").then(m => m.default),
+-		help: commandHelp.joinHelp,
+-	},
+ 	{
+ 		name: "login",
+ 		load: () => import("./commands/login").then(m => m.default),
+@@ -345,22 +333,22 @@ export function isSubcommand(first: string | undefined): boolean {
+ // fires vs. when the argv still falls through to `launch`.
+ const RESERVED_TOP_LEVEL_WORDS: Record<string, string> = {
+ 	extensions:
+-		'`omp extensions` is not a management command. Use `omp plugin list` / `omp plugin install`, or run `omp launch extensions` if you meant to send "extensions" as a prompt.',
+-	list: '`omp list` is not a top-level command. Use `omp plugin list` to list installed plugins, or run `omp launch list` if you meant to send "list" as a prompt.',
++		'`cgs extensions` is not a management command. Use `cgs plugin list` / `cgs plugin install`, or run `cgs launch extensions` if you meant to send "extensions" as a prompt.',
++	list: '`cgs list` is not a top-level command. Use `cgs plugin list` to list installed plugins, or run `cgs launch list` if you meant to send "list" as a prompt.',
+ 	remove:
+-		'`omp remove` is not a top-level command. Use `omp plugin uninstall <name>` to remove a plugin, or run `omp launch remove` if you meant to send "remove" as a prompt.',
++		'`cgs remove` is not a top-level command. Use `cgs plugin uninstall <name>` to remove a plugin, or run `cgs launch remove` if you meant to send "remove" as a prompt.',
+ 	uninstall:
+-		'`omp uninstall` is not a top-level command. Use `omp plugin uninstall <name@marketplace>` to remove a plugin, or run `omp launch uninstall` if you meant to send "uninstall" as a prompt.',
++		'`cgs uninstall` is not a top-level command. Use `cgs plugin uninstall <name@marketplace>` to remove a plugin, or run `cgs launch uninstall` if you meant to send "uninstall" as a prompt.',
+ 	marketplace:
+-		'`omp marketplace` is not a top-level command. Use `omp plugin marketplace <add|remove|update|list>` to manage marketplaces, or run `omp launch marketplace` if you meant to send "marketplace" as a prompt.',
++		'`cgs marketplace` is not a top-level command. Use `cgs plugin marketplace <add|remove|update|list>` to manage marketplaces, or run `cgs launch marketplace` if you meant to send "marketplace" as a prompt.',
+ 	discover:
+-		'`omp discover` is not a top-level command. Use `omp plugin discover [marketplace]` to browse available plugins, or run `omp launch discover` if you meant to send "discover" as a prompt.',
++		'`cgs discover` is not a top-level command. Use `cgs plugin discover [marketplace]` to browse available plugins, or run `cgs launch discover` if you meant to send "discover" as a prompt.',
+ 	upgrade:
+-		'`omp upgrade` is not a top-level command. Use `omp plugin upgrade [name]` to upgrade plugins, or run `omp launch upgrade` if you meant to send "upgrade" as a prompt.',
++		'`cgs upgrade` is not a top-level command. Use `cgs plugin upgrade [name]` to upgrade plugins, or run `cgs launch upgrade` if you meant to send "upgrade" as a prompt.',
+ 	enable:
+-		'`omp enable` is not a top-level command. Use `omp plugin enable <name@marketplace>` to enable a plugin, or run `omp launch enable` if you meant to send "enable" as a prompt.',
++		'`cgs enable` is not a top-level command. Use `cgs plugin enable <name@marketplace>` to enable a plugin, or run `cgs launch enable` if you meant to send "enable" as a prompt.',
+ 	disable:
+-		'`omp disable` is not a top-level command. Use `omp plugin disable <name@marketplace>` to disable a plugin, or run `omp launch disable` if you meant to send "disable" as a prompt.',
++		'`cgs disable` is not a top-level command. Use `cgs plugin disable <name@marketplace>` to disable a plugin, or run `cgs launch disable` if you meant to send "disable" as a prompt.',
+ };
+ 
+ // Sub-actions that make `omp marketplace <sub>` unambiguously a management
+@@ -399,7 +387,7 @@ export function reservedTopLevelWordMessage(argv: readonly string[]): string | u
+ export type ResolvedCliArgv = { argv: string[] } | { error: string };
+ 
+ /**
+- * Index of the first argv token that names a registered subcommand, skipping
++ * Index of the first argv token that names a registered or retired subcommand, skipping
+  * leading global option flags (and any value they consume) with the same
+  * contract as the launch parser ({@link flagConsumesValue}). Returns -1 when
+  * scanning hits a non-subcommand positional, an end-of-options `--`, or the end
+@@ -409,7 +397,7 @@ function leadingSubcommandIndex(argv: string[]): number {
+ 	for (let index = 0; index < argv.length; index += 1) {
+ 		const arg = argv[index];
+ 		if (arg === "--") return -1;
+-		if (!arg.startsWith("-")) return isSubcommand(arg) ? index : -1;
++		if (!arg.startsWith("-")) return isSubcommand(arg) || arg === "join" || arg === "collab" ? index : -1;
+ 		if (flagConsumesValue(arg, argv[index + 1])) index += 1;
+ 	}
+ 	return -1;
+@@ -474,6 +462,8 @@ export function resolveCliArgv(argv: string[]): ResolvedCliArgv {
+ 	const subIndex = leadingSubcommandIndex(argv);
+ 	if (subIndex >= 0) {
+ 		const sub = argv[subIndex];
++		// Legacy join links contain credentials: never forward a retired command to launch as a prompt.
++		if (sub === "join" || sub === "collab") return { error: "Live collaboration has moved to cgsconnect." };
+ 		const leading = argv.slice(0, subIndex);
+ 		const trailing = argv.slice(subIndex + 1);
+ 		const forwardedLeading = LAUNCH_FLAG_COMMANDS[sub] === true ? leading : stripLaunchGlobalFlags(leading);
+diff --git a/packages/coding-agent/src/cli.ts b/packages/coding-agent/src/cli.ts
+index 3cdbb0a..c792d19 100755
+--- a/packages/coding-agent/src/cli.ts
++++ b/packages/coding-agent/src/cli.ts
+@@ -14,6 +14,8 @@ try {
+  * CLI entry point — registers all commands explicitly and delegates to the
+  * lightweight CLI runner from pi-utils.
+  */
++import * as path from "node:path";
++import { pathToFileURL } from "node:url";
+ import type * as WorkerThreads from "node:worker_threads";
+ import type { MessagePort } from "node:worker_threads";
+ import type { CliConfig, CommandMetadata } from "@oh-my-pi/pi-utils/cli";
+@@ -40,12 +42,14 @@ import { isNativeShell, runNativeShell } from "./cli/native-shell";
+ import { extractProfileFlags } from "./cli/profile-bootstrap";
+ import {
+ 	AUTO_UPDATE_WORKER_ARG,
++	CGS_WORKER_MODULE_ARG,
+ 	COMPUTER_WORKER_ARG,
+ 	PARENT_WATCHDOG_WORKER_ARG,
+ 	STATS_ACTIVITY_WORKER_ARG,
+ 	SUBAGENT_WORKER_ARG,
+ 	TRANSCRIPT_INDEX_WORKER_ARG,
+ } from "./cli/worker-selectors";
++import type { daemonClient, desktopDaemonClient, probeDesktopDaemon } from "./daemon/client";
+ import { DAEMON_WORKER_ARG } from "./daemon/protocol";
+ import { MNEMOPI_EMBED_WORKER_ARG } from "./mnemopi/embed-protocol";
+ import type * as JsProcessEntry from "./eval/js/process-entry";
+@@ -231,7 +235,42 @@ const JS_EVAL_PROCESS_ARG = "__omp_worker_js_eval_process";
+ const STT_WORKER_ARG = "__omp_worker_stt";
+ const TTS_WORKER_ARG = "__omp_worker_tts";
+ 
+-async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
++/** Hosted module daemon access and the module's own argv. */
++interface CgsWorkerHost {
++	daemonClient: typeof daemonClient;
++	desktopDaemonClient: typeof desktopDaemonClient;
++	probeDaemon: typeof probeDesktopDaemon;
++	argv: string[];
++}
++
++/**
++ * Host a module inside this process (P19): `cgs __cgs_worker_module <absolute path> [args...]` imports that file and
++ * awaits its exported `main(host)`. CGS Desktop's sidecar needs `daemonClient`, which exists only in this runtime
++ * (Electron's main process is plain Node); no command, agent session or model configuration is involved.
++ */
++async function runWorkerModule(args: readonly string[]): Promise<void> {
++	const file = args[0];
++	// A relative path would resolve against whoever launched the CLI, not against the module.
++	if (!file || !path.isAbsolute(file)) throw new Error(`${CGS_WORKER_MODULE_ARG} expects an absolute module path`);
++	const hosted: unknown = await import(pathToFileURL(file).href);
++	if (hosted === null || typeof hosted !== "object" || !("main" in hosted) || typeof hosted.main !== "function") {
++		throw new Error(`${file} does not export main()`);
++	}
++	// The module is external code: its entry is validated above, then held as the host contract.
++	const main = hosted.main as (host: CgsWorkerHost) => unknown;
++	// Selector boundary: only a hosted module needs the daemon client's graph.
++	const { closeDaemonClient, daemonClient, desktopDaemonClient, probeDesktopDaemon } =
++		await import("./daemon/client");
++	try {
++		await main({ daemonClient, desktopDaemonClient, probeDaemon: probeDesktopDaemon, argv: args.slice(1) });
++	} finally {
++		// Its work is done. A daemon connection would otherwise hold the event loop open (and the units it leases),
++		// so the process could never reach the exit 0 that says the sidecar finished.
++		await closeDaemonClient();
++	}
++}
++
++async function runWorkerEntrypoint(arg: string | undefined, args: readonly string[]): Promise<boolean> {
+ 	if (arg === TINY_WORKER_ARG) {
+ 		await runTinyWorker();
+ 		return true;
+@@ -344,6 +383,16 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
+ 		await startDaemonFromEnvironment();
+ 		return true;
+ 	}
++	if (arg === CGS_WORKER_MODULE_ARG) {
++		// CGS Desktop's sidecar (P19): the argv after the path belongs to the module, and no command graph loads.
++		try {
++			await runWorkerModule(args);
++		} catch (error) {
++			process.stderr.write(`Error: ${error instanceof Error ? error.message : String(error)}\n`);
++			process.exitCode = 1;
++		}
++		return true;
++	}
+ 	if (arg === AUTO_UPDATE_WORKER_ARG) {
+ 		// Selector boundary keeps the updater graph out of ordinary startup. The worker
+ 		// downloads releases, so it needs the PI_PROXY handling ordinary commands get.
+@@ -542,7 +591,10 @@ export async function runCli(argv: string[]): Promise<void> {
+ 	if (isWorker) {
+ 		// Invoke dispatch first so its inbox is installed before asynchronous
+ 		// process-name setup yields; neither dependency belongs in prepaint.
+-		const [dispatched] = await Promise.all([runWorkerEntrypoint(workerSelector), setFullProcessName()]);
++		const [dispatched] = await Promise.all([
++			runWorkerEntrypoint(workerSelector, resolvedArgv.slice(1)),
++			setFullProcessName(),
++		]);
+ 		if (!dispatched) {
+ 			process.stderr.write(`Error: unknown worker selector: ${workerSelector}\n`);
+ 			process.exitCode = 1;
+diff --git a/packages/coding-agent/src/cli/auth-broker-cli.ts b/packages/coding-agent/src/cli/auth-broker-cli.ts
+index cf7222f..ca408a5 100644
+--- a/packages/coding-agent/src/cli/auth-broker-cli.ts
++++ b/packages/coding-agent/src/cli/auth-broker-cli.ts
+@@ -211,7 +211,7 @@ async function runToken(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
+ 
+ async function runLogin(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
+ 	if (flags.via && !flags.provider) {
+-		throw new Error("Usage: omp auth-broker login <provider> --via=user@host (provider required for remote login)");
++		throw new Error("Usage: cgs auth-broker login <provider> --via=user@host (provider required for remote login)");
+ 	}
+ 	applyUnpausedProviders(await resolveEffectiveSettings());
+ 	const providers = getOAuthProviders();
+@@ -468,7 +468,7 @@ function describeImportEntry(entry: ImportPlanEntry): string {
+ async function runImport(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
+ 	const target = flags.source;
+ 	if (!target) {
+-		throw new Error("Usage: omp auth-broker import <file|dir> [--provider=<id>] [--include-disabled] [--dry-run]");
++		throw new Error("Usage: cgs auth-broker import <file|dir> [--provider=<id>] [--include-disabled] [--dry-run]");
+ 	}
+ 	const resolvedTarget = path.resolve(target.startsWith("~") ? target.replace(/^~/, os.homedir()) : target);
+ 	const { entries, skipped } = await loadImportPlan(resolvedTarget, flags.provider, flags.includeDisabled === true);
+@@ -599,7 +599,7 @@ async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void>
+ 	}
+ 	if (flags.fromLocal !== true) {
+ 		throw new Error(
+-			"`omp auth-broker migrate` requires an explicit source. Pass `--from-local` to migrate from the local SQLite store and env vars.",
++			"`cgs auth-broker migrate` requires an explicit source. Pass `--from-local` to migrate from the local SQLite store and env vars.",
+ 		);
+ 	}
+ 
+diff --git a/packages/coding-agent/src/cli/auth-gateway-cli.ts b/packages/coding-agent/src/cli/auth-gateway-cli.ts
+index d129a8c..9e25a7b 100644
+--- a/packages/coding-agent/src/cli/auth-gateway-cli.ts
++++ b/packages/coding-agent/src/cli/auth-gateway-cli.ts
+@@ -354,7 +354,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
+ 	const brokerConfig = await resolveAuthBrokerConfig();
+ 	if (!brokerConfig) {
+ 		throw new Error(
+-			"`omp auth-gateway serve` requires OMP_AUTH_BROKER_URL (or `auth.broker.url`/`auth.broker.token` in config.yml). The gateway is itself a broker client.",
++			"`cgs auth-gateway serve` requires OMP_AUTH_BROKER_URL (or `auth.broker.url`/`auth.broker.token` in config.yml). The gateway is itself a broker client.",
+ 		);
+ 	}
+ 	if (flags.clients !== undefined && flags.noAuth) {
+@@ -608,7 +608,7 @@ async function runStatus(flags: AuthGatewayCommandArgs["flags"]): Promise<void>
+ 			);
+ 			if (!tokenPresent) {
+ 				process.stdout.write(
+-					"Run `omp auth-gateway token` or `omp auth-gateway serve` to create a bearer token.\n",
++					"Run `cgs auth-gateway token` or `cgs auth-gateway serve` to create a bearer token.\n",
+ 				);
+ 			}
+ 		}
+@@ -854,7 +854,7 @@ async function runCheck(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
+ 	const brokerConfig = await resolveAuthBrokerConfig();
+ 	if (!brokerConfig) {
+ 		throw new Error(
+-			"`omp auth-gateway check` requires OMP_AUTH_BROKER_URL (or `auth.broker.url`/`auth.broker.token` in config.yml). It probes the same credentials the gateway would serve.",
++			"`cgs auth-gateway check` requires OMP_AUTH_BROKER_URL (or `auth.broker.url`/`auth.broker.token` in config.yml). It probes the same credentials the gateway would serve.",
+ 		);
+ 	}
+ 
+diff --git a/packages/coding-agent/src/cli/bench-cli.ts b/packages/coding-agent/src/cli/bench-cli.ts
+index 424559f..878de24 100644
+--- a/packages/coding-agent/src/cli/bench-cli.ts
++++ b/packages/coding-agent/src/cli/bench-cli.ts
+@@ -1136,7 +1136,7 @@ export async function runBenchCommand(command: BenchCommandArgs, deps: BenchDepe
+ 	const now = deps.now ?? (() => performance.now());
+ 	const interactive = deps.stdoutIsTTY ?? process.stdout.isTTY === true;
+ 	if (command.models.length === 0) {
+-		throw new Error("Pass at least one model selector, e.g. `omp bench opus gpt-5.2`");
++		throw new Error("Pass at least one model selector, e.g. `cgs bench opus gpt-5.2`");
+ 	}
+ 	// One row per model, filled as runs finish. Outside cache mode the comparison
+ 	// table doubles as the live footer; cache mode shows a one-line status.
+@@ -1243,7 +1243,7 @@ export async function runBenchCommand(command: BenchCommandArgs, deps: BenchDepe
+ 			if (!preflightKey) {
+ 				const failure: BenchRunFailure = {
+ 					ok: false,
+-					error: `No credentials for provider "${model.provider}". Run \`omp\` and use /login, or set the provider API key.`,
++					error: `No credentials for provider "${model.provider}". Run \`cgs\` and use /login, or set the provider API key.`,
+ 				};
+ 				results.push(failure);
+ 				if (!json) print(formatRunLine(failure, 0, runs, { tagKind }));
+diff --git a/packages/coding-agent/src/cli/browser-relay-cli.ts b/packages/coding-agent/src/cli/browser-relay-cli.ts
+index ffe368b..78df482 100644
+--- a/packages/coding-agent/src/cli/browser-relay-cli.ts
++++ b/packages/coding-agent/src/cli/browser-relay-cli.ts
+@@ -43,7 +43,7 @@ export async function runBrowserRelayCommand(args: BrowserRelayCommandArgs): Pro
+ async function runSync(): Promise<void> {
+ 	const results = await syncRelayInstalls();
+ 	if (results.length === 0) {
+-		console.log("No omp extension directories registered. Use `omp browser-relay install` to register one.");
++		console.log("No omp extension directories registered. Use `cgs browser-relay install` to register one.");
+ 		return;
+ 	}
+ 	let failed = false;
+@@ -105,7 +105,7 @@ async function runInstall(args: BrowserRelayCommandArgs): Promise<void> {
+ 	}
+ 	if (loaded.length > 0) {
+ 		console.log("");
+-		console.log("Optional: `omp config set browser.relay true` makes the browser tool drive this Chrome by default.");
++		console.log("Optional: `cgs config set browser.relay true` makes the browser tool drive this Chrome by default.");
+ 		return;
+ 	}
+ 	const developerMode = profiles.some(profile => profile.developerMode);
+@@ -117,5 +117,5 @@ async function runInstall(args: BrowserRelayCommandArgs): Promise<void> {
+ 	console.log(
+ 		"From then on omp updates and reloads it by itself. Its toolbar badge shows 'on' while its native host serves the relay.",
+ 	);
+-	console.log("Optional: `omp config set browser.relay true` makes the browser tool drive this Chrome by default.");
++	console.log("Optional: `cgs config set browser.relay true` makes the browser tool drive this Chrome by default.");
+ }
+diff --git a/packages/coding-agent/src/cli/cgs-release.ts b/packages/coding-agent/src/cli/cgs-release.ts
+new file mode 100644
+index 0000000..e51d777
+--- /dev/null
++++ b/packages/coding-agent/src/cli/cgs-release.ts
+@@ -0,0 +1,66 @@
++/**
++ * CGS release source: where `cgs update` and the startup update check look for a newer build.
++ *
++ * A release of cgscli is a version of the npm package `@cicori/cgs`. The `latest` document of the package names the
++ * newest version and the tarball `bun install -g` installs. Two registries are asked at once and the first answer wins:
++ * the npm registry, and npmmirror (reachable from mainland China, a few minutes behind). Omp's own channels (its npm
++ * package, the build service) are never asked: they would replace this build with upstream omp.
++ * `CGS_REGISTRY_URL` replaces the registry list with one registry (a private mirror, or a local server in tests).
++ */
++import { $env, VERSION } from "@oh-my-pi/pi-utils";
++
++/** The package a release is published as. */
++export const CGS_PACKAGE = "@cicori/cgs";
++
++/** Registries asked when `CGS_REGISTRY_URL` is unset. */
++export const CGS_REGISTRIES = ["https://registry.npmjs.org", "https://registry.npmmirror.com"];
++
++export interface CgsRelease {
++	/** `<omp version>-cgs.<n>`. */
++	version: string;
++	/** The package tarball `bun install -g` installs. */
++	tarball: string;
++	/** The registry that answered; the install resolves the tarball's dependencies there too. */
++	registry: string;
++}
++
++const VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
++const LOOPBACK_HOSTS: Record<string, true> = { localhost: true, "127.0.0.1": true, "[::1]": true };
++
++/** The `latest` document of the package. Throws on anything else: a wrong answer must never reach the installer. */
++export function parseCgsRelease(data: unknown, registry: string): CgsRelease {
++	if (typeof data !== "object" || data === null || !("version" in data) || !("dist" in data)) {
++		throw new Error("The registry answer must hold a version and a dist");
++	}
++	const { version, dist } = data;
++	if (typeof version !== "string" || !VERSION_RE.test(version)) throw new Error("The registry answer has an invalid version");
++	if (typeof dist !== "object" || dist === null || !("tarball" in dist) || typeof dist.tarball !== "string") {
++		throw new Error("The registry answer has an invalid tarball");
++	}
++	const tarball = dist.tarball;
++	const url = new URL(tarball);
++	// Plain http only for a local test server: the tarball is code that is about to be installed.
++	if (url.protocol !== "https:" && !(url.protocol === "http:" && LOOPBACK_HOSTS[url.hostname])) {
++		throw new Error(`The registry names a tarball that is not https: ${tarball}`);
++	}
++	return { version, tarball, registry };
++}
++
++/** The newest CGS release: the first registry to answer. */
++export async function fetchCgsRelease(timeoutMs = 30_000): Promise<CgsRelease> {
++	const override = ($env.CGS_REGISTRY_URL ?? "").trim().replace(/\/+$/, "");
++	const registries = override ? [override] : CGS_REGISTRIES;
++	const asks = registries.map(async registry => {
++		const response = await fetch(`${registry}/${CGS_PACKAGE.replace("/", "%2f")}/latest`, {
++			signal: AbortSignal.timeout(timeoutMs),
++			headers: { "user-agent": `cgs/${VERSION}`, accept: "application/json" },
++		});
++		if (!response.ok) throw new Error(`${registry} answered HTTP ${response.status}`);
++		return parseCgsRelease(await response.json(), registry);
++	});
++	try {
++		return await Promise.any(asks);
++	} catch (err) {
++		throw new Error((err as AggregateError).errors.map((e: unknown) => (e instanceof Error ? e.message : String(e))).join("; "));
++	}
++}
+diff --git a/packages/coding-agent/src/cli/collab-cli.ts b/packages/coding-agent/src/cli/collab-cli.ts
+index 010ee9d..b97c6db 100644
+--- a/packages/coding-agent/src/cli/collab-cli.ts
++++ b/packages/coding-agent/src/cli/collab-cli.ts
+@@ -83,7 +83,7 @@ export async function runCollabListCommand(
+ 		print(`${host.instanceId}  ${session}  ${chalk.dim(cwd)}`);
+ 		print(`  ${chalk.dim(details.join(" · "))}`);
+ 	}
+-	print(chalk.dim("Get a link: omp collab link <instanceId|pid> [--view]"));
++	print(chalk.dim("Get a link: cgs collab link <instanceId|pid> [--view]"));
+ }
+ 
+ export async function runCollabLinkCommand(
+diff --git a/packages/coding-agent/src/cli/flag-tables.ts b/packages/coding-agent/src/cli/flag-tables.ts
+index bc7d2c3..fd94828 100644
+--- a/packages/coding-agent/src/cli/flag-tables.ts
++++ b/packages/coding-agent/src/cli/flag-tables.ts
+@@ -283,11 +283,17 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
+ 	"--approval-mode": (result, value) => {
+ 		// The values mirror `ApprovalMode` in ../tools/approval, which this module
+ 		// may only import as a type: that module reaches pi-utils at runtime.
+-		if (value === "always-ask" || value === "always-ask-cached" || value === "write" || value === "yolo") {
++		if (
++			value === "safeguard" ||
++			value === "always-ask" ||
++			value === "always-ask-cached" ||
++			value === "write" ||
++			value === "yolo"
++		) {
+ 			result.approvalMode = value;
+ 		} else {
+ 			result.invalidFlagValues.push(
+-				`Invalid --approval-mode value: ${JSON.stringify(value)}. Expected one of: always-ask, always-ask-cached, write, yolo.`,
++				`Invalid --approval-mode value: ${JSON.stringify(value)}. Expected one of: safeguard, write, always-ask, yolo.`,
+ 			);
+ 		}
+ 	},
+diff --git a/packages/coding-agent/src/cli/gallery-screenshot.ts b/packages/coding-agent/src/cli/gallery-screenshot.ts
+index 8584cc7..f30c3d5 100644
+--- a/packages/coding-agent/src/cli/gallery-screenshot.ts
++++ b/packages/coding-agent/src/cli/gallery-screenshot.ts
+@@ -63,7 +63,7 @@ export async function captureGalleryScreenshots(
+ 	const vhs = $which("vhs");
+ 	if (!vhs) {
+ 		throw new Error(
+-			"`omp gallery --screenshot` requires VHS, which is not installed. " +
++			"`cgs gallery --screenshot` requires VHS, which is not installed. " +
+ 				"Install it (e.g. `brew install vhs`, or see https://github.com/charmbracelet/vhs) and retry.",
+ 		);
+ 	}
+diff --git a/packages/coding-agent/src/cli/git-tui.tsx b/packages/coding-agent/src/cli/git-tui.tsx
+index a8eb34f..5ac6a44 100644
+--- a/packages/coding-agent/src/cli/git-tui.tsx
++++ b/packages/coding-agent/src/cli/git-tui.tsx
+@@ -93,5 +93,5 @@ export async function showGitOverlay(shell: FullscreenShell, options: GitTuiOpti
+ /** Run standalone repository review (`omp git`) until the user quits. */
+ export async function runGitTui(options: GitTuiOptions = {}): Promise<void> {
+ 	const host = await createHost(options);
+-	await withStandaloneShell({ title: "omp git" }, shell => presentGitApp(shell, host));
++	await withStandaloneShell({ title: "cgs git" }, shell => presentGitApp(shell, host));
+ }
+diff --git a/packages/coding-agent/src/cli/grievances-cli.ts b/packages/coding-agent/src/cli/grievances-cli.ts
+index 1e6af4f..5365674 100644
+--- a/packages/coding-agent/src/cli/grievances-cli.ts
++++ b/packages/coding-agent/src/cli/grievances-cli.ts
+@@ -255,7 +255,7 @@ export async function pushGrievances(options: PushGrievancesOptions): Promise<vo
+ 		if (rejected > 0) {
+ 			console.log(
+ 				chalk.yellow(
+-					`${rejected} grievance${rejected === 1 ? " was" : "s were"} refused by the server and marked rejected (see \`omp grievances list\`).`,
++					`${rejected} grievance${rejected === 1 ? " was" : "s were"} refused by the server and marked rejected (see \`cgs grievances list\`).`,
+ 				),
+ 			);
+ 		}
+diff --git a/packages/coding-agent/src/cli/help-extra.ts b/packages/coding-agent/src/cli/help-extra.ts
+index 0b2e530..3ca10ba 100644
+--- a/packages/coding-agent/src/cli/help-extra.ts
++++ b/packages/coding-agent/src/cli/help-extra.ts
+@@ -83,7 +83,7 @@ export function getExtraHelpText(): string {
+ 
+   ${chalk.dim("# Configuration")}
+   OMP_PROFILE                 - Named profile for isolated agent state (same as --profile)
+-  Use \`omp --profile <name> --alias <command>\` to create a shell shortcut for a profile
++  Use \`cgs --profile <name> --alias <command>\` to create a shell shortcut for a profile
+   PI_CODING_AGENT_DIR        - Session storage directory (default: ~/${CONFIG_DIR_NAME}/agent)
+   PI_PACKAGE_DIR             - Override package directory (for Nix/Guix store paths)
+   PI_SMOL_MODEL              - Override smol/fast model (see --smol)
+diff --git a/packages/coding-agent/src/cli/models-cli.ts b/packages/coding-agent/src/cli/models-cli.ts
+index c5a1a6e..d8a700b 100644
+--- a/packages/coding-agent/src/cli/models-cli.ts
++++ b/packages/coding-agent/src/cli/models-cli.ts
+@@ -394,7 +394,7 @@ export async function runModelsCommand(command: ModelsCommandArgs): Promise<void
+ 	const kind = command.flags.kind ?? "chat";
+ 
+ 	if (action === "find" && (!pattern || pattern.trim().length === 0)) {
+-		process.stderr.write("`omp models find` requires a search substring, e.g. `omp models find minimax`\n");
++		process.stderr.write("`cgs models find` requires a search substring, e.g. `cgs models find minimax`\n");
+ 		process.exitCode = 1;
+ 		return;
+ 	}
+diff --git a/packages/coding-agent/src/cli/plugin-cli.ts b/packages/coding-agent/src/cli/plugin-cli.ts
+index 63d1643..6f4f16e 100644
+--- a/packages/coding-agent/src/cli/plugin-cli.ts
++++ b/packages/coding-agent/src/cli/plugin-cli.ts
+@@ -346,7 +346,7 @@ async function handleUpgrade(
+ 			if (flags.scope) {
+ 				console.error(
+ 					chalk.yellow(
+-						`Warning: --scope is ignored when upgrading all plugins. Use 'omp plugin upgrade <id> --scope ${flags.scope}' to target a specific plugin and scope.`,
++						`Warning: --scope is ignored when upgrading all plugins. Use 'cgs plugin upgrade <id> --scope ${flags.scope}' to target a specific plugin and scope.`,
+ 					),
+ 				);
+ 			}
+diff --git a/packages/coding-agent/src/cli/predict-cli.tsx b/packages/coding-agent/src/cli/predict-cli.tsx
+index 8d69db9..332f275 100644
+--- a/packages/coding-agent/src/cli/predict-cli.tsx
++++ b/packages/coding-agent/src/cli/predict-cli.tsx
+@@ -205,7 +205,7 @@ function PredictPage(props: {
+ 	const head = (
+ 		<row key="head" role="omp.app.head" justify="between" align="center">
+ 			<row role="omp.app.where" gap="sm" align="center">
+-				<text text="omp predict" role="omp.app.title" />
++				<text text="cgs predict" role="omp.app.title" />
+ 				<text
+ 					spans={[{ s: "muted", t: `${page.lanes.length} engines · comparison typing never teaches them` }]}
+ 					truncate="end"
+@@ -277,7 +277,7 @@ function PredictPage(props: {
+ /** Run the fullscreen engine comparison until the user quits. */
+ export async function runPredictCompare(): Promise<void> {
+ 	try {
+-		await runStandalone({ title: "omp predict" }, screen => {
++		await runStandalone({ title: "cgs predict" }, screen => {
+ 			const page = new PredictCompare();
+ 			let input: UiNode | undefined;
+ 			return {
+diff --git a/packages/coding-agent/src/cli/ps-cli.ts b/packages/coding-agent/src/cli/ps-cli.ts
+index 594fa75..6090c9f 100644
+--- a/packages/coding-agent/src/cli/ps-cli.ts
++++ b/packages/coding-agent/src/cli/ps-cli.ts
+@@ -160,7 +160,7 @@ function createPsTopHost(): PsTopHost {
+ 
+ /** The interactive monitor (`omp ps` on a TTY) until the user quits. */
+ function runPsTop(flags: PsCommandArgs["flags"], host: PsTopHost): Promise<void> {
+-	return runStandalone({ title: "omp ps" }, screen => {
++	return runStandalone({ title: "cgs ps" }, screen => {
+ 		const done = Promise.withResolvers<void>();
+ 		const model = new PsTopModel(host, {
+ 			all: flags.all,
+@@ -184,7 +184,7 @@ export async function runPsCommand(cmd: PsCommandArgs): Promise<void> {
+ 			return;
+ 		}
+ 		if (!cmd.name) {
+-			console.error(chalk.red(`${cmd.action} requires a unit name or id. Run \`omp ps\` to list units.`));
++			console.error(chalk.red(`${cmd.action} requires a unit name or id. Run \`cgs ps\` to list units.`));
+ 			process.exitCode = 1;
+ 			return;
+ 		}
+diff --git a/packages/coding-agent/src/cli/ps-data.ts b/packages/coding-agent/src/cli/ps-data.ts
+index 52a395f..031025f 100644
+--- a/packages/coding-agent/src/cli/ps-data.ts
++++ b/packages/coding-agent/src/cli/ps-data.ts
+@@ -82,7 +82,7 @@ export async function resolveUnit(client: DaemonClient, name: string, target: Ps
+ 	if (byId) return byId;
+ 	const matches = units.filter(unit => unit.key === name || unitName(unit) === name);
+ 	if (matches.length === 1) return matches[0];
+-	if (matches.length === 0) throw new Error(`No unit named ${name}. Run \`omp ps --all\` to list units.`);
++	if (matches.length === 0) throw new Error(`No unit named ${name}. Run \`cgs ps --all\` to list units.`);
+ 	const projectDir = await targetProjectDir(target);
+ 	const preferred = matches.filter(unit => inView(unit, false, projectDir));
+ 	if (preferred.length === 1) return preferred[0];
+diff --git a/packages/coding-agent/src/cli/render-cli.ts b/packages/coding-agent/src/cli/render-cli.ts
+index 139c6f8..84bbb1a 100644
+--- a/packages/coding-agent/src/cli/render-cli.ts
++++ b/packages/coding-agent/src/cli/render-cli.ts
+@@ -191,7 +191,7 @@ export async function runRenderCommand(args: RenderCommandArgs): Promise<number>
+ 			await mode?.shell.stop();
+ 			await session?.dispose();
+ 		} catch (err) {
+-			logger.debug("omp render teardown failed", { error: String(err) });
++			logger.debug("cgs render teardown failed", { error: String(err) });
+ 		}
+ 		tempDir.removeSync();
+ 	}
+diff --git a/packages/coding-agent/src/cli/skill-cli.ts b/packages/coding-agent/src/cli/skill-cli.ts
+index b9459d0..3dc3b29 100644
+--- a/packages/coding-agent/src/cli/skill-cli.ts
++++ b/packages/coding-agent/src/cli/skill-cli.ts
+@@ -75,7 +75,7 @@ export interface SkillCommandArgs {
+ 	};
+ }
+ 
+-export const SKILL_USAGE = `Usage: omp skill <action> [...]
++export const SKILL_USAGE = `Usage: cgs skill <action> [...]
+ 
+ Install and discover:
+   install [@scope/name[@range]...] [-g] [--yes]   Install skills (no specs: install from skills.json)
+@@ -275,7 +275,7 @@ async function handlePublish(cmd: SkillCommandArgs): Promise<number> {
+ 			});
+ 		} catch (error) {
+ 			if (error instanceof SkillshareError && error.status === 409) {
+-				throw new Error(`${error.message} (versions are immutable; bump with \`omp skill version patch\`)`);
++				throw new Error(`${error.message} (versions are immutable; bump with \`cgs skill version patch\`)`);
+ 			}
+ 			throw error;
+ 		}
+@@ -292,7 +292,7 @@ async function handlePublish(cmd: SkillCommandArgs): Promise<number> {
+ 
+ async function handleVersion(cmd: SkillCommandArgs): Promise<number> {
+ 	const kind = cmd.args[0];
+-	if (!kind) throw new CliUsageError("usage: omp skill version <patch|minor|major|x.y.z> [dir]");
++	if (!kind) throw new CliUsageError("usage: cgs skill version <patch|minor|major|x.y.z> [dir]");
+ 	const version = await bumpVersion(path.resolve(cmd.cwd, cmd.args[1] ?? "."), kind);
+ 	process.stdout.write(`v${version}\n`);
+ 	return 0;
+@@ -300,7 +300,7 @@ async function handleVersion(cmd: SkillCommandArgs): Promise<number> {
+ 
+ async function handleTag(cmd: SkillCommandArgs): Promise<number> {
+ 	if (cmd.args[0] === "rm" || cmd.args[0] === "remove") {
+-		const usage = "usage: omp skill tag rm <@scope/name> <tag>";
++		const usage = "usage: cgs skill tag rm <@scope/name> <tag>";
+ 		const spec = specOrThrow(cmd.args[1], usage);
+ 		const tag = cmd.args[2];
+ 		if (!tag) throw new CliUsageError(usage);
+@@ -309,7 +309,7 @@ async function handleTag(cmd: SkillCommandArgs): Promise<number> {
+ 		process.stdout.write(`- ${tag}: @${spec.scope}/${spec.name}\n`);
+ 		return 0;
+ 	}
+-	const usage = "usage: omp skill tag <@scope/name@version> <tag>";
++	const usage = "usage: cgs skill tag <@scope/name@version> <tag>";
+ 	const spec = specOrThrow(cmd.args[0], usage);
+ 	const version = exactVersionOrThrow(spec, usage);
+ 	const tag = cmd.args[1];
+@@ -323,7 +323,7 @@ async function handleTag(cmd: SkillCommandArgs): Promise<number> {
+ }
+ 
+ async function handleYank(cmd: SkillCommandArgs): Promise<number> {
+-	const usage = "usage: omp skill yank <@scope/name@version> [--undo]";
++	const usage = "usage: cgs skill yank <@scope/name@version> [--undo]";
+ 	const spec = specOrThrow(cmd.args[0], usage);
+ 	const version = exactVersionOrThrow(spec, usage);
+ 	const yanked = !cmd.flags.undo;
+@@ -333,7 +333,7 @@ async function handleYank(cmd: SkillCommandArgs): Promise<number> {
+ }
+ 
+ async function handleDeprecate(cmd: SkillCommandArgs): Promise<number> {
+-	const usage = "usage: omp skill deprecate <@scope/name[@range]> <message|--undo>";
++	const usage = "usage: cgs skill deprecate <@scope/name[@range]> <message|--undo>";
+ 	const spec = specOrThrow(cmd.args[0], usage);
+ 	const text = cmd.args.slice(1).join(" ").trim();
+ 	if (cmd.flags.undo && text) throw new CliUsageError(`pass a message or --undo, not both; ${usage}`);
+@@ -369,7 +369,7 @@ async function handleDeprecate(cmd: SkillCommandArgs): Promise<number> {
+ }
+ 
+ async function handleOwner(cmd: SkillCommandArgs): Promise<number> {
+-	const usage = "usage: omp skill owner add|rm <@scope/name> <username>";
++	const usage = "usage: cgs skill owner add|rm <@scope/name> <username>";
+ 	const op = cmd.args[0];
+ 	if (op !== "add" && op !== "rm" && op !== "remove") throw new CliUsageError(usage);
+ 	const spec = specOrThrow(cmd.args[1], usage);
+@@ -390,7 +390,7 @@ async function handleOwner(cmd: SkillCommandArgs): Promise<number> {
+ async function handleToken(cmd: SkillCommandArgs): Promise<number> {
+ 	const op = cmd.args[0];
+ 	if (op === "create") {
+-		const usage = "usage: omp skill token create <name> [--package @scope/name]... [--expires days]";
++		const usage = "usage: cgs skill token create <name> [--package @scope/name]... [--expires days]";
+ 		const name = cmd.args.slice(1).join(" ").trim();
+ 		if (!name) throw new CliUsageError(usage);
+ 		const packages = (cmd.flags.package ?? []).map(raw => {
+@@ -438,17 +438,17 @@ async function handleToken(cmd: SkillCommandArgs): Promise<number> {
+ 	}
+ 	if (op === "revoke" || op === "rm") {
+ 		const id = cmd.args[1];
+-		if (!id) throw new CliUsageError("usage: omp skill token revoke <id>");
++		if (!id) throw new CliUsageError("usage: cgs skill token revoke <id>");
+ 		await withClient(cmd.flags, false, client => client.revokeToken(id));
+ 		process.stdout.write(`revoked ${id}\n`);
+ 		return 0;
+ 	}
+-	throw new CliUsageError("usage: omp skill token create|ls|revoke");
++	throw new CliUsageError("usage: cgs skill token create|ls|revoke");
+ }
+ 
+ async function handleImport(cmd: SkillCommandArgs): Promise<number> {
+ 	const file = cmd.args[0];
+-	if (!file) throw new CliUsageError("usage: omp skill import <file.skill>");
++	if (!file) throw new CliUsageError("usage: cgs skill import <file.skill>");
+ 	const resolved = path.resolve(cmd.cwd, file);
+ 	let zip: Uint8Array;
+ 	try {
+@@ -492,18 +492,18 @@ async function dispatch(cmd: SkillCommandArgs): Promise<number> {
+ 		case "update":
+ 			return updateSkills({ names: args, global: flags.global === true, yes: flags.yes === true, cwd });
+ 		case "uninstall":
+-			if (args.length === 0) throw new CliUsageError("usage: omp skill uninstall <name...> [-g]");
++			if (args.length === 0) throw new CliUsageError("usage: cgs skill uninstall <name...> [-g]");
+ 			return uninstallSkills({ names: args, global: flags.global === true, cwd });
+ 		case "search": {
+ 			const query = args.join(" ").trim();
+-			if (!query) throw new CliUsageError("usage: omp skill search <query>");
++			if (!query) throw new CliUsageError("usage: cgs skill search <query>");
+ 			return searchSkills({ query, sort: flags.sort ?? "relevance", json: flags.json === true });
+ 		}
+ 		case "list":
+ 			return handleSkillList(args, cwd, flags.json === true);
+ 		case "info": {
+ 			const spec = args[0];
+-			if (!spec) throw new CliUsageError("usage: omp skill info <@scope/name[@version]>");
++			if (!spec) throw new CliUsageError("usage: cgs skill info <@scope/name[@version]>");
+ 			return showSkillInfo({ spec, json: flags.json === true });
+ 		}
+ 	}
+diff --git a/packages/coding-agent/src/cli/skill-list.ts b/packages/coding-agent/src/cli/skill-list.ts
+index 749f81f..fa726f0 100644
+--- a/packages/coding-agent/src/cli/skill-list.ts
++++ b/packages/coding-agent/src/cli/skill-list.ts
+@@ -103,7 +103,7 @@ function toTerminalSafe(value: string): string {
+  * including discovery warnings.
+  */
+ export async function handleSkillList(args: string[], cwd: string, json: boolean): Promise<number> {
+-	if (args.length > 1) throw new CliUsageError("usage: omp skill list [dir] [--json]");
++	if (args.length > 1) throw new CliUsageError("usage: cgs skill list [dir] [--json]");
+ 	const target = args[0] ? path.resolve(cwd, args[0]) : cwd;
+ 	let isDirectory = false;
+ 	try {
+diff --git a/packages/coding-agent/src/cli/ssh-cli.ts b/packages/coding-agent/src/cli/ssh-cli.ts
+index 39e2e9a..cd9d8eb 100644
+--- a/packages/coding-agent/src/cli/ssh-cli.ts
++++ b/packages/coding-agent/src/cli/ssh-cli.ts
+@@ -60,7 +60,7 @@ async function handleAdd(cmd: SSHCommandArgs): Promise<void> {
+ 	if (!name) {
+ 		process.stdout.write(chalk.red("Error: Host name required\n"));
+ 		process.stdout.write(
+-			chalk.dim("Usage: omp ssh add <name> --host <address> [--user <user>] [--port <port>] [--key <path>]\n"),
++			chalk.dim("Usage: cgs ssh add <name> --host <address> [--user <user>] [--port <port>] [--key <path>]\n"),
+ 		);
+ 		process.exitCode = 1;
+ 		return;
+@@ -69,7 +69,7 @@ async function handleAdd(cmd: SSHCommandArgs): Promise<void> {
+ 	const host = cmd.flags.host;
+ 	if (!host) {
+ 		process.stdout.write(chalk.red("Error: --host is required\n"));
+-		process.stdout.write(chalk.dim("Usage: omp ssh add <name> --host <address>\n"));
++		process.stdout.write(chalk.dim("Usage: cgs ssh add <name> --host <address>\n"));
+ 		process.exitCode = 1;
+ 		return;
+ 	}
+@@ -107,7 +107,7 @@ async function handleRemove(cmd: SSHCommandArgs): Promise<void> {
+ 	const name = cmd.args[0];
+ 	if (!name) {
+ 		process.stdout.write(chalk.red("Error: Host name required\n"));
+-		process.stdout.write(chalk.dim("Usage: omp ssh remove <name> [--scope project|user]\n"));
++		process.stdout.write(chalk.dim("Usage: cgs ssh remove <name> [--scope project|user]\n"));
+ 		process.exitCode = 1;
+ 		return;
+ 	}
+@@ -144,7 +144,7 @@ async function handleList(cmd: SSHCommandArgs): Promise<void> {
+ 
+ 	if (!hasProject && !hasUser) {
+ 		process.stdout.write(chalk.dim("No SSH hosts configured\n"));
+-		process.stdout.write(chalk.dim("Add one with: omp ssh add <name> --host <address>\n"));
++		process.stdout.write(chalk.dim("Add one with: cgs ssh add <name> --host <address>\n"));
+ 		return;
+ 	}
+ 
+diff --git a/packages/coding-agent/src/cli/ttsr-cli.ts b/packages/coding-agent/src/cli/ttsr-cli.ts
+index 3c58079..e811b4c 100644
+--- a/packages/coding-agent/src/cli/ttsr-cli.ts
++++ b/packages/coding-agent/src/cli/ttsr-cli.ts
+@@ -413,7 +413,7 @@ async function runTest(args: TtsrTestArgs, json: boolean, cwd: string): Promise<
+ 	if (rules.length === 0) {
+ 		const msg = args.rule
+ 			? "Rule registered but produced no TTSR entry."
+-			: `No TTSR rules registered for this project as agent "${agent}". Rules scoped to other agents via \`agents\` are excluded — run \`omp ttsr list\` to see every rule, or pass --agent <name>.`;
++			: `No TTSR rules registered for this project as agent "${agent}". Rules scoped to other agents via \`agents\` are excluded — run \`cgs ttsr list\` to see every rule, or pass --agent <name>.`;
+ 		if (json) {
+ 			process.stdout.write(`${JSON.stringify({ error: msg })}\n`);
+ 		} else {
+diff --git a/packages/coding-agent/src/cli/update-cli.ts b/packages/coding-agent/src/cli/update-cli.ts
+index 47af95b..2032174 100644
+--- a/packages/coding-agent/src/cli/update-cli.ts
++++ b/packages/coding-agent/src/cli/update-cli.ts
+@@ -9,6 +9,7 @@ import * as os from "node:os";
+ import * as path from "node:path";
+ import { applyBinaryPatch } from "@oh-my-pi/pi-natives";
+ import {
++	$env,
+ 	$which,
+ 	APP_NAME,
+ 	compareVersions,
+@@ -41,6 +42,7 @@ import {
+ 	fetchBuild,
+ 	type UpdateChannel,
+ } from "./build-service";
++import { CGS_PACKAGE, type CgsRelease, fetchCgsRelease } from "./cgs-release";
+ import { managedInstallName } from "./managed-install";
+ import {
+ 	DEFAULT_NPM_REGISTRY,
+@@ -1086,7 +1088,7 @@ async function validateExistingUpdateTarget(targetPath: string): Promise<void> {
+ export async function verifyInstalledVersion(expectedVersion: string): Promise<InstalledVersionVerification> {
+ 	// A fresh lookup: the install may have moved what PATH resolves to (a Windows
+ 	// shim takeover retires `omp.cmd` for `omp.exe`) since the target was resolved.
+-	const ompPath = $which(APP_NAME, { cache: WhichCachePolicy.Fresh }) ?? undefined;
++	const ompPath = $which("cgs", { cache: WhichCachePolicy.Fresh }) ?? undefined;
+ 	if (!ompPath) return { ok: false };
+ 	const binaryPath = tryRealpath(ompPath) ?? ompPath;
+ 	return await verifyBinaryAtPath(binaryPath, expectedVersion);
+@@ -2065,16 +2067,11 @@ export async function updateViaShimTakeover(
+ }
+ 
+ /**
+- * Platform-appropriate installer one-liner for recovery instructions.
+- *
+- * Forces the installer's binary mode (`--binary` / `-Binary`): the default
+- * mode prefers a bun-based install whenever bun is present, which would send
+- * a user recovering from a binary-only release straight back through bun.
++ * Recovery instruction when an update cannot be verified: reinstall the cgs package from npm. omp's own installer
++ * (omp.sh) would put upstream omp, not this build, on the user's PATH.
+  */
+ function installerHint(): string {
+-	return process.platform === "win32"
+-		? "& ([scriptblock]::Create((irm https://omp.sh/install.ps1))) -Binary"
+-		: "curl -fsSL https://omp.sh/install | sh -s -- --binary";
++	return `bun install -g ${CGS_PACKAGE}`;
+ }
+ 
+ /** Persisted channel, or undefined when settings are unavailable (SDK/test embedding without `Settings.init()`). */
+@@ -2319,54 +2316,56 @@ async function runManagedUpdate(
+ }
+ 
+ /**
+- * Run the update command.
+- *
+- * The installer that owns the PATH `omp` decides where the version comes
+- * from: a standalone binary asks the build service, a package-manager install
+- * asks npm. When no target resolves, the running build's kind decides, so
+- * `--check` still answers; installing then fails on the unresolved target.
+- *
+- * Progress and results print to stdout. Throws when the check or the install
+- * fails, or when another update holds the install lock.
++ * Update from the newest cgs release (see {@link fetchCgsRelease}): its package tarball is installed with `bun install -g`
++ * against the registry that answered, which replaces the global package and resolves the dependencies it pins.
+  */
+-export async function runUpdateCommand(opts: UpdateOptions): Promise<UpdateOutcome> {
+-	const ompPath = resolveOmpPath();
+-	const manager = ompPath ? await managedInstallName(ompPath) : undefined;
+-	if (manager) {
+-		const reason = `${ompPath} is installed and kept up to date by ${manager}; update it from ${manager}.`;
+-		console.log(chalk.yellow(reason));
+-		return { kind: "unsupported", reason };
+-	}
+-	// `update.channel` picks the channel; --canary/--stable switch and persist it.
+-	await Settings.init({ cwd: getProjectDir() });
++async function runCgsUpdate(opts: UpdateOptions): Promise<UpdateOutcome> {
+ 	console.log(chalk.dim(`Current version: ${VERSION}`));
+-	const persistedChannel = readPersistedChannel() ?? "stable";
+-	const channel = opts.channel ?? persistedChannel;
+-	if (channel === "canary") console.log(chalk.dim("Current channel: canary"));
+ 	const request: UpdateRequest = {
+ 		force: opts.force,
+ 		check: opts.check,
+-		channel,
+-		isChannelSwitch: opts.channel !== undefined && opts.channel !== persistedChannel,
+-		persistChannel: opts.channel !== undefined,
++		channel: "stable",
++		isChannelSwitch: false,
++		persistChannel: false,
+ 		onProgress: opts.onProgress,
+ 	};
++	let release: CgsRelease;
++	try {
++		release = await fetchCgsRelease();
++	} catch (err) {
++		throw updateError("Failed to check for updates", err);
++	}
++	if (!announceOffer(release.version, request)) return { kind: "current" };
++	if (request.check) return { kind: "available", version: release.version };
+ 
+-	const lock = opts.check ? undefined : acquireInstallLock();
++	const lock = acquireInstallLock();
+ 	try {
+-		let target: UpdateTarget | undefined;
+-		let targetError: unknown;
+-		try {
+-			target = await resolveUpdateTarget({ allowPackageManagers: true });
+-		} catch (err) {
+-			targetError = err;
+-		}
+-		if (target?.method === "binary") return await runBinaryUpdate(target, targetError, request);
+-		if (!target && isCompiledBinary()) return await runBinaryUpdate(undefined, targetError, request);
+-		return await runManagedUpdate(target, targetError, request);
++		request.onProgress?.({ phase: "installing", version: release.version });
++		const exitCode = await runInstaller(["bun", "install", "-g", `--registry=${release.registry}`, release.tarball]);
++		if (exitCode !== 0) throw new Error(`bun install failed with exit code ${exitCode}`);
++		await finishVerifiedUpdate(await verifyInstalledVersion(release.version), release.version);
++	} catch (err) {
++		throw updateError("Update failed", err);
+ 	} finally {
+-		lock?.release();
++		lock.release();
+ 	}
++	return { kind: "installed", version: release.version };
++}
++
++/**
++ * Run the update command.
++ *
++ * The installer that owns the PATH `omp` decides where the version comes
++ * from: a standalone binary asks the build service, a package-manager install
++ * asks npm. When no target resolves, the running build's kind decides, so
++ * `--check` still answers; installing then fails on the unresolved target.
++ *
++ * Progress and results print to stdout. Throws when the check or the install
++ * fails, or when another update holds the install lock.
++ */
++export async function runUpdateCommand(opts: UpdateOptions): Promise<UpdateOutcome> {
++	// CGS build: the only source is the cgs package on npm (P16); omp's own channels are never asked.
++	return await runCgsUpdate(opts);
+ }
+ 
+ /**
+diff --git a/packages/coding-agent/src/cli/usage-cli.ts b/packages/coding-agent/src/cli/usage-cli.ts
+index 646989c..ad3decf 100644
+--- a/packages/coding-agent/src/cli/usage-cli.ts
++++ b/packages/coding-agent/src/cli/usage-cli.ts
+@@ -28,6 +28,7 @@ import { AuthBrokerClient, AuthBrokerError } from "@oh-my-pi/pi-ai/auth-broker";
+ import { OAUTH_ORG_POLICY_BLOCK_SCOPE } from "@oh-my-pi/pi-ai/auth-storage";
+ import type { ClientUsageClientSummary } from "@oh-my-pi/pi-ai/usage";
+ import { formatProviderName } from "../modes/view-model/chrome/format";
++import { cgsCurrencyPrefix } from "../cgs-currency";
+ import { peakBuckets, sparkline } from "@oh-my-pi/pi-tui/term/painters/chart";
+ import { errorMessage, formatDuration, formatNumber, getProjectDir, sanitizeText } from "@oh-my-pi/pi-utils";
+ import chalk from "@oh-my-pi/pi-utils/chalk";
+@@ -247,6 +248,7 @@ function aggregateStatus(limits: UsageLimit[]): LimitStatus {
+ 
+ function formatUnitValue(value: number, unit: UsageUnit): string {
+ 	if (unit === "usd") return `$${value.toFixed(2)}`;
++	if (unit === "currency") return `${cgsCurrencyPrefix()}${value.toFixed(2)}`;
+ 	// Metered balances (e.g. Codex spend-cap credits) arrive as fractional floats.
+ 	return formatNumber(value, 2);
+ }
+@@ -259,6 +261,7 @@ const UNIT_SUFFIX: Record<UsageUnit, string> = {
+ 	bytes: " bytes",
+ 	percent: "",
+ 	usd: "",
++	currency: "",
+ 	unknown: "",
+ };
+ 
+@@ -1243,7 +1246,7 @@ function formatNoProviderCredentials(provider: string, storedAccounts: UsageAcco
+ 	const hint =
+ 		stored.length > 0
+ 			? `Providers with stored credentials: ${stored.join(", ")}.`
+-			: "Run `omp` and use /login to add accounts.";
++			: "Run `cgs` and use /login to add accounts.";
+ 	return `No credentials stored for provider "${provider}". ${hint}\n`;
+ }
+ 
+@@ -1417,7 +1420,7 @@ function formatOAuthIdentityKeys(rows: readonly OAuthIdentityKeyRow[]): string {
+ 	return lines.join("\n");
+ }
+ 
+-const RESET_COMMAND = "omp usage reset";
++const RESET_COMMAND = "cgs usage reset";
+ 
+ function failUsageReset(message: string): void {
+ 	process.stderr.write(chalk.red(`${message}\n`));
+@@ -1554,7 +1557,7 @@ async function runUsageResetCommand(
+ 		}
+ 		if (accounts.length === 0) {
+ 			const names = providers.map(formatResetProviderName).join(" or ");
+-			process.stderr.write(chalk.yellow(`No ${names} accounts found. Run \`omp\` and use /login to add one.\n`));
++			process.stderr.write(chalk.yellow(`No ${names} accounts found. Run \`cgs\` and use /login to add one.\n`));
+ 			process.exitCode = 1;
+ 			return;
+ 		}
+@@ -1574,7 +1577,7 @@ async function runUsageResetCommand(
+ 	const lockKey = resetAccountLockKey(target);
+ 	if (!lockKey) {
+ 		failUsageReset(
+-			`${who}: this login stores no account id or email to fence the spend against other omp processes, so nothing was spent. Run \`omp\` and use /login to sign in to it again.`,
++			`${who}: this login stores no account id or email to fence the spend against other omp processes, so nothing was spent. Run \`cgs\` and use /login to sign in to it again.`,
+ 		);
+ 		return;
+ 	}
+@@ -1609,7 +1612,7 @@ async function runUsageResetCommand(
+ 		const ago = formatDuration(Date.now() - result.atMs);
+ 		failUsageReset(
+ 			result.state === "reset"
+-				? `${who}: another omp process spent a saved reset on this account ${ago} ago, so this one was not spent. Check \`omp usage\` before spending another.`
++				? `${who}: another omp process spent a saved reset on this account ${ago} ago, so this one was not spent. Check \`cgs usage\` before spending another.`
+ 				: `${who}: another omp process started spending a saved reset on this account ${ago} ago, so nothing was spent. Try again in a minute.`,
+ 		);
+ 		return;
+@@ -1654,7 +1657,7 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
+ 			if (cmd.redact) {
+ 				process.stderr.write(
+ 					chalk.red(
+-						"`omp usage accounts` prints identity keys verbatim for configuration; --redact does not apply.\n",
++						"`cgs usage accounts` prints identity keys verbatim for configuration; --redact does not apply.\n",
+ 					),
+ 				);
+ 				process.exitCode = 1;
+@@ -1676,7 +1679,7 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
+ 			if (rows.length === 0) {
+ 				const scope = cmd.provider ? ` for provider "${cmd.provider}"` : "";
+ 				process.stderr.write(
+-					chalk.yellow(`No OAuth accounts found${scope}. Run \`omp\` and use /login to add accounts.\n`),
++					chalk.yellow(`No OAuth accounts found${scope}. Run \`cgs\` and use /login to add accounts.\n`),
+ 				);
+ 				process.exitCode = 1;
+ 				return;
+@@ -1848,7 +1851,7 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
+ 			} else if (storedAccounts.length > 0) {
+ 				message = "No usage data. Stored credentials are for providers without a usage endpoint.\n";
+ 			} else {
+-				message = "No credentials found. Run `omp` and use /login to add accounts.\n";
++				message = "No credentials found. Run `cgs` and use /login to add accounts.\n";
+ 			}
+ 			process.stderr.write(chalk.yellow(message));
+ 			process.exitCode = 1;
+diff --git a/packages/coding-agent/src/cli/worker-selectors.ts b/packages/coding-agent/src/cli/worker-selectors.ts
+index e65a68c..aa1aa1c 100644
+--- a/packages/coding-agent/src/cli/worker-selectors.ts
++++ b/packages/coding-agent/src/cli/worker-selectors.ts
+@@ -7,6 +7,8 @@
+  */
+ /** Background self-update selector shared by the CLI dispatcher and `cli/auto-update.ts`. */
+ export const AUTO_UPDATE_WORKER_ARG = "__omp_worker_auto_update";
++/** CGS-owned selector (P19): `cgs __cgs_worker_module <absolute path> [args...]` hosts that module in the CLI process. */
++export const CGS_WORKER_MODULE_ARG = "__cgs_worker_module";
+ /** Computer-worker selector shared by the CLI dispatcher and worker launcher. */
+ export const COMPUTER_WORKER_ARG = "__omp_worker_computer";
+ /** Parent-death watchdog thread selector shared by the CLI dispatcher and `startParentWatchdog`. */
+diff --git a/packages/coding-agent/src/config.ts b/packages/coding-agent/src/config.ts
+index 39ec6c3..91400c0 100644
+--- a/packages/coding-agent/src/config.ts
++++ b/packages/coding-agent/src/config.ts
+@@ -76,7 +76,7 @@ export function getPackageDir(): string | undefined {
+  */
+ export function getChangelogPath(): string | undefined {
+ 	const packageDir = getPackageDir();
+-	return packageDir ? path.resolve(packageDir, "CHANGELOG.md") : undefined;
++	return packageDir ? path.resolve(packageDir, "CHANGELOG.cgs.md") : undefined;
+ }
+ 
+ // =============================================================================
+diff --git a/packages/coding-agent/src/config/custom-models.ts b/packages/coding-agent/src/config/custom-models.ts
+index 2235d85..edb8bd9 100644
+--- a/packages/coding-agent/src/config/custom-models.ts
++++ b/packages/coding-agent/src/config/custom-models.ts
+@@ -83,6 +83,7 @@ export function buildCustomModelOverlay(
+ 		api,
+ 		baseUrl: modelDef.baseUrl ?? providerBaseUrl,
+ 		name: modelDef.name,
++		capabilities: modelDef.capabilities,
+ 		kind: modelDef.kind ?? runnerApiKind(api),
+ 		reasoning: modelDef.reasoning,
+ 		thinking: modelDef.thinking,
+@@ -124,6 +125,7 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options:
+ 		name: resolvedModel.name ?? (options.useDefaults ? resolvedModel.id : undefined),
+ 		api: resolvedModel.api,
+ 		kindConfig: resolvedModel.kind,
++		capabilities: resolvedModel.capabilities,
+ 		provider: resolvedModel.provider,
+ 		baseUrl: resolvedModel.baseUrl,
+ 		reasoning: resolvedModel.reasoning ?? reference?.reasoning,
+diff --git a/packages/coding-agent/src/config/model-patch.ts b/packages/coding-agent/src/config/model-patch.ts
+index 60c9512..a5c7620 100644
+--- a/packages/coding-agent/src/config/model-patch.ts
++++ b/packages/coding-agent/src/config/model-patch.ts
+@@ -251,6 +251,7 @@ export function mergeProviderRemoteCompactionConfig(
+  */
+ export interface ModelPatch {
+ 	name?: string;
++	capabilities?: Model<Api>["capabilities"];
+ 	api?: Api;
+ 	kind?: ModelKind;
+ 	reasoning?: boolean;
+@@ -301,6 +302,7 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport:
+ 		if (result.thinking?.unverified) delete result.thinking;
+ 	}
+ 	if (patch.thinking !== undefined) result.thinking = patch.thinking;
++	if (patch.capabilities !== undefined) result.capabilities = patch.capabilities;
+ 	if (patch.input !== undefined) result.input = patch.input;
+ 	if (patch.tokenizer !== undefined) result.tokenizer = patch.tokenizer;
+ 	if (patch.imageInputDecoder !== undefined) result.imageInputDecoder = patch.imageInputDecoder;
+diff --git a/packages/coding-agent/src/config/model-resolver.ts b/packages/coding-agent/src/config/model-resolver.ts
+index 30f2e04..2b892f1 100644
+--- a/packages/coding-agent/src/config/model-resolver.ts
++++ b/packages/coding-agent/src/config/model-resolver.ts
+@@ -2668,7 +2668,7 @@ function resolveCliModelInScope(
+ 			model: undefined,
+ 			selector: undefined,
+ 			warning: undefined,
+-			error: `Unknown provider "${cliProvider}". Run "omp models" to see available providers/models.`,
++			error: `Unknown provider "${cliProvider}". Run "cgs models" to see available providers/models.`,
+ 		};
+ 	}
+ 
+@@ -2757,7 +2757,7 @@ function resolveCliModelInScope(
+ 					selector: undefined,
+ 					thinkingLevel: undefined,
+ 					warning: resolved.warning,
+-					error: `Model "${trimmedModel}" not found. Run "omp models" to see available models.`,
++					error: `Model "${trimmedModel}" not found. Run "cgs models" to see available models.`,
+ 				};
+ 			}
+ 		}
+@@ -2818,7 +2818,7 @@ function resolveCliModelInScope(
+ 			selector: undefined,
+ 			thinkingLevel: undefined,
+ 			warning,
+-			error: `Model "${display}" not found.${hint} Run "omp models" to see available models.`,
++			error: `Model "${display}" not found.${hint} Run "cgs models" to see available models.`,
+ 		};
+ 	}
+ 
+diff --git a/packages/coding-agent/src/debug/report-bundle.ts b/packages/coding-agent/src/debug/report-bundle.ts
+index 126b71f..4fd2b88 100644
+--- a/packages/coding-agent/src/debug/report-bundle.ts
++++ b/packages/coding-agent/src/debug/report-bundle.ts
+@@ -8,7 +8,7 @@ import type { Dirent } from "node:fs";
+ import * as fs from "node:fs/promises";
+ import * as path from "node:path";
+ import type { WorkProfile } from "@oh-my-pi/pi-natives";
+-import { APP_NAME, getLogPath, getLogsDir, getReportsDir, isEnoent, localDay, logger } from "@oh-my-pi/pi-utils";
++import { getLogPath, getLogsDir, getReportsDir, isEnoent, localDay, logger, PROCESS_LOG_PATTERN } from "@oh-my-pi/pi-utils";
+ import { writeArchive } from "@oh-my-pi/pi-utils/ar";
+ import { readSessionHeaderId } from "../session/session-loader";
+ import { collectSubSessions } from "../session/sub-sessions";
+@@ -238,7 +238,7 @@ async function collectSessionIds(sessionFile: string | undefined): Promise<Set<s
+ 
+ /**
+  * Concatenate the tail of every same-day process log so a report generated
+- * after a crash still captures the fatal PID's `omp.<date>.<pid>.log`. Files
++ * after a crash still captures the fatal PID's log, including older builds. Files
+  * are ordered oldest-first by mtime and separated by a filename header.
+  * `sessionLines` holds every record of those files whose `sessionId` is in
+  * `sessionIds`, in the same file order, capped at the last {@link MAX_LOG_LINES}.
+@@ -258,7 +258,7 @@ async function collectSameDayLogs(
+ 		const entries = await fs.readdir(logsDir, { withFileTypes: true });
+ 		for (const entry of entries) {
+ 			if (!entry.isFile()) continue;
+-			const match = LOG_FILE_PATTERN.exec(entry.name);
++			const match = PROCESS_LOG_PATTERN.exec(entry.name);
+ 			if (!match || match[1] !== today) continue;
+ 			try {
+ 				const stat = await fs.stat(path.join(logsDir, entry.name));
+@@ -310,8 +310,6 @@ async function collectSameDayLogs(
+ 	return { tails: chunks.join("\n\n"), sessionLines: sessionLines.join("\n") };
+ }
+ 
+-const LOG_FILE_PATTERN = new RegExp(`^${APP_NAME}\\.(\\d{4}-\\d{2}-\\d{2})\\.\\d+\\.log(?:\\.\\d+)?$`);
+-
+ export async function createDebugLogSource(): Promise<DebugLogSource> {
+ 	const logsDir = getLogsDir();
+ 	const todayPath = getLogPath();
+@@ -322,7 +320,7 @@ export async function createDebugLogSource(): Promise<DebugLogSource> {
+ 		const datedFiles = entries
+ 			.filter(entry => entry.isFile())
+ 			.map(entry => {
+-				const match = LOG_FILE_PATTERN.exec(entry.name);
++				const match = PROCESS_LOG_PATTERN.exec(entry.name);
+ 				return match ? { name: entry.name, date: match[1] } : undefined;
+ 			})
+ 			.filter((entry): entry is { name: string; date: string } => entry !== undefined)
+diff --git a/packages/coding-agent/src/discovery/skillshare.ts b/packages/coding-agent/src/discovery/skillshare.ts
+index 4055e1c..631b972 100644
+--- a/packages/coding-agent/src/discovery/skillshare.ts
++++ b/packages/coding-agent/src/discovery/skillshare.ts
+@@ -39,7 +39,7 @@ async function loadLockedSkill(
+ 	const storeDir = getSkillStorePath(scope, name, entry.version);
+ 	// Only a completed unpack of the locked bytes counts; anything else is restored by `omp skill update`.
+ 	if ((await readStoredIntegrity(storeDir)) !== entry.integrity) {
+-		logger.debug("Skillshare skill missing from store; run `omp skill update` to restore it", {
++		logger.debug("Skillshare skill missing from store; run `cgs skill update` to restore it", {
+ 			id,
+ 			version: entry.version,
+ 			storeDir,
+@@ -104,7 +104,7 @@ export async function loadSkillshareSkills(ctx: LoadContext): Promise<LoadResult
+ registerProvider<Skill>(skillCapability.id, {
+ 	id: SKILLSHARE_PROVIDER_ID,
+ 	displayName: "Skillshare",
+-	description: "Registry skills installed with `omp skill install` (skills.lock.json)",
++	description: "Registry skills installed with `cgs skill install` (skills.lock.json)",
+ 	priority: PRIORITY,
+ 	load: loadSkillshareSkills,
+ });
+diff --git a/packages/coding-agent/src/if-bench/index.ts b/packages/coding-agent/src/if-bench/index.ts
+index d9af962..79898a8 100644
+--- a/packages/coding-agent/src/if-bench/index.ts
++++ b/packages/coding-agent/src/if-bench/index.ts
+@@ -64,7 +64,7 @@ export async function runIfBenchCommand(
+ 	deps: IfBenchDependencies = {},
+ ): Promise<IfBenchSummary> {
+ 	if (command.models.length === 0) {
+-		throw new Error("Pass at least one model selector, e.g. `omp if-bench opus gpt-5.2`");
++		throw new Error("Pass at least one model selector, e.g. `cgs if-bench opus gpt-5.2`");
+ 	}
+ 	const maxTurns = positiveInteger("turns", command.flags.turns, DEFAULT_TURNS);
+ 	const arrayLength = positiveInteger("length", command.flags.length, DEFAULT_ARRAY_LENGTH);
+diff --git a/packages/coding-agent/src/if-bench/runner.ts b/packages/coding-agent/src/if-bench/runner.ts
+index 46677de..4cbdd32 100644
+--- a/packages/coding-agent/src/if-bench/runner.ts
++++ b/packages/coding-agent/src/if-bench/runner.ts
+@@ -180,7 +180,7 @@ async function runTarget(target: BenchTarget, options: IfBenchRunOptions): Promi
+ 		report.failure = {
+ 			turn: 0,
+ 			kind: "provider",
+-			detail: `No credentials for provider "${model.provider}". Run \`omp\` and use /login, or set the provider API key.`,
++			detail: `No credentials for provider "${model.provider}". Run \`cgs\` and use /login, or set the provider API key.`,
+ 		};
+ 		options.observer?.modelFinished?.(report);
+ 		return report;
+diff --git a/packages/coding-agent/src/index.ts b/packages/coding-agent/src/index.ts
+index e6da14c..c1eb7af 100644
+--- a/packages/coding-agent/src/index.ts
++++ b/packages/coding-agent/src/index.ts
+@@ -4,6 +4,8 @@ export * as zod from "@oh-my-pi/omptype/zod";
+ export { z } from "@oh-my-pi/omptype/zod";
+ // Logging
+ export { getAgentDir, logger, VERSION } from "@oh-my-pi/pi-utils";
++// The omp daemon's client: the CGS extension reaches its `cgsconnect` unit through it (extensions import host values from the root).
++export { daemonClient } from "./daemon/client";
+ export {
+ 	type AppKeybinding,
+ 	getDefaultPasteImageKeys,
+@@ -86,5 +88,6 @@ export * from "./tools";
+ export * from "./tools/hashline-header-path";
+ export * from "./utils/github";
+ // Helpers and setting handles for extensions, so they need not import internal paths
++export { completeSimple } from "@oh-my-pi/pi-ai";
+ export { ansiSpans } from "./ui/transcript/messages/spans";
+ export { cfgExtensionTranscriptPresenters, type SkillsSettings } from "./extensibility/settings";
+diff --git a/packages/coding-agent/src/internal-urls/docs-index.ts b/packages/coding-agent/src/internal-urls/docs-index.ts
+index fd671de..6ee9849 100644
+--- a/packages/coding-agent/src/internal-urls/docs-index.ts
++++ b/packages/coding-agent/src/internal-urls/docs-index.ts
+@@ -83,6 +83,7 @@ function readDocsFromDisk(): DocsIndex | null {
+ 	const bodies: Record<string, string> = {};
+ 	try {
+ 		for (const relativePath of new Glob("**/*.md").scanSync(docsDir)) {
++			if (relativePath === "collab.md") continue;
+ 			const normalized = relativePath.split(path.sep).join("/");
+ 			filenames.push(normalized);
+ 			bodies[normalized] = readFileSync(path.join(docsDir, relativePath), "utf8");
+diff --git a/packages/coding-agent/src/main.ts b/packages/coding-agent/src/main.ts
+index 78d41d3..98bc457 100644
+--- a/packages/coding-agent/src/main.ts
++++ b/packages/coding-agent/src/main.ts
+@@ -22,7 +22,7 @@ import {
+ 	setProjectDir,
+ 	VERSION,
+ } from "@oh-my-pi/pi-utils/dirs";
+-import { $env, isBunTestRuntime, isCompiledBinary, setInteractiveHost } from "@oh-my-pi/pi-utils/env";
++import { $env, isBunTestRuntime, setInteractiveHost } from "@oh-my-pi/pi-utils/env";
+ import * as logger from "@oh-my-pi/pi-utils/logger";
+ import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
+ import { fuzzyFilter } from "./utils/fuzzy";
+@@ -44,11 +44,10 @@ import { buildInitialMessage } from "./cli/initial-message";
+ import { KeybindingsManager } from "./config/keybindings/keybindings";
+ import { formatKeyHint } from "./ui/keys/hints";
+ import type { SessionPickerOptions } from "./modes/view-model/apps/session-picker";
+-import { fetchBuild } from "./cli/build-service";
++import { fetchCgsRelease } from "./cli/cgs-release";
+ import { applyStartupCwd } from "./cli/startup-cwd";
+ import { runAutoUpdate } from "./cli/auto-update";
+-import { managedInstallName } from "./cli/managed-install";
+-import { getLatestRelease, isSourceCheckout } from "./cli/update-cli";
++import { isSourceCheckout } from "./cli/update-cli";
+ import { findConfigFile } from "./config";
+ import { cfgNoJudge, cfgNoSpotlight, cfgOffline } from "./config/auxiliary-model-policy";
+ import { ModelRegistry } from "./config/model-registry";
+@@ -180,7 +179,6 @@ import {
+ 	cfgTuiMaxFps,
+ 	cfgTuiMotion,
+ 	cfgUpdateAuto,
+-	cfgUpdateChannel,
+ } from "./modes/settings";
+ import {
+ 	cfgDefaultThinkingLevel,
+@@ -274,15 +272,9 @@ async function checkForNewVersion(currentVersion: string): Promise<string | unde
+ 		return;
+ 	}
+ 	try {
+-		// Checkouts update through git and a manager (Tern) updates its omp itself:
+-		// "run omp update" would be wrong advice for both.
+-		if (isSourceCheckout() || (await managedInstallName(process.execPath))) return;
+-		const channel = cfgUpdateChannel.get(settings);
+-		// A compiled binary updates from the build service; naming the running
+-		// version lets the service prepare the patch `omp update` will then use.
+-		const { version } = isCompiledBinary()
+-			? await fetchBuild({ channel }, { timeoutMs: 5_000, fromVersion: currentVersion })
+-			: await getLatestRelease({ timeoutMs: 5_000, channel });
++		// CGS build: the only source is the cgscli release (P16). Checkouts update through git.
++		if (isSourceCheckout()) return;
++		const { version } = await fetchCgsRelease(5_000);
+ 		return Bun.semver.order(version, currentVersion) > 0 ? version : undefined;
+ 	} catch {
+ 		return undefined;
+@@ -1369,7 +1361,7 @@ export function normalizeContinueSessionArgs(parsed: Args, rawArgs?: readonly st
+ 	parsed.messages.splice(messageIndex, 1);
+ }
+ const SESSION_NOT_FOUND_HINT =
+-	"Run `omp --resume` without an argument to pick from recent sessions, or `omp` to start a new one.";
++	"Run `cgs --resume` without an argument to pick from recent sessions, or `cgs` to start a new one.";
+ 
+ function validateSessionPersistenceArgs(parsed: Pick<Args, "continue" | "noSession" | "resume">): void {
+ 	if (!parsed.noSession) return;
+@@ -2182,9 +2174,8 @@ export async function runRootCommand(
+ 		}
+ 		if (
+ 			parsedArgs.noTitle ||
+-			parsedArgs.mode === "rpc" ||
+-			parsedArgs.mode === "rpc-ui" ||
+-			parsedArgs.mode === "acp"
++			((parsedArgs.mode === "rpc" || parsedArgs.mode === "rpc-ui" || parsedArgs.mode === "acp") &&
++				!Bun.env.PI_RPC_TITLE)
+ 		) {
+ 			Bun.env.PI_NO_TITLE = "1";
+ 		}
+@@ -2545,7 +2536,7 @@ export async function runRootCommand(
+ 			options.allowSessionModelFallback = isInteractive;
+ 			options.settingsApproval = isInteractive;
+ 			options.tuiTranscript = isInteractive;
+-			options.autoTitle = isInteractive;
++			options.autoTitle = isInteractive || ((mode === "rpc" || mode === "rpc-ui" || mode === "acp") && !Bun.env.PI_NO_TITLE);
+ 			options.deferHintCompression = isInteractive;
+ 			options.settings = settingsInstance;
+ 			options.telemetry = startupTelemetry;
+diff --git a/packages/coding-agent/src/sdk.ts b/packages/coding-agent/src/sdk.ts
+index 671e8f4..ff91b2d 100644
+--- a/packages/coding-agent/src/sdk.ts
++++ b/packages/coding-agent/src/sdk.ts
+@@ -210,6 +210,8 @@ import {
+ 	type PlanYolo,
+ 	type Prewalk,
+ } from "./session/agent-session";
++import { INSTANT_SELECTOR, instantHeaders, instantHost, isInstant } from "./session/instant";
++import type { DesktopAutoLayoutTemplate } from "./session/desktop-auto";
+ import type { AgentSessionDisposeOptions } from "./session/agent-session-types";
+ import { isLegacyImageDescription } from "./session/queued-messages";
+ import type { AdvisorToolFactory } from "./session/session-advisors";
+@@ -218,6 +220,7 @@ import {
+ 	discoverSessionAuthStorage as discoverAuthStorage,
+ } from "./session/auth-broker-config";
+ import type { AuthStorage } from "./session/auth-storage";
++import { withTaskReminderTransform } from "./session/codex-task-reminder";
+ import { CostCapError, type CostGateApi, guardStreamFn } from "./session/cost-gate";
+ import {
+ 	CREDENTIAL_DISABLED_NOTICE_SOURCE,
+@@ -302,6 +305,7 @@ import { AgentOutputManager } from "./task/output-manager";
+ import { wrapStreamFnWithProviderConcurrency } from "./task/provider-concurrency";
+ import { sessionDelegationBias } from "./task/prompt-policy";
+ import { isScoutSpawnable } from "./task/spawn-policy";
++import { assertSubagentModel, isInstantModel, isSubagentToolName } from "./task/cgs-instant-policy";
+ import { isMainThread } from "./thread/identity";
+ import type { StructuredSubagentSchemaMode } from "./task/task-details";
+ import {
+@@ -714,6 +718,7 @@ export interface CreateAgentSessionOptions {
+ 	disableModelFallback?: boolean;
+ 	/** Never opt requests into a provider's optional server-side model fallback. Per-call `model` subagents set it. */
+ 	disableServerSideFallback?: boolean;
++	desktopAutoLayout?: DesktopAutoLayoutTemplate;
+ 	/** Thinking selector. Default: from settings, else unset */
+ 	thinkingLevel?: ConfiguredThinkingLevel;
+ 	/** Hard ceiling on the session's thinking effort (e.g. a task spawn's `task.maxEffort`-capped hint); retry-fallback recovery re-clamps to it. */
+@@ -1781,6 +1786,7 @@ const CAPTURE_ADVERTISED_KEYS = [
+ 	"deferrable",
+ 	"delegationGuidance",
+ 	"lenientArgValidation",
++	"providerScope",
+ ] as const satisfies readonly (keyof AgentTool)[];
+ 
+ /** `AgentTool` keys that run code or let a call reach an effect; a refused copy has none of them. */
+@@ -2200,6 +2206,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 	// Agent identity and rule/custom-tool discovery depend only on options/cwd/agentDir;
+ 	// kick off their filesystem scans in parallel with the other independent discoveries.
+ 	const isSubagentSession = (options.taskDepth ?? 0) > 0 || Boolean(options.parentTaskPrefix);
++	const assertDispatchModel = (model: Model): void => {
++		if (isSubagentSession) assertSubagentModel(model);
++		options.assertDispatchModel?.(model);
++	};
+ 	const agentKind: AgentKind = isSubagentSession ? SUB_AGENT_RULE_NAME : MAIN_AGENT_RULE_NAME;
+ 	// Visuals (Mermaid, SVG figures, table charts) are drawn only in the top-level TUI transcript.
+ 	const tuiTranscript = options.tuiTranscript === true && !isSubagentSession;
+@@ -2793,13 +2803,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 			// unrelated global ref. With no lifecycle, explicit cancellation falls back to
+ 			// dispose + unregister on the session's own registry.
+ 			agentLifecycle: options.agentRegistry ? undefined : () => AgentLifecycleManager.global(),
+-			getSessionSpawns: () => options.spawns ?? "*",
++			getSessionSpawns: () => (isInstantModel(agent?.state.model ?? model) ? "" : (options.spawns ?? "*")),
+ 			getSessionAgents: () => session?.getSessionAgents() ?? [],
+ 			advertisedSessionAgents: () => session?.getAdvertisedSessionAgents() ?? [],
+ 			advertisedPerCallModel: () => session?.getAdvertisedPerCallModel(),
+ 			getModelString: () => (hasExplicitModel && model ? formatModelStringWithRouting(model) : undefined),
+ 			getActiveModelString,
+ 			getActiveModel: () => agent?.state.model ?? model,
++			getDesktopAutoLayout: () => session?.getDesktopAutoLayout(),
+ 			getServiceTierByFamily: () => session?.serviceTierByFamily,
+ 			getImageAttachments: () => session?.getImageAttachments() ?? [],
+ 			getPlanModeState: () => session?.getPlanModeState(),
+@@ -3350,9 +3361,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 		// downstream fallback filling `model`). Reclaim it here so resume
+ 		// honors the last active role in either case.
+ 		const sessionRetryLimit = restoredSessionModelIndex >= 0 ? restoredSessionModelIndex : sessionModelStrings.length;
++		const savedInstant = sessionModelStrings[0]?.split(":", 1)[0] === INSTANT_SELECTOR;
+ 		if (!hasExplicitModel && sessionRetryLimit > 0) {
+ 			const restoreSessionModel = (): boolean => {
+ 				for (let i = 0; i < sessionRetryLimit; i++) {
++					if (savedInstant && i > 0) break;
+ 					const restored = resolveSessionModelSelector(modelRegistry, sessionModelStrings[i]);
+ 					if (restored) {
+ 						const restoredModel = restored.model;
+@@ -3394,6 +3407,24 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 				}
+ 			}
+ 		}
++		if (!hasExplicitModel && savedInstant && (restoredSessionModelIndex !== 0 || !isInstant(model))) {
++			throw new SessionModelRestoreError(INSTANT_SELECTOR);
++		}
++		const initialInstantChoice = !hasExistingSession && !hasExplicitModel && !isSubagentSession
++			? instantHost()?.initial(false)
++			: undefined;
++		if (initialInstantChoice === "new" || initialInstantChoice === "instant") {
++			const instant = modelRegistry.find("cgs-openai", "cgs-instant");
++			if (instant && isInstant(instant) && modelRegistry.hasConfiguredAuth(instant)) {
++				model = instant;
++				modelFallbackMessage = undefined;
++				initialRetryFallback = undefined;
++				adoptThinkingForModel(instant);
++				instantHost()?.choice(true);
++			} else if (initialInstantChoice === "instant") {
++				throw new SessionModelRestoreError(INSTANT_SELECTOR);
++			}
++		}
+ 		// Exhaust persisted candidates (including configured and extension discovery)
+ 		// before permitting a settings-default or first-available substitution.
+ 		if (
+@@ -3991,6 +4022,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 				...(options.parentAgentId ? { parentId: options.parentAgentId } : {}),
+ 			}),
+ 			createAnnotationsAPI,
++			() => (hasSession ? session : undefined),
+ 		);
+ 		// A dialog waits for the user, not the agent: the session lets the display sleep while one is open.
+ 		const trackUserWait: UserWaitTracker = dialog => (hasSession ? session.waitForUser(dialog) : dialog());
+@@ -4673,7 +4705,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 				eagerTasks: agentKind === "main" && cfgTaskEager.get(settings) !== "default",
+ 				eagerTasksAlways: agentKind === "main" && cfgTaskEager.get(settings) === "always",
+ 				taskBatch: cfgTaskBatch.get(settings),
+-				scoutAvailable: isScoutSpawnable(cfgTaskDisabledAgents.get(settings), options.spawns ?? "*"),
++				scoutAvailable: !isInstant(agent?.state.model ?? model) &&
++					isScoutSpawnable(cfgTaskDisabledAgents.get(settings), options.spawns ?? "*"),
+ 				delegationBias: sessionDelegationBias(toolSession),
+ 				taskIrcEnabled: !restrictToolNames && isIrcEnabled(settings, options.taskDepth ?? 0),
+ 				autoQaEnabled: !restrictToolNames && isAutoQaEnabled(settings),
+@@ -4790,6 +4823,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 			}
+ 		}
+ 		initialToolNames = presentationOrder(initialToolNames, builtInRegistryToolNames);
++		if (model && isSubagentSession) assertSubagentModel(model);
++		const initialBlockedSubagentTools = isInstantModel(model) ? initialToolNames.filter(isSubagentToolName) : [];
++		if (initialBlockedSubagentTools.length > 0) {
++			initialToolNames = initialToolNames.filter(name => !isSubagentToolName(name));
++		}
+ 
+ 		// Pre-register in the global agent registry BEFORE building the system prompt,
+ 		// so that subagents launched in the same parallel batch can see each other in
+@@ -4925,6 +4963,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 			const withContext = await extensionRunner.emitContext(current, signal);
+ 			return wrapSteeringForModel(withContext);
+ 		};
++		// The loop synchronizes its model and tools before this transform. Side
++		// requests retain the base transform and do not annotate user prompts.
++		const agentTransformContext = withTaskReminderTransform(transformContext, () => {
++			const { model, tools } = agent.state;
++			return {
++				model,
++				todoAvailable: model !== undefined && tools.some(
++					tool => tool.name === "todo" && (!tool.providerScope?.length || tool.providerScope.includes(model.provider)),
++				),
++			};
++		});
+ 		// Per-request provider-context transforms. Obfuscate FIRST so secrets are
+ 		// redacted from text before snapcompact rasterizes it into PNG frames. Clamp
+ 		// to the provider budget before normalizing decoder-incompatible images so
+@@ -5062,7 +5111,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 							anthropicSlowModeHasNoSiblingHeadroom(modelRegistry.authStorage, streamModel, session?.sessionId),
+ 						notify: (level, message) => session?.emitNotice(level, message, "anthropic-slow-mode"),
+ 						onLane: lane => session?.noteAnthropicSlowModeLane(lane),
+-						disableServerSideFallback: options.disableServerSideFallback,
++						disableServerSideFallback:
++							options.disableServerSideFallback || (() => session?.isDesktopAutoManaged() === true),
+ 					}),
+ 					currentCostGate,
+ 				),
+@@ -5079,6 +5129,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 			return withCredentialRedaction(cfgSecretsEnabled.get(settings), () =>
+ 				settingsBoundStreamFn(streamModel, context, {
+ 					...streamOptions,
++					...(isInstant(streamModel) && session ? {
++						headers: instantHeaders(session.instantSegment, streamOptions?.headers),
++						reasoning: undefined,
++						disableReasoning: true,
++						fallbacks: undefined,
++					} : {}),
+ 					thinkingCapabilityDbPath: modelRegistry.modelsDbPath,
+ 				}),
+ 			);
+@@ -5106,7 +5162,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 				: new CacheWarmer({
+ 						stream: (model, context, streamOptions) => primaryStreamFn(model, context, streamOptions),
+ 						getPromptTokens: () => session.lastPromptTokens(),
+-						getMode: () => capCacheWarmingMode(cfgProvidersCacheWarming.get(settings), cacheWarmingCap),
++						getMode: () => isInstant(session?.model) ? "off" : capCacheWarmingMode(cfgProvidersCacheWarming.get(settings), cacheWarmingCap),
+ 						decide: event => extensionRunner.emitCacheWarmingDecision(event),
+ 						bridge: {
+ 							strategy: () => cfgProvidersCacheWarmingStrategy.get(settings),
+@@ -5159,7 +5215,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 			sessionId: providerSessionId,
+ 			promptCacheKey: providerPromptCacheKey,
+ 			deadline: options.deadline,
+-			transformContext,
++			transformContext: agentTransformContext,
+ 			transformProviderContext,
+ 			steeringMode: cfgSteeringMode.get(settings),
+ 			followUpMode: cfgFollowUpMode.get(settings),
+@@ -5169,7 +5225,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 			getApiKey: effectiveGetApiKey,
+ 			streamFn: (streamModel, context, streamOptions) => {
+ 				mainRequestProvider = undefined;
+-				options.assertDispatchModel?.(streamModel);
++				assertDispatchModel(streamModel);
+ 				// The loop checks the cap before each request, but a side request can finish
+ 				// in between: refuse here, as this run's refusal, before announcing a dispatch.
+ 				const refusal = currentCostGate()?.check();
+@@ -5529,8 +5585,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 			agent,
+ 			thinkingLevel: autoThinking ? AUTO_THINKING : effectiveThinkingLevel,
+ 			thinkingLevelCeiling: options.thinkingLevelCeiling,
+-			assertDispatchModel: options.assertDispatchModel,
++			assertDispatchModel,
+ 			disableModelFallback: options.disableModelFallback,
++			desktopAutoLayout: options.desktopAutoLayout,
+ 			initialRetryFallback,
+ 			deferRetryFallbackValidation: options.deferRetryFallbackValidation,
+ 			prewalk,
+@@ -5613,6 +5670,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
+ 			presentationPinnedToolNames,
+ 			bindsMcpToEval,
+ 			evalBoundToolNames: initialEvalBoundToolNames,
++			initialBlockedSubagentTools,
+ 			setActiveToolNames: setSessionActiveToolNames,
+ 			ensureGoalRegistered,
+ 			reconcileSettingsGatedTools,
+diff --git a/packages/coding-agent/src/skillshare/pack.ts b/packages/coding-agent/src/skillshare/pack.ts
+index e89fb75..caf78e0 100644
+--- a/packages/coding-agent/src/skillshare/pack.ts
++++ b/packages/coding-agent/src/skillshare/pack.ts
+@@ -103,7 +103,7 @@ function validateRegistryFrontmatter(frontmatter: Record<string, unknown>): Regi
+ 	const version = metadata.version;
+ 	if (version === undefined) {
+ 		throw new Error(
+-			`${SKILL_FILE}: "metadata.version" is required to publish (set it with \`omp skill version patch\`)`,
++			`${SKILL_FILE}: "metadata.version" is required to publish (set it with \`cgs skill version patch\`)`,
+ 		);
+ 	}
+ 	if (!SEMVER_RE.test(version)) {
+diff --git a/packages/coding-agent/src/utils/changelog.ts b/packages/coding-agent/src/utils/changelog.ts
+index beaaf32..c91b1fc 100644
+--- a/packages/coding-agent/src/utils/changelog.ts
++++ b/packages/coding-agent/src/utils/changelog.ts
+@@ -2,7 +2,7 @@ import * as path from "node:path";
+ import { getLastChangelogVersionPath, isEnoent, logger } from "@oh-my-pi/pi-utils";
+ import { Lexer } from "@oh-my-pi/pi-utils/marked";
+ import type { BunFile } from "bun";
+-import bundledChangelogPath from "../../CHANGELOG.md" with { type: "file" };
++import bundledChangelogPath from "../../CHANGELOG.cgs.md" with { type: "file" };
+ import type { SettingValueOf } from "../config/registry";
+ 
+ import type { cfgStartupChangelogMode } from "../modes/settings";
+diff --git a/packages/coding-agent/src/vibe/runtime.ts b/packages/coding-agent/src/vibe/runtime.ts
+index e84c995..b49034d 100644
+--- a/packages/coding-agent/src/vibe/runtime.ts
++++ b/packages/coding-agent/src/vibe/runtime.ts
+@@ -37,6 +37,7 @@ import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-r
+ import { SessionManager, SessionPersistenceIndeterminateError } from "../session/session-manager";
+ import { getBundledAgent } from "../task/agents";
+ import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../task/executor";
++import { INSTANT_SUBAGENT_DISABLED, isInstantModel } from "../task/cgs-instant-policy";
+ import { generateTaskName, sanitizeAgentId } from "../task/name-generator";
+ import { AgentOutputManager } from "../task/output-manager";
+ import { type AgentDefinition } from "../task/types";
+@@ -802,6 +803,7 @@ export class VibeSessionRegistry {
+ 
+ 	/** Spawn a persistent worker session and start its first turn in the background. */
+ 	async spawn(session: ToolSession, args: { cli: VibeCli; name?: string; prompt: string }): Promise<VibeSpawnOutcome> {
++		if (isInstantModel(session.getActiveModel?.())) throw new Error(INSTANT_SUBAGENT_DISABLED);
+ 		const scope = this.ownerScope(session);
+ 		return this.#withTerminationLock(scope, () => this.#spawnLocked(session, scope, args));
+ 	}
+@@ -894,6 +896,7 @@ export class VibeSessionRegistry {
+ 	 * background turn immediately.
+ 	 */
+ 	async send(session: ToolSession, args: { session: string; message: string }): Promise<VibeSendOutcome> {
++		if (isInstantModel(session.getActiveModel?.())) throw new Error(INSTANT_SUBAGENT_DISABLED);
+ 		const scope = this.ownerScope(session);
+ 		const record = this.#record(scope, args.session);
+ 		if (record.state === "dead") {
+diff --git a/packages/coding-agent/test/cgs-release.test.ts b/packages/coding-agent/test/cgs-release.test.ts
+new file mode 100644
+index 0000000..592f667
+--- /dev/null
++++ b/packages/coding-agent/test/cgs-release.test.ts
+@@ -0,0 +1,54 @@
++import { afterEach, describe, expect, test } from "bun:test";
++import { fetchCgsRelease, parseCgsRelease } from "../src/cli/cgs-release";
++
++const REGISTRY = "https://registry.npmjs.org";
++
++describe("parseCgsRelease", () => {
++	test("accepts a version with the cgs suffix and an https tarball", () => {
++		const tarball = "https://registry.npmjs.org/@cicori/cgs/-/cgs-19.2.1-cgs.3.tgz";
++		expect(parseCgsRelease({ version: "19.2.1-cgs.3", dist: { tarball } }, REGISTRY)).toEqual({ version: "19.2.1-cgs.3", tarball, registry: REGISTRY });
++	});
++
++	test("allows plain http only for a loopback server", () => {
++		expect(parseCgsRelease({ version: "1.0.0", dist: { tarball: "http://127.0.0.1:8123/cgs.tgz" } }, REGISTRY).tarball).toBe("http://127.0.0.1:8123/cgs.tgz");
++		expect(() => parseCgsRelease({ version: "1.0.0", dist: { tarball: "http://example.com/cgs.tgz" } }, REGISTRY)).toThrow("not https");
++	});
++
++	test("refuses anything that is not a version and a tarball", () => {
++		expect(() => parseCgsRelease(null, REGISTRY)).toThrow();
++		expect(() => parseCgsRelease({ version: "1.0.0" }, REGISTRY)).toThrow();
++		expect(() => parseCgsRelease({ version: "latest", dist: { tarball: "https://x/y.tgz" } }, REGISTRY)).toThrow("invalid version");
++		expect(() => parseCgsRelease({ version: "1.0.0", dist: { tarball: 5 } }, REGISTRY)).toThrow("invalid tarball");
++	});
++});
++
++describe("fetchCgsRelease", () => {
++	const saved = process.env.CGS_REGISTRY_URL;
++	afterEach(() => {
++		if (saved === undefined) delete process.env.CGS_REGISTRY_URL;
++		else process.env.CGS_REGISTRY_URL = saved;
++	});
++
++	test("reads the package's latest document from CGS_REGISTRY_URL and sends no omp channel request", async () => {
++		const seen: string[] = [];
++		let origin = "";
++		using server = Bun.serve({
++			port: 0,
++			hostname: "127.0.0.1",
++			fetch(req) {
++				seen.push(new URL(req.url).pathname);
++				return Response.json({ version: "19.2.1-cgs.2", dist: { tarball: `${origin}/cgs-19.2.1-cgs.2.tgz` } });
++			},
++		});
++		origin = `http://127.0.0.1:${server.port}`;
++		process.env.CGS_REGISTRY_URL = `${origin}/`;
++		expect(await fetchCgsRelease()).toEqual({ version: "19.2.1-cgs.2", tarball: `${origin}/cgs-19.2.1-cgs.2.tgz`, registry: origin });
++		expect(seen).toEqual(["/@cicori%2fcgs/latest"]);
++	});
++
++	test("a missing package is an error naming the status", async () => {
++		using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("nope", { status: 404 }) });
++		process.env.CGS_REGISTRY_URL = `http://127.0.0.1:${server.port}`;
++		await expect(fetchCgsRelease()).rejects.toThrow("HTTP 404");
++	});
++});
+diff --git a/packages/coding-agent/test/cli-max-time-flag.test.ts b/packages/coding-agent/test/cli-max-time-flag.test.ts
+index 013d65f..2c6950b 100644
+--- a/packages/coding-agent/test/cli-max-time-flag.test.ts
++++ b/packages/coding-agent/test/cli-max-time-flag.test.ts
+@@ -72,7 +72,7 @@ describe("parseArgs — --max-time flag", () => {
+ 		const stderr = captured.join("");
+ 		expect(observedExitCode).toBe(2);
+ 		expect(stderr).toContain("Error: Invalid --max-time value");
+-		expect(stderr).toContain("Run `omp --help` for available flags.");
++		expect(stderr).toContain("Run `cgs --help` for available flags.");
+ 		expect(stderr).not.toContain("parseMaxTimeSeconds");
+ 		expect(stderr).not.toContain("CliUsageError");
+ 	});
+diff --git a/packages/coding-agent/test/cli-no-context-files.test.ts b/packages/coding-agent/test/cli-no-context-files.test.ts
+index 001679c..28da61a 100644
+--- a/packages/coding-agent/test/cli-no-context-files.test.ts
++++ b/packages/coding-agent/test/cli-no-context-files.test.ts
+@@ -70,6 +70,7 @@ describe("--no-context-files", () => {
+ 
+ 	async function createSession(flags: string[]) {
+ 		const settings = Settings.isolated({
++			"tools.approvalMode": "yolo",
+ 			"async.enabled": false,
+ 			"task.isolation.enabled": false,
+ 			"task.enableLsp": false,
+diff --git a/packages/coding-agent/test/cli-responses-websocket-recovery.test.ts b/packages/coding-agent/test/cli-responses-websocket-recovery.test.ts
+index ace3560..9d3f3db 100644
+--- a/packages/coding-agent/test/cli-responses-websocket-recovery.test.ts
++++ b/packages/coding-agent/test/cli-responses-websocket-recovery.test.ts
+@@ -65,6 +65,7 @@ async function withCli(
+ 	await Bun.write(
+ 		path.join(agentDir, "config.yml"),
+ 		JSON.stringify({
++			tools: { approval: { bash: "allow" } },
+ 			modelRoles: { default: "openai/gpt-5-mini" },
+ 			defaultThinkingLevel: "off",
+ 			retry: { enabled: true, maxRetries: 1, baseDelayMs: 1, maxDelayMs: 1000, modelFallback: false },
+diff --git a/packages/coding-agent/test/cli-unsettled-command.test.ts b/packages/coding-agent/test/cli-unsettled-command.test.ts
+index 308b481..28249f2 100644
+--- a/packages/coding-agent/test/cli-unsettled-command.test.ts
++++ b/packages/coding-agent/test/cli-unsettled-command.test.ts
+@@ -3,13 +3,13 @@ import * as fs from "node:fs";
+ import * as path from "node:path";
+ import { TempDir } from "@oh-my-pi/pi-utils";
+ 
+-// Regression: `omp config set collab.autoStart control` on a fresh Windows profile over WinRM
++// Regression: `cgs config set collab.autoStart control` on a fresh Windows profile over WinRM
+ // exited 0 with no output and never wrote config.yml. The CLI entry is a floating `runCli()`
+ // call (top-level await breaks `--bytecode` builds), so a one-shot command whose await never
+ // settles and holds no live handle let the event loop drain, and Bun exited 0: an unfinished
+ // command reported as success. The process entry now fails that drain with exit 1 and a
+ // diagnostic. A preload makes `Settings.init` never settle to reach the same state. #12441
+-// reports the same silent exit 0 for `omp auth-broker token` on a fresh Windows profile; the
++// reports the same silent exit 0 for `cgs auth-broker token` on a fresh Windows profile; the
+ // stalled await itself is still unidentified.
+ //
+ // Regression #13470: on Windows Bun emits `beforeExit` while `omp update` still has I/O in
+@@ -98,7 +98,7 @@ describe("one-shot CLI command settlement", () => {
+ 
+ 		expect(run.exitCode, run.stderr).toBe(1);
+ 		// Names the stalled subcommand so automation logs show what failed, without its arguments.
+-		expect(run.stderr).toContain(`\`omp config\` ${DIAGNOSTIC}`);
++		expect(run.stderr).toContain(`\`cgs config\` ${DIAGNOSTIC}`);
+ 		expect(run.stderr).not.toContain("collab.autoStart");
+ 		expect(run.stdout).toBe("");
+ 		expect(fs.existsSync(run.configPath)).toBe(false);
+diff --git a/packages/coding-agent/test/cli/build-service.test.ts b/packages/coding-agent/test/cli/build-service.test.ts
+index bc85119..4533500 100644
+--- a/packages/coding-agent/test/cli/build-service.test.ts
++++ b/packages/coding-agent/test/cli/build-service.test.ts
+@@ -11,7 +11,7 @@ import {
+ } from "@oh-my-pi/pi-coding-agent/cli/build-service";
+ import { TempDir, VERSION } from "@oh-my-pi/pi-utils";
+ 
+-const fileName = "omp-darwin-arm64";
++const fileName = "cgs-darwin-arm64";
+ const host: BuildHost = { target: "macos-arm64", asset: "darwin-arm64", windows: false };
+ const sha = (text: string) => Bun.SHA256.hash(text, "hex");
+ 
+@@ -20,7 +20,7 @@ function answer(overrides: Record<string, unknown> = {}): Record<string, unknown
+ 	return {
+ 		build: { id: "20261011-120000-abcdef0", version: "18.8.9", channel: "stable" },
+ 		file: { name: fileName, platform: "macos", arch: "arm64", kind: "binary", size: 205_765_664, sha256: sha("new") },
+-		download: "https://r2.test/omp/18.8.9/omp-darwin-arm64?X-Amz-Signature=x",
++		download: `https://r2.test/omp/18.8.9/${fileName}?X-Amz-Signature=x`,
+ 		patch: {
+ 			format: "file",
+ 			from: "20261001-120000-1234567",
+@@ -40,7 +40,7 @@ describe("build service answers", () => {
+ 		expect(parsed).toEqual({
+ 			version: "18.8.9",
+ 			file: { name: fileName, size: 205_765_664, sha256: sha("new") },
+-			download: "https://r2.test/omp/18.8.9/omp-darwin-arm64?X-Amz-Signature=x",
++			download: `https://r2.test/omp/18.8.9/${fileName}?X-Amz-Signature=x`,
+ 			patch: {
+ 				fromSha256: sha("old"),
+ 				fromVersion: "18.8.8",
+@@ -57,7 +57,8 @@ describe("build service answers", () => {
+ 		expect(() => parse(answer(file({ sha256: sha("new").toUpperCase() })))).toThrow("invalid sha256");
+ 		expect(() => parse(answer(file({ sha256: "abc" })))).toThrow("invalid sha256");
+ 		expect(() => parse(answer(file({ size: 0 })))).toThrow("invalid size");
+-		expect(() => parse(answer(file({ name: "omp-darwin-x64" })))).toThrow("omp-darwin-x64 is not omp-darwin-arm64");
++		expect(() => parse(answer(file({ name: "cgs-darwin-x64" })))).toThrow("cgs-darwin-x64 is not cgs-darwin-arm64");
++		expect(() => parse(answer(file({ name: "omp-darwin-arm64" })))).toThrow("omp-darwin-arm64 is not cgs-darwin-arm64");
+ 		expect(() => parse(answer({ download: "http://r2.test/omp" }))).toThrow("no HTTPS download");
+ 		expect(() => parse(answer({ build: { version: "latest" } }))).toThrow("no valid version");
+ 	});
+@@ -74,15 +75,15 @@ describe("build service answers", () => {
+ });
+ 
+ describe("build service targets", () => {
+-	it("maps platform, architecture, and libc to the service target and omp's release file name", () => {
++	it("maps platform, architecture, and libc to the service target and CGS release file name", () => {
+ 		const resolve = (platform: NodeJS.Platform, arch: string, musl: boolean) => {
+ 			const resolved = resolveBuildHost(platform, arch, musl);
+ 			return { target: resolved.target, fileName: OMP_BUILD.fileName(resolved, "18.8.9") };
+ 		};
+-		expect(resolve("darwin", "arm64", false)).toEqual({ target: "macos-arm64", fileName: "omp-darwin-arm64" });
+-		expect(resolve("linux", "x64", true)).toEqual({ target: "linux-musl-x86_64", fileName: "omp-linux-musl-x64" });
+-		expect(resolve("linux", "arm64", false)).toEqual({ target: "linux-arm64", fileName: "omp-linux-arm64" });
+-		expect(resolve("win32", "x64", false)).toEqual({ target: "windows-x86_64", fileName: "omp-windows-x64.exe" });
++		expect(resolve("darwin", "arm64", false)).toEqual({ target: "macos-arm64", fileName: "cgs-darwin-arm64" });
++		expect(resolve("linux", "x64", true)).toEqual({ target: "linux-musl-x86_64", fileName: "cgs-linux-musl-x64" });
++		expect(resolve("linux", "arm64", false)).toEqual({ target: "linux-arm64", fileName: "cgs-linux-arm64" });
++		expect(resolve("win32", "x64", false)).toEqual({ target: "windows-x86_64", fileName: "cgs-windows-x64.exe" });
+ 	});
+ 
+ 	it("does not mistake an installed musl loader for a glibc host", () => {
+@@ -138,7 +139,7 @@ describe("fetchBuild", () => {
+ 		expect(requests[0].url).toBe(
+ 			"https://build.test/api/products/omp/latest/macos-arm64?channel=canary&from_version=18.8.8",
+ 		);
+-		expect(requests[0].userAgent).toBe(`omp/${VERSION}`);
++		expect(requests[0].userAgent).toBe(`cgs/${VERSION}`);
+ 		expect(requests[0].signal).toBeInstanceOf(AbortSignal);
+ 		expect(build.patch?.fromVersion).toBe("18.8.8");
+ 	});
+diff --git a/packages/coding-agent/test/cli/completions.test.ts b/packages/coding-agent/test/cli/completions.test.ts
+index e855734..f1d4ab2 100644
+--- a/packages/coding-agent/test/cli/completions.test.ts
++++ b/packages/coding-agent/test/cli/completions.test.ts
+@@ -248,7 +248,7 @@ describe("live completion surface", () => {
+ 		expect(stdout).toContain("{-r,--resume}");
+ 		// Real enum option sets flow through unchanged.
+ 		expect(stdout).toContain(":value:(off minimal low medium high xhigh max auto)");
+-		expect(stdout).toContain(":value:(always-ask always-ask-cached write yolo)");
++		expect(stdout).toContain(":value:(safeguard write always-ask yolo)");
+ 		// Real subcommands present; dynamic callbacks wired.
+ 		expect(stdout).toContain("_omp_cmd_commit");
+ 		expect(stdout).toContain("'completions:");
+@@ -256,7 +256,7 @@ describe("live completion surface", () => {
+ 		// itself shells out to `omp __complete $kind`.
+ 		expect(stdout).toContain("_omp_call models");
+ 		expect(stdout).toContain("_omp_call sessions");
+-		expect(stdout).toContain("command omp __complete $kind");
++		expect(stdout).toContain("command cgs __complete $kind");
+ 		// Hidden/default commands must NOT surface as completable subcommands.
+ 		expect(stdout).not.toContain("_omp_cmd_launch");
+ 		expect(stdout).not.toContain("_omp_cmd___complete");
+diff --git a/packages/coding-agent/test/cli/update-cli.test.ts b/packages/coding-agent/test/cli/update-cli.test.ts
+index 8985a0b..18e2104 100644
+--- a/packages/coding-agent/test/cli/update-cli.test.ts
++++ b/packages/coding-agent/test/cli/update-cli.test.ts
+@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+ import * as fs from "node:fs/promises";
+ import * as os from "node:os";
+ import * as path from "node:path";
+-import { removeWithRetries, setAgentDir, setProjectDir, VERSION } from "@oh-my-pi/pi-utils";
+-import { currentBuildHost, OMP_BUILD } from "../../src/cli/build-service";
++import { removeWithRetries, setAgentDir, setProjectDir } from "@oh-my-pi/pi-utils";
++
+ import { fixedNpmRegistry } from "../../src/cli/npm-registry";
+ import { getLatestRelease, runUpdateCommand } from "../../src/cli/update-cli";
+ import { cfgUpdateChannel } from "../../src/modes/settings";
+@@ -82,7 +82,7 @@ describe("runUpdateCommand version source", () => {
+ 		await isolatePath();
+ 		process.env.PI_BUILD_URL = "https://build.test";
+ 		quiet();
+-		const requests = stubFetch(() => Response.json({ version: "999.0.0" }));
++		const requests = stubFetch(() => Response.json({ version: "999.0.0", dist: { tarball: "https://registry.test/cgs.tgz" } }));
+ 
+ 		await runUpdateCommand({ force: false, check: true });
+ 
+@@ -92,36 +92,24 @@ describe("runUpdateCommand version source", () => {
+ 	});
+ 
+ 	it.skipIf(process.platform === "win32")(
+-		"updates a standalone binary from the build service without asking npm",
++		"installs the CGS registry tarball even with a standalone executable on PATH",
+ 		async () => {
+ 			const dir = await isolatePath();
+-			const ompPath = path.join(dir, "omp");
+-			await Bun.write(ompPath, "#!/bin/sh\necho omp/1.0.0\n");
+-			await fs.chmod(ompPath, 0o755);
+-			const next = "#!/bin/sh\necho omp/999.0.0\n";
+-			const host = await currentBuildHost();
+-			const { target } = host;
+-			const fileName = OMP_BUILD.fileName(host, "999.0.0");
+-			process.env.PI_BUILD_URL = "https://build.test";
+-			const check = `https://build.test/api/products/omp/latest/${target}?channel=stable&from_version=${VERSION}`;
+-			const { logs } = quiet();
+-			const requests = stubFetch(url => {
+-				if (url === check) {
+-					return Response.json({
+-						build: { version: "999.0.0" },
+-						file: { name: fileName, size: Buffer.byteLength(next), sha256: Bun.SHA256.hash(next, "hex") },
+-						download: "https://r2.test/omp",
+-					});
+-				}
+-				if (url === "https://r2.test/omp") return new Response(next);
+-				return new Response(null, { status: 404 });
+-			});
+-
+-			await runUpdateCommand({ force: false, check: false });
+-
+-			expect(requests.map(request => request.url)).toEqual([check, "https://r2.test/omp"]);
+-			expect(await Bun.file(ompPath).text()).toBe(next);
+-			expect(logs.some(line => line.includes("Updated to 999.0.0"))).toBe(true);
++			const launcher = path.join(dir, "cgs");
++			const installer = path.join(dir, "bun");
++			await Bun.write(launcher, "#!/bin/sh\necho cgs/1.0.0\n");
++			await Bun.write(installer, `#!/bin/sh
++[ "$1 $2" = "install -g" ] || exit 1
++[ "$4" = "https://registry.test/cgs.tgz" ] || exit 2
++printf '#!/bin/sh\\necho cgs/999.0.0\\n' > "${launcher}"
++`);
++			await fs.chmod(launcher, 0o755);
++			await fs.chmod(installer, 0o755);
++			quiet();
++			const requests = stubFetch(() => Response.json({ version: "999.0.0", dist: { tarball: "https://registry.test/cgs.tgz" } }));
++			expect(await runUpdateCommand({ force: false, check: false })).toEqual({ kind: "installed", version: "999.0.0" });
++			expect(requests.map(r => new URL(r.url).pathname)).toContain("/@cicori%2fcgs/latest");
++			expect(await Bun.file(launcher).text()).toContain("cgs/999.0.0");
+ 		},
+ 	);
+ });
+diff --git a/packages/coding-agent/test/command-report-text-mode.test.ts b/packages/coding-agent/test/command-report-text-mode.test.ts
+index 32eedfb..bf3a1b8 100644
+--- a/packages/coding-agent/test/command-report-text-mode.test.ts
++++ b/packages/coding-agent/test/command-report-text-mode.test.ts
+@@ -1,4 +1,5 @@
+-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
++import * as configPaths from "@oh-my-pi/pi-coding-agent/config";
++import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+ import * as path from "node:path";
+ import { Agent } from "@oh-my-pi/pi-agent-core";
+ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+@@ -77,10 +78,36 @@ describe("text-mode command reports on a real terminal core", () => {
+ 		await term.waitFor(screen => screen.some(row => row.includes(shown)));
+ 	}
+ 
++	it.each(["escape", "ctrl+c"])("keeps /agents keyboard focus after the picker becomes a card and handles %s", async key => {
++		await mountTranscript(5);
++		await runCommand("/agents", "All agents");
++		expect(term.engine.isMainScreen).toBe(false);
++		const visible = (text: string) => term.waitFor(rows => rows.some(row => row.includes(text)), 750);
++		term.type("zz-no-agent-match");
++		await visible("zz-no-agent-match");
++		term.press("enter");
++		await visible("Create new agent");
++		term.type("draft behavior");
++		await visible("draft behavior");
++
++		term.press(key);
++		if (key === "escape") {
++			await visible("zz-no-agent-match"); // back to the picker
++			term.press("escape"); // clear the filter
++			await visible("type to filter");
++			term.press("escape"); // close the dashboard
++		}
++		await term.waitFor(() => term.engine.isMainScreen, 750);
++		expect(mode.shell.overlays.open()).toBe(false);
++		term.type("back in composer");
++		await visible("back in composer");
++	}, 4000);
++
+ 	it.each([5, 40])(
+ 		"opens `/changelog full` as a scrollable full-screen page and Esc returns to the untouched screen (%i transcript rows)",
+ 		async rows => {
+-			const last = await mountTranscript(rows);
++			using history = vi.spyOn(configPaths, "getChangelogPath").mockReturnValue(new URL("../CHANGELOG.md", import.meta.url).pathname);
++		const last = await mountTranscript(rows);
+ 			const before = rowOf(term.screen(), last);
+ 			await runCommand("/changelog full", "Full Changelog");
+ 			expect(term.screen().some(row => row.includes("PgUp/PgDn scroll"))).toBe(true);
+diff --git a/packages/coding-agent/test/debug/raw-sse-report-bundle.test.ts b/packages/coding-agent/test/debug/raw-sse-report-bundle.test.ts
+index 1ce899b..baceb67 100644
+--- a/packages/coding-agent/test/debug/raw-sse-report-bundle.test.ts
++++ b/packages/coding-agent/test/debug/raw-sse-report-bundle.test.ts
+@@ -48,7 +48,7 @@ describe("raw SSE report bundle", () => {
+ 	it("includes captured raw SSE text and dropped-record disclosure", async () => {
+ 		cleanupRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-raw-sse-report-"));
+ 		const xdgStateHome = path.join(cleanupRoot, "state");
+-		await fs.mkdir(path.join(xdgStateHome, "omp"), { recursive: true });
++		await fs.mkdir(path.join(xdgStateHome, "cgs"), { recursive: true });
+ 		process.env.XDG_STATE_HOME = xdgStateHome;
+ 		setAgentDir(fallbackAgentDir);
+ 
+diff --git a/packages/coding-agent/test/debug/report-bundle-logs.test.ts b/packages/coding-agent/test/debug/report-bundle-logs.test.ts
+index 8f2f92d..d651b12 100644
+--- a/packages/coding-agent/test/debug/report-bundle-logs.test.ts
++++ b/packages/coding-agent/test/debug/report-bundle-logs.test.ts
+@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
+ import * as fs from "node:fs/promises";
+ import * as os from "node:os";
+ import * as path from "node:path";
+-import { createReportBundle } from "@oh-my-pi/pi-coding-agent/debug/report-bundle";
++import { createDebugLogSource, createReportBundle } from "@oh-my-pi/pi-coding-agent/debug/report-bundle";
+ import { getConfigRootDir, getLogsDir, localDay, logger, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+ 
+ const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+@@ -26,7 +26,7 @@ function restoreEnv(name: string, value: string | undefined): void {
+ async function isolateLogsRoot(root: string): Promise<void> {
+ 	if (process.platform === "linux" || process.platform === "darwin") {
+ 		const xdgStateHome = path.join(root, "state");
+-		await fs.mkdir(path.join(xdgStateHome, "omp"), { recursive: true });
++		await fs.mkdir(path.join(xdgStateHome, "cgs"), { recursive: true });
+ 		process.env.XDG_STATE_HOME = xdgStateHome;
+ 	} else {
+ 		process.env.HOME = root;
+@@ -65,7 +65,7 @@ describe("report bundle logs", () => {
+ 		const today = localDay(new Date());
+ 		const crashedName = `omp.${today}.4242.log`;
+ 		const rotatedName = `${crashedName}.1`;
+-		const currentName = `omp.${today}.${process.pid}.log`;
++		const currentName = `cgs.${today}.${process.pid}.log`;
+ 		await Bun.write(path.join(logsDir, crashedName), '{"pid":4242,"message":"fatal in crashed pid"}\n');
+ 		await fs.utimes(path.join(logsDir, crashedName), 1, 1);
+ 		await Bun.write(path.join(logsDir, rotatedName), '{"pid":4242,"message":"earlier rotated crash output"}\n');
+@@ -96,6 +96,12 @@ describe("report bundle logs", () => {
+ 		expect(logsText).toContain("later invocation");
+ 		expect(logsText.indexOf(crashedName)).toBeLessThan(logsText.indexOf(currentName));
+ 		if (staleUtcName) expect(logsText).not.toContain(staleUtcName);
++
++		const viewer = await createDebugLogSource();
++		expect(await viewer.getInitialText()).toContain("later invocation");
++		const older = await viewer.loadOlderLogs(3);
++		expect(older).toContain("fatal in crashed pid");
++		expect(older).toContain("earlier rotated crash output");
+ 	});
+ 
+ 	it("includes this process's records still buffered by the batching file transport", async () => {
+@@ -113,7 +119,7 @@ describe("report bundle logs", () => {
+ 		const archive = new Bun.Archive(await Bun.file(result.path).bytes());
+ 		const logsText = (await (await archive.files()).get("logs.txt")?.text()) ?? "";
+ 		await fs.rm(result.path, { force: true });
+-		expect(logsText).toContain(`omp.${localDay(new Date())}.${process.pid}.log`);
++		expect(logsText).toContain(`cgs.${localDay(new Date())}.${process.pid}.log`);
+ 		expect(logsText).toContain(marker);
+ 	});
+ 
+diff --git a/packages/coding-agent/test/debug/report-bundle-sessions.test.ts b/packages/coding-agent/test/debug/report-bundle-sessions.test.ts
+index 0f50eb0..a6978a8 100644
+--- a/packages/coding-agent/test/debug/report-bundle-sessions.test.ts
++++ b/packages/coding-agent/test/debug/report-bundle-sessions.test.ts
+@@ -39,7 +39,7 @@ async function archiveMembers(archivePath: string): Promise<string[]> {
+ async function setupReportDirectory(): Promise<string> {
+ 	cleanupRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-report-"));
+ 	const xdgStateHome = path.join(cleanupRoot, "state");
+-	await fs.mkdir(path.join(xdgStateHome, "omp"), { recursive: true });
++	await fs.mkdir(path.join(xdgStateHome, "cgs"), { recursive: true });
+ 	process.env.XDG_STATE_HOME = xdgStateHome;
+ 	setAgentDir(fallbackAgentDir);
+ 	return cleanupRoot;
+diff --git a/packages/coding-agent/test/discovery/claude-plugins-mcp-timeout.test.ts b/packages/coding-agent/test/discovery/claude-plugins-mcp-timeout.test.ts
+index 9578639..40566e6 100644
+--- a/packages/coding-agent/test/discovery/claude-plugins-mcp-timeout.test.ts
++++ b/packages/coding-agent/test/discovery/claude-plugins-mcp-timeout.test.ts
+@@ -32,7 +32,7 @@ describe("Claude plugin MCP timeout compatibility", () => {
+ 		process.env.HOME = tempDir;
+ 		vi.spyOn(os, "homedir").mockReturnValue(tempDir);
+ 		// Point the agent dir at a temp dir so user-scope discovery (native MCP
+-		// config, skills, etc.) cannot read the real ~/.omp/agent profile.
++		// config, skills, etc.) cannot read the real ~/.cgs/agent profile.
+ 		setAgentDir(testAgentDir);
+ 		enableProvider("claude-plugins");
+ 	});
+@@ -65,8 +65,8 @@ describe("Claude plugin MCP timeout compatibility", () => {
+ 	 */
+ 	async function installPluginWithTimeout(timeout: unknown): Promise<void> {
+ 		const pluginPath = path.join(tempDir, "plugins", "sap-fiori-mcp-server");
+-		const registryPath = path.join(tempDir, ".omp", "plugins", "installed_plugins.json");
+-		await fs.mkdir(path.join(tempDir, ".omp", "plugins"), { recursive: true });
++		const registryPath = path.join(tempDir, ".cgs", "plugins", "installed_plugins.json");
++		await fs.mkdir(path.join(tempDir, ".cgs", "plugins"), { recursive: true });
+ 		await fs.mkdir(pluginPath, { recursive: true });
+ 		await fs.writeFile(
+ 			path.join(pluginPath, ".mcp.json"),
+diff --git a/packages/coding-agent/test/discovery/claude-plugins.test.ts b/packages/coding-agent/test/discovery/claude-plugins.test.ts
+index b4bcb5c..188a365 100644
+--- a/packages/coding-agent/test/discovery/claude-plugins.test.ts
++++ b/packages/coding-agent/test/discovery/claude-plugins.test.ts
+@@ -70,7 +70,7 @@ describe("listClaudePluginRoots", () => {
+ 		process.env.HOME = tempDir;
+ 		vi.spyOn(os, "homedir").mockReturnValue(tempDir);
+ 		// Point the agent dir at a temp dir so user-scope discovery (native MCP
+-		// config, skills, etc.) cannot read the real ~/.omp/agent profile.
++		// config, skills, etc.) cannot read the real ~/.cgs/agent profile.
+ 		setAgentDir(testAgentDir);
+ 		enableProvider("claude-plugins");
+ 		disableUserSource("claude-plugins");
+@@ -503,7 +503,7 @@ describe("listClaudePluginRoots", () => {
+ 			[firstHome, "first@market"],
+ 			[secondHome, "second@market"],
+ 		] as const) {
+-			const pluginsDir = path.join(home, ".omp", "plugins");
++			const pluginsDir = path.join(home, ".cgs", "plugins");
+ 			await fs.mkdir(pluginsDir, { recursive: true });
+ 			await fs.writeFile(
+ 				path.join(pluginsDir, "installed_plugins.json"),
+@@ -539,7 +539,7 @@ describe("listClaudePluginRoots", () => {
+ 		const marketRoot = path.join(tempDir, ".claude", "plugins", "cache", "test-market");
+ 		const pluginARoot = path.join(marketRoot, "plugin-a", "1.0.0");
+ 		const pluginBRoot = path.join(marketRoot, "plugin-b", "1.0.0");
+-		const ompRegistryPath = path.join(tempDir, ".omp", "plugins", "installed_plugins.json");
++		const ompRegistryPath = path.join(tempDir, ".cgs", "plugins", "installed_plugins.json");
+ 
+ 		await Promise.all([
+ 			fs.mkdir(path.join(pluginARoot, "skills", "shared-skill"), { recursive: true }),
+@@ -581,7 +581,7 @@ describe("listClaudePluginRoots", () => {
+ 	test("loads OMP user skills without opting into foreign Claude skills", async () => {
+ 		const ompPluginPath = path.join(tempDir, "plugins", "omp-owned");
+ 		const claudePluginPath = path.join(tempDir, "plugins", "claude-owned");
+-		const ompRegistryPath = path.join(tempDir, ".omp", "plugins", "installed_plugins.json");
++		const ompRegistryPath = path.join(tempDir, ".cgs", "plugins", "installed_plugins.json");
+ 		const claudeRegistryPath = path.join(tempDir, ".claude", "plugins", "installed_plugins.json");
+ 		await Promise.all([
+ 			fs.mkdir(path.join(ompPluginPath, "skills", "omp-demo"), { recursive: true }),
+@@ -631,7 +631,7 @@ describe("listClaudePluginRoots", () => {
+ 		// rides SourceMeta, so the foreign gate applies only to claude-origin roots.
+ 		const ompPluginPath = path.join(tempDir, "plugins", "omp-owned");
+ 		const claudePluginPath = path.join(tempDir, "plugins", "claude-owned");
+-		const ompRegistryPath = path.join(tempDir, ".omp", "plugins", "installed_plugins.json");
++		const ompRegistryPath = path.join(tempDir, ".cgs", "plugins", "installed_plugins.json");
+ 		const claudeRegistryPath = path.join(tempDir, ".claude", "plugins", "installed_plugins.json");
+ 		await Promise.all([
+ 			fs.mkdir(path.join(ompPluginPath, "skills", "omp-demo"), { recursive: true }),
+@@ -678,7 +678,7 @@ describe("listClaudePluginRoots", () => {
+ 	});
+ 
+ 	test("dashboard marks omp-origin plugin capabilities active without enabling the Claude source (#12776)", async () => {
+-		// Regression (#12776): the loader exempts ~/.omp/plugins marketplace roots
++		// Regression (#12776): the loader exempts ~/.cgs/plugins marketplace roots
+ 		// (origin !== "claude") from the foreign user opt-in gate, but the
+ 		// /extensions dashboard's resolveState re-dropped them as "user-opt-in".
+ 		// The omp-origin skill AND rule must render active; the claude-origin skill
+@@ -686,7 +686,7 @@ describe("listClaudePluginRoots", () => {
+ 		// non-skill _source built by loadFilesFromDir, not just skills.
+ 		const ompPluginPath = path.join(tempDir, "plugins", "omp-owned");
+ 		const claudePluginPath = path.join(tempDir, "plugins", "claude-owned");
+-		const ompRegistryPath = path.join(tempDir, ".omp", "plugins", "installed_plugins.json");
++		const ompRegistryPath = path.join(tempDir, ".cgs", "plugins", "installed_plugins.json");
+ 		const claudeRegistryPath = path.join(tempDir, ".claude", "plugins", "installed_plugins.json");
+ 		await Promise.all([
+ 			fs.mkdir(path.join(ompPluginPath, "skills", "omp-demo"), { recursive: true }),
+@@ -740,7 +740,7 @@ describe("listClaudePluginRoots", () => {
+ 	for (const catalogDir of [".claude-plugin", ".omp-plugin"]) {
+ 		test(`marketplace-root ${catalogDir} entry limits shared skills to declared paths`, async () => {
+ 			const pluginPath = path.join(tempDir, "plugins", "anthropic-skills");
+-			const registryPath = path.join(tempDir, ".omp", "plugins", "installed_plugins.json");
++			const registryPath = path.join(tempDir, ".cgs", "plugins", "installed_plugins.json");
+ 			await Promise.all([
+ 				fs.mkdir(path.join(pluginPath, "skills", "xlsx"), { recursive: true }),
+ 				fs.mkdir(path.join(pluginPath, "skills", "skill-creator"), { recursive: true }),
+@@ -829,7 +829,7 @@ describe("listClaudePluginRoots", () => {
+ 		// same so plugins can reference bundled scripts relative to the plugin
+ 		// install path (the variables are not exported to the bash tool).
+ 		const pluginPath = path.join(tempDir, "plugins", "var-plugin");
+-		const pluginsDir = path.join(tempDir, ".omp", "plugins");
++		const pluginsDir = path.join(tempDir, ".cgs", "plugins");
+ 		const registry = {
+ 			version: 2,
+ 			plugins: {
+diff --git a/packages/coding-agent/test/flag-tables.test.ts b/packages/coding-agent/test/flag-tables.test.ts
+index 3dade1e..4e1d5fe 100644
+--- a/packages/coding-agent/test/flag-tables.test.ts
++++ b/packages/coding-agent/test/flag-tables.test.ts
+@@ -161,14 +161,16 @@ describe("--tools discovered-registry validation", () => {
+ 
+ describe("enum flag validation", () => {
+ 	it("records an unknown --approval-mode and reports it instead of silently keeping the default", () => {
+-		expect(parseArgs(["--approval-mode", "yolo"]).approvalMode).toBe("yolo");
++		const modes = ["safeguard", "write", "always-ask", "yolo"];
++		for (const mode of modes) expect(parseArgs(["--approval-mode", mode]).approvalMode).toBe(mode);
+ 		const parsed = parseArgs(["--approval-mode", "sometimes"]);
+ 		expect(parsed.approvalMode).toBeUndefined();
+ 		let stderr = "";
+ 		expect(reportInvalidFlagValues(parsed, text => (stderr += text))).toBe(true);
+-		expect(stderr).toContain(
+-			'Invalid --approval-mode value: "sometimes". Expected one of: always-ask, always-ask-cached, write, yolo.',
+-		);
++		expect(stderr).toContain("--approval-mode");
++		expect(stderr).toContain("sometimes");
++		for (const mode of modes) expect(stderr).toContain(mode);
++		expect(stderr).not.toContain("always-ask-cached");
+ 	});
+ 
+ 	it("records an unknown --mode instead of falling back to text", () => {
+diff --git a/packages/coding-agent/test/issue-14518-malformed-plugin-overrides.test.ts b/packages/coding-agent/test/issue-14518-malformed-plugin-overrides.test.ts
+index 92501c1..b10b6d4 100644
+--- a/packages/coding-agent/test/issue-14518-malformed-plugin-overrides.test.ts
++++ b/packages/coding-agent/test/issue-14518-malformed-plugin-overrides.test.ts
+@@ -33,7 +33,7 @@ async function plantRoot(prefix: string): Promise<{ home: string; cwd: string; p
+ 	tempRoots.push(root);
+ 	const home = path.join(root, "home");
+ 	const cwd = path.join(root, "project");
+-	const pluginsDir = path.join(home, ".omp", "plugins");
++	const pluginsDir = path.join(home, ".cgs", "plugins");
+ 	await fs.mkdir(cwd, { recursive: true });
+ 
+ 	const declaredDir = path.join(pluginsDir, "node_modules", "declared-plugin");
+diff --git a/packages/coding-agent/test/issue-4197-plugin-resolution-cache.test.ts b/packages/coding-agent/test/issue-4197-plugin-resolution-cache.test.ts
+index bddefae..10d4b06 100644
+--- a/packages/coding-agent/test/issue-4197-plugin-resolution-cache.test.ts
++++ b/packages/coding-agent/test/issue-4197-plugin-resolution-cache.test.ts
+@@ -30,7 +30,7 @@ test("getEnabledPlugins caches repeated discovery for the same cwd and home unti
+ 	tempRoots.push(root);
+ 	const home = path.join(root, "home");
+ 	const cwd = path.join(root, "project");
+-	const pluginsDir = path.join(home, ".omp", "plugins");
++	const pluginsDir = path.join(home, ".cgs", "plugins");
+ 	const pluginPackageJson = path.join(pluginsDir, "node_modules", "omp-cache-repro", "package.json");
+ 	await fs.mkdir(path.dirname(pluginPackageJson), { recursive: true });
+ 	await fs.mkdir(cwd, { recursive: true });
+diff --git a/packages/coding-agent/test/plugin-stale-lockfile-entry.test.ts b/packages/coding-agent/test/plugin-stale-lockfile-entry.test.ts
+index 9954744..7b31909 100644
+--- a/packages/coding-agent/test/plugin-stale-lockfile-entry.test.ts
++++ b/packages/coding-agent/test/plugin-stale-lockfile-entry.test.ts
+@@ -20,18 +20,18 @@ async function writeJson(filePath: string, value: unknown): Promise<void> {
+ }
+ 
+ // Regression: a package removed from the plugins package.json outside
+-// `omp plugin remove` leaves its lockfile entry and (because bun install
++// `cgs plugin remove` leaves its lockfile entry and (because bun install
+ // never prunes undeclared directories) its node_modules tree behind. The
+ // loader must not load that orphan — doing so double-loads its extensions
+ // (every envoy message was delivered twice). Lockfile-only entries are
+-// legitimate only as symlinks (`omp plugin link`, marketplace runtime
++// legitimate only as symlinks (`cgs plugin link`, marketplace runtime
+ // registration), which must keep loading.
+ test("stale lockfile-only directory plugin is skipped while declared and linked plugins load", async () => {
+ 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-plugin-stale-"));
+ 	tempRoots.push(root);
+ 	const home = path.join(root, "home");
+ 	const cwd = path.join(root, "project");
+-	const pluginsDir = path.join(home, ".omp", "plugins");
++	const pluginsDir = path.join(home, ".cgs", "plugins");
+ 	const nodeModules = path.join(pluginsDir, "node_modules");
+ 	await fs.mkdir(cwd, { recursive: true });
+ 
+@@ -53,7 +53,7 @@ test("stale lockfile-only directory plugin is skipped while declared and linked
+ 		omp: { extensions: ["ext.ts"] },
+ 	});
+ 
+-	// Lockfile-only entry backed by a symlink (omp plugin link): loads.
++	// Lockfile-only entry backed by a symlink (cgs plugin link): loads.
+ 	const linkedSource = path.join(root, "linked-plugin-src");
+ 	await fs.mkdir(linkedSource, { recursive: true });
+ 	await writeJson(path.join(linkedSource, "package.json"), {
+diff --git a/packages/coding-agent/test/plugin-unreadable-root.test.ts b/packages/coding-agent/test/plugin-unreadable-root.test.ts
+index 468492d..f46b7a2 100644
+--- a/packages/coding-agent/test/plugin-unreadable-root.test.ts
++++ b/packages/coding-agent/test/plugin-unreadable-root.test.ts
+@@ -30,7 +30,7 @@ async function plantRoot(prefix: string): Promise<{ home: string; cwd: string; m
+ 	tempRoots.push(root);
+ 	const home = path.join(root, "home");
+ 	const cwd = path.join(root, "project");
+-	const pluginsDir = path.join(home, ".omp", "plugins");
++	const pluginsDir = path.join(home, ".cgs", "plugins");
+ 	await fs.mkdir(cwd, { recursive: true });
+ 
+ 	const declaredDir = path.join(pluginsDir, "node_modules", "declared-plugin");
+diff --git a/packages/coding-agent/test/plugin-verb-launch-leak.test.ts b/packages/coding-agent/test/plugin-verb-launch-leak.test.ts
+index 8482d94..7d761d6 100644
+--- a/packages/coding-agent/test/plugin-verb-launch-leak.test.ts
++++ b/packages/coding-agent/test/plugin-verb-launch-leak.test.ts
+@@ -5,14 +5,14 @@
+  * `resolveCliArgv(["list"])` rewrote the bare verb to `["launch", "list"]`, so
+  * `omp list` silently started an interactive agent session with "list" as the
+  * initial LLM prompt instead of managing plugins (the real command is
+- * `omp plugin list`). #4845 extended the same footgun to the multi-word
++ * `cgs plugin list`). #4845 extended the same footgun to the multi-word
+  * documented grammar: `omp marketplace add xyz` leaked the whole argv to the
+  * model as a prompt.
+  *
+  * These tests pin the chosen bugfix: a documented plugin/marketplace verb that
+  * is bare, or that follows the documented grammar (a marketplace sub-action or a
+  * `name@marketplace` plugin id), yields a helpful hint pointing at the real
+- * `omp plugin <action>` command rather than leaking to the model — while
++ * `cgs plugin <action>` command rather than leaking to the model — while
+  * genuine prose prompts that merely begin with one of these words still fall
+  * through to `launch`.
+  *
+@@ -23,22 +23,22 @@ import { describe, expect, test } from "bun:test";
+ import { isSubcommand, resolveCliArgv } from "../src/cli-commands";
+ 
+ describe("documented-but-unregistered plugin verbs do not leak to launch (#2935)", () => {
+-	test("bare `omp list` hints at `omp plugin list` instead of launching with 'list' as the prompt", () => {
++	test("bare `omp list` hints at `cgs plugin list` instead of launching with 'list' as the prompt", () => {
+ 		const result = resolveCliArgv(["list"]);
+ 		// Must NOT be the old silent-launch behavior.
+ 		expect(result).not.toEqual({ argv: ["launch", "list"] });
+ 		expect(result).not.toHaveProperty("argv");
+ 		// Must point at the real command.
+ 		expect(result).toHaveProperty("error");
+-		expect("error" in result && result.error).toContain("omp plugin list");
++		expect("error" in result && result.error).toContain("cgs plugin list");
+ 	});
+ 
+-	test("bare `omp remove` hints at `omp plugin uninstall` instead of launching with 'remove' as the prompt", () => {
++	test("bare `omp remove` hints at `cgs plugin uninstall` instead of launching with 'remove' as the prompt", () => {
+ 		const result = resolveCliArgv(["remove"]);
+ 		expect(result).not.toEqual({ argv: ["launch", "remove"] });
+ 		expect(result).not.toHaveProperty("argv");
+ 		expect(result).toHaveProperty("error");
+-		expect("error" in result && result.error).toContain("omp plugin uninstall");
++		expect("error" in result && result.error).toContain("cgs plugin uninstall");
+ 	});
+ 
+ 	test("genuine multi-word prompts beginning with these verbs still route to launch", () => {
+@@ -51,22 +51,22 @@ describe("documented-but-unregistered plugin verbs do not leak to launch (#2935)
+ 		});
+ 	});
+ 
+-	test("multi-word `omp marketplace add xyz` hints at `omp plugin marketplace` instead of leaking to the prompt (#4845)", () => {
++	test("multi-word `omp marketplace add xyz` hints at `cgs plugin marketplace` instead of leaking to the prompt (#4845)", () => {
+ 		const result = resolveCliArgv(["marketplace", "add", "xyz"]);
+ 		expect(result).not.toEqual({ argv: ["launch", "marketplace", "add", "xyz"] });
+ 		expect(result).not.toHaveProperty("argv");
+ 		expect(result).toHaveProperty("error");
+-		expect("error" in result && result.error).toContain("omp plugin marketplace");
++		expect("error" in result && result.error).toContain("cgs plugin marketplace");
+ 	});
+ 
+-	test("bare marketplace-family verbs hint at their `omp plugin` command (#4845)", () => {
++	test("bare marketplace-family verbs hint at their `cgs plugin` command (#4845)", () => {
+ 		for (const [verb, hint] of [
+-			["marketplace", "omp plugin marketplace"],
+-			["discover", "omp plugin discover"],
+-			["upgrade", "omp plugin upgrade"],
+-			["uninstall", "omp plugin uninstall"],
+-			["enable", "omp plugin enable"],
+-			["disable", "omp plugin disable"],
++			["marketplace", "cgs plugin marketplace"],
++			["discover", "cgs plugin discover"],
++			["upgrade", "cgs plugin upgrade"],
++			["uninstall", "cgs plugin uninstall"],
++			["enable", "cgs plugin enable"],
++			["disable", "cgs plugin disable"],
+ 		] as const) {
+ 			const result = resolveCliArgv([verb]);
+ 			expect(result).not.toHaveProperty("argv");
+@@ -101,17 +101,17 @@ describe("documented-but-unregistered plugin verbs do not leak to launch (#2935)
+ 	});
+ });
+ 
+-describe("`omp plugins` is a registered alias of `omp plugin`", () => {
++describe("`cgs plugins` is a registered alias of `cgs plugin`", () => {
+ 	// The TUI builtin is `/plugins` while the CLI command is `plugin`. Dispatch
+ 	// resolves `CommandEntry.aliases`, not the command class's `static aliases`,
+-	// so dropping the registry entry would make `omp plugins list` stop reaching
++	// so dropping the registry entry would make `cgs plugins list` stop reaching
+ 	// the plugin command again.
+-	test("`omp plugins list` routes to the plugin command instead of launch", () => {
++	test("`cgs plugins list` routes to the plugin command instead of launch", () => {
+ 		expect(isSubcommand("plugins")).toBe(true);
+ 		expect(resolveCliArgv(["plugins", "list"])).toEqual({ argv: ["plugins", "list"] });
+ 	});
+ 
+-	test("bare `omp plugins` routes to the plugin command, which defaults to list", () => {
++	test("bare `cgs plugins` routes to the plugin command, which defaults to list", () => {
+ 		expect(resolveCliArgv(["plugins"])).toEqual({ argv: ["plugins"] });
+ 	});
+ });
+diff --git a/packages/coding-agent/test/skill-url-plugin-upgrade.test.ts b/packages/coding-agent/test/skill-url-plugin-upgrade.test.ts
+index 7631145..ec30901 100644
+--- a/packages/coding-agent/test/skill-url-plugin-upgrade.test.ts
++++ b/packages/coding-agent/test/skill-url-plugin-upgrade.test.ts
+@@ -28,7 +28,7 @@ import { cleanupTempHome } from "./helpers/temp-home-cleanup";
+ const SKILL = "upgrade-skill";
+ 
+ /**
+- * `omp plugin upgrade` installs a marketplace plugin's new version in a new
++ * `cgs plugin upgrade` installs a marketplace plugin's new version in a new
+  * cache directory (`<marketplace>___<plugin>___<version>`), points the
+  * registry at it and deletes the old version's directory. A session that
+  * discovered its skills before the upgrade must keep reading them.
+@@ -65,7 +65,7 @@ describe("a plugin upgrade that replaces the plugin's version directory under a
+ 		process.env.HOME = tempHomeDir;
+ 		// Discovery reads `os.homedir()` and the agent dir; left alone they scan the real user's plugins and skills.
+ 		vi.spyOn(os, "homedir").mockReturnValue(tempHomeDir);
+-		setAgentDir(path.join(tempHomeDir, ".omp", "agent"));
++		setAgentDir(path.join(tempHomeDir, ".cgs", "agent"));
+ 		installPluginVersion("1.0.0");
+ 	});
+ 
+@@ -82,11 +82,11 @@ describe("a plugin upgrade that replaces the plugin's version directory under a
+ 	});
+ 
+ 	function pluginDir(version: string): string {
+-		return path.join(tempHomeDir, ".omp", "plugins", "cache", "plugins", `market___upgrade-plugin___${version}`);
++		return path.join(tempHomeDir, ".cgs", "plugins", "cache", "plugins", `market___upgrade-plugin___${version}`);
+ 	}
+ 
+ 	function userRegistryPath(): string {
+-		return path.join(tempHomeDir, ".omp", "plugins", "installed_plugins.json");
++		return path.join(tempHomeDir, ".cgs", "plugins", "installed_plugins.json");
+ 	}
+ 
+ 	/** The project-scope registry of a session whose cwd is `tempDir`. */
+@@ -116,7 +116,7 @@ describe("a plugin upgrade that replaces the plugin's version directory under a
+ 	}
+ 
+ 	/**
+-	 * What `omp plugin upgrade` leaves on disk: the new version installed and registered, and the old
++	 * What `cgs plugin upgrade` leaves on disk: the new version installed and registered, and the old
+ 	 * one deleted when `previous` is given. Without it the old directory stays, as when another scope
+ 	 * still uses it or the installer keeps superseded versions for running sessions.
+ 	 */
+@@ -137,13 +137,13 @@ describe("a plugin upgrade that replaces the plugin's version directory under a
+ 	}
+ 
+ 	function otherPluginDir(): string {
+-		return path.join(tempHomeDir, ".omp", "plugins", "cache", "plugins", "market___other-plugin___1.0.0");
++		return path.join(tempHomeDir, ".cgs", "plugins", "cache", "plugins", "market___other-plugin___1.0.0");
+ 	}
+ 
+ 	/**
+ 	 * Registers the plugin at `version` and another plugin with a different skill also named
+ 	 * {@link SKILL}. The plugin registered first keeps the bare name and the other one's skill is
+-	 * namespaced. `upgradedLast` is the order `omp plugin upgrade` leaves: it rewrites the upgraded
++	 * namespaced. `upgradedLast` is the order `cgs plugin upgrade` leaves: it rewrites the upgraded
+ 	 * plugin's entry, which moves it after the other plugin.
+ 	 */
+ 	function writeRegistryWithCollidingPlugin(version: string, upgradedLast = false): void {
+@@ -182,7 +182,7 @@ describe("a plugin upgrade that replaces the plugin's version directory under a
+ 		return dir;
+ 	}
+ 
+-	/** What `omp plugin uninstall` leaves on disk: the plugin unregistered and its directory deleted. */
++	/** What `cgs plugin uninstall` leaves on disk: the plugin unregistered and its directory deleted. */
+ 	function uninstallPlugin(version: string): void {
+ 		fs.writeFileSync(userRegistryPath(), JSON.stringify({ version: 2, plugins: {} }));
+ 		removeSyncWithRetries(pluginDir(version));
+diff --git a/packages/coding-agent/test/update-cli.test.ts b/packages/coding-agent/test/update-cli.test.ts
+index 62cd2dc..40311ac 100644
+--- a/packages/coding-agent/test/update-cli.test.ts
++++ b/packages/coding-agent/test/update-cli.test.ts
+@@ -85,18 +85,6 @@ function withPlatform<T>(platform: NodeJS.Platform, fn: () => T): T {
+ 	}
+ }
+ 
+-/** Async {@link withPlatform}: keeps the override until the returned promise settles. */
+-async function withPlatformAsync<T>(platform: NodeJS.Platform, fn: () => Promise<T>): Promise<T> {
+-	const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
+-	if (!platformDescriptor) throw new Error("process.platform descriptor missing");
+-	Object.defineProperty(process, "platform", { ...platformDescriptor, value: platform });
+-	try {
+-		return await fn();
+-	} finally {
+-		Object.defineProperty(process, "platform", platformDescriptor);
+-	}
+-}
+-
+ /** A checked build service answer offering `content` as `version`, without a patch unless overridden. */
+ function buildAnswer(version: string, content: string | Uint8Array, overrides: Partial<BuildAnswer> = {}): BuildAnswer {
+ 	return {
+@@ -184,8 +172,8 @@ describe("parseReportedVersion", () => {
+ 		// Regression: dropping `-canary.1` made a correctly installed canary
+ 		// build look like a stale `X.Y.Z` launcher, triggering a needless
+ 		// binary repair.
+-		expect(parseReportedVersion("omp/18.0.6-canary.1")).toBe("18.0.6-canary.1");
+-		expect(parseReportedVersion("omp/18.0.5")).toBe("18.0.5");
++		expect(parseReportedVersion("cgs/18.0.6-canary.1")).toBe("18.0.6-canary.1");
++		expect(parseReportedVersion("cgs/18.0.5")).toBe("18.0.5");
+ 		expect(parseReportedVersion("not a version")).toBeUndefined();
+ 	});
+ 
+@@ -870,26 +858,9 @@ describe("migrateRenamedInstall transaction", () => {
+ 		vi.spyOn(console, "log").mockImplementation(() => {});
+ 		const { steps, calls } = scriptedSteps({ install: [0, 0], verify: [false, false] });
+ 
+-		await withPlatformAsync("linux", async () => {
+-			await expect(migrateRenamedInstall(release, steps)).rejects.toThrow("curl -fsSL https://omp.sh/install");
+-		});
++		await expect(migrateRenamedInstall(release, steps)).rejects.toThrow("bun install -g @cicori/cgs");
+ 		expect(calls).toEqual(["install", "removeOld", "verify", "install", "verify"]);
+ 	});
+-
+-	it("uses the platform-aware PowerShell reinstall hint on Windows", async () => {
+-		vi.spyOn(console, "log").mockImplementation(() => {});
+-		const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
+-		if (!platformDescriptor) throw new Error("process.platform descriptor missing");
+-		Object.defineProperty(process, "platform", { ...platformDescriptor, value: "win32" });
+-		try {
+-			const { steps } = scriptedSteps({ install: [0, 0], verify: [false, false] });
+-			const promise = migrateRenamedInstall(release, steps);
+-			await expect(promise).rejects.toThrow("irm https://omp.sh/install.ps1");
+-			await expect(promise).rejects.not.toThrow("| sh");
+-		} finally {
+-			Object.defineProperty(process, "platform", platformDescriptor);
+-		}
+-	});
+ });
+ 
+ describe("update-cli bun install command", () => {
+@@ -1075,8 +1046,8 @@ describe("update-cli release binary integrity", () => {
+ 	it("rejects an altered whole-file download and leaves the installed binary in place", async () => {
+ 		const dir = await makeTempDir();
+ 		const targetPath = path.join(dir, binaryName);
+-		const installed = "#!/bin/sh\necho omp/17.0.8\n";
+-		const altered = "#!/bin/sh\necho omp/17.1.2\n";
++		const installed = "#!/bin/sh\necho cgs/17.0.8\n";
++		const altered = "#!/bin/sh\necho cgs/17.1.2\n";
+ 		await Bun.write(targetPath, installed);
+ 		await fs.chmod(targetPath, 0o755);
+ 		vi.spyOn(console, "log").mockImplementation(() => {});
+@@ -1209,7 +1180,7 @@ describe("update-cli binary replacement", () => {
+ 				expectedVersion: "15.1.8",
+ 				verifyInstalledVersion: async () => ({ ok: false, path: targetPath }),
+ 			}),
+-		).rejects.toThrow("restored previous omp binary");
++		).rejects.toThrow("restored previous cgs binary");
+ 
+ 		expect(await Bun.file(targetPath).text()).toBe("old binary");
+ 		expect(await Bun.file(tempPath).exists()).toBe(false);
+@@ -1459,9 +1430,9 @@ describe("update-cli script-shim takeover", () => {
+ 	}
+ 
+ 	const shims: Record<string, string> = {
+-		omp: "#!/bin/sh\nnode omp.js\n",
+-		"omp.cmd": "@node omp.js %*\n",
+-		"omp.ps1": "node omp.js @args\n",
++		cgs: "#!/bin/sh\nnode cgs.js\n",
++		"cgs.cmd": "@node cgs.js %*\n",
++		"cgs.ps1": "node cgs.js @args\n",
+ 	};
+ 
+ 	async function writeShims(dir: string): Promise<void> {
+@@ -1472,7 +1443,7 @@ describe("update-cli script-shim takeover", () => {
+ 
+ 	/**
+ 	 * The fake release binaries are `#!/bin/sh` scripts, which Windows cannot
+-	 * launch as `omp.exe`. There, "run" the explicit path the takeover verifies
++	 * launch as `cgs.exe`. There, "run" the explicit path the takeover verifies
+ 	 * by reading the version the script echoes; POSIX hosts execute it for real.
+ 	 */
+ 	const verifyBinary =
+@@ -1484,19 +1455,19 @@ describe("update-cli script-shim takeover", () => {
+ 				}
+ 			: undefined;
+ 
+-	it("installs omp.exe beside the shims and retires them", async () => {
++	it("installs cgs.exe beside the shims and retires them", async () => {
+ 		const dir = await makeTempDir();
+ 		await writeShims(dir);
+ 		// Real executable, no injected verifier: the takeover must verify the
+ 		// exe by explicit path — $which cached the shim path before it was
+ 		// renamed away, so a PATH re-resolution would fail here.
+-		const exe = `#!/bin/sh\necho omp/${version}\n`;
++		const exe = `#!/bin/sh\necho cgs/${version}\n`;
+ 
+ 		const { build, fetchImpl } = offer(exe);
+ 
+-		await updateViaShimTakeover(path.join(dir, "omp.cmd"), build, { fetchImpl, verifyBinary });
++		await updateViaShimTakeover(path.join(dir, "cgs.cmd"), build, { fetchImpl, verifyBinary });
+ 
+-		expect(await Bun.file(path.join(dir, "omp.exe")).text()).toBe(exe);
++		expect(await Bun.file(path.join(dir, "cgs.exe")).text()).toBe(exe);
+ 		for (const name in shims) {
+ 			expect(await Bun.file(path.join(dir, name)).exists()).toBe(false);
+ 		}
+@@ -1506,15 +1477,15 @@ describe("update-cli script-shim takeover", () => {
+ 
+ 	it("drops bun's launcher metadata when the standalone binary takes the .exe over", async () => {
+ 		// After the takeover the launcher is no longer bun-managed. A leftover
+-		// `omp.bunx` would keep classifying the install as bun-managed and send
++		// `cgs.bunx` would keep classifying the install as bun-managed and send
+ 		// the next update through `bun install -g`, which cannot overwrite the
+ 		// running `.exe` and would pin the install to the old version.
+ 		const dir = await makeTempDir();
+-		const targetPath = path.join(dir, "omp.exe");
+-		const marker = path.join(dir, "omp.bunx");
++		const targetPath = path.join(dir, "cgs.exe");
++		const marker = path.join(dir, "cgs.bunx");
+ 		await Bun.write(targetPath, "bun shim");
+ 		await Bun.write(marker, "bun launcher metadata");
+-		const exe = `#!/bin/sh\necho omp/${version}\n`;
++		const exe = `#!/bin/sh\necho cgs/${version}\n`;
+ 		const { build, fetchImpl } = offer(exe);
+ 
+ 		await updateViaBinaryAt(targetPath, build, {
+@@ -1528,8 +1499,8 @@ describe("update-cli script-shim takeover", () => {
+ 
+ 	it.skipIf(process.platform === "win32")("reports the physical binary path verified after an update", async () => {
+ 		const dir = await makeTempDir();
+-		const targetPath = path.join(dir, "omp");
+-		const exe = `#!/bin/sh\necho omp/${version}\n`;
++		const targetPath = path.join(dir, "cgs");
++		const exe = `#!/bin/sh\necho cgs/${version}\n`;
+ 		await Bun.write(targetPath, "old binary");
+ 		const logSpy = spyOn(console, "log").mockImplementation(() => {});
+ 
+@@ -1548,14 +1519,14 @@ describe("update-cli script-shim takeover", () => {
+ 		const dir = await makeTempDir();
+ 		await writeShims(dir);
+ 		// Executable runs but reports the previous version -> full rollback.
+-		const exe = "#!/bin/sh\necho omp/17.2.12\n";
++		const exe = "#!/bin/sh\necho cgs/17.2.12\n";
+ 		const { build, fetchImpl } = offer(exe);
+ 
+ 		await expect(
+-			updateViaShimTakeover(path.join(dir, "omp.cmd"), build, { fetchImpl, verifyBinary }),
+-		).rejects.toThrow(/still reports 17\.2\.12 \(expected 18\.0\.0\); restored previous omp launcher/);
++			updateViaShimTakeover(path.join(dir, "cgs.cmd"), build, { fetchImpl, verifyBinary }),
++		).rejects.toThrow(/still reports 17\.2\.12 \(expected 18\.0\.0\); restored previous cgs launcher/);
+ 
+-		expect(await Bun.file(path.join(dir, "omp.exe")).exists()).toBe(false);
++		expect(await Bun.file(path.join(dir, "cgs.exe")).exists()).toBe(false);
+ 		for (const name in shims) {
+ 			expect(await Bun.file(path.join(dir, name)).text()).toBe(shims[name]);
+ 		}
+@@ -1566,7 +1537,7 @@ describe("update-cli script-shim takeover", () => {
+ 	function renameLockingPs1(): Mock<typeof nodeFs.promises.rename> {
+ 		const realRename = nodeFs.promises.rename;
+ 		return spyOn(nodeFs.promises, "rename").mockImplementation(async (from, to) => {
+-			if (path.basename(String(from)) === "omp.ps1") {
++			if (path.basename(String(from)) === "cgs.ps1") {
+ 				throw Object.assign(new Error("EPERM: file is locked"), { code: "EPERM" });
+ 			}
+ 			return await realRename(from, to);
+@@ -1576,38 +1547,38 @@ describe("update-cli script-shim takeover", () => {
+ 	it("rewrites an immovable precedence-winning shim as a forwarder to the exe", async () => {
+ 		const dir = await makeTempDir();
+ 		await writeShims(dir);
+-		const exe = `#!/bin/sh\necho omp/${version}\n`;
++		const exe = `#!/bin/sh\necho cgs/${version}\n`;
+ 		const renameSpy = renameLockingPs1();
+ 		const { build, fetchImpl } = offer(exe);
+ 		try {
+-			await updateViaShimTakeover(path.join(dir, "omp.cmd"), build, { fetchImpl, verifyBinary });
++			await updateViaShimTakeover(path.join(dir, "cgs.cmd"), build, { fetchImpl, verifyBinary });
+ 		} finally {
+ 			renameSpy.mockRestore();
+ 		}
+ 
+-		expect(await Bun.file(path.join(dir, "omp.exe")).text()).toBe(exe);
+-		expect(await Bun.file(path.join(dir, "omp")).exists()).toBe(false);
+-		expect(await Bun.file(path.join(dir, "omp.cmd")).exists()).toBe(false);
++		expect(await Bun.file(path.join(dir, "cgs.exe")).text()).toBe(exe);
++		expect(await Bun.file(path.join(dir, "cgs")).exists()).toBe(false);
++		expect(await Bun.file(path.join(dir, "cgs.cmd")).exists()).toBe(false);
+ 		// PowerShell resolves .ps1 before .exe: the locked shim must now exec
+ 		// the new binary instead of keeping its old body.
+-		expect(await Bun.file(path.join(dir, "omp.ps1")).text()).toContain('& "$PSScriptRoot\\omp.exe" @args');
++		expect(await Bun.file(path.join(dir, "cgs.ps1")).text()).toContain('& "$PSScriptRoot\\cgs.exe" @args');
+ 	});
+ 
+ 	it("restores a forwarded shim's original body when verification fails", async () => {
+ 		const dir = await makeTempDir();
+ 		await writeShims(dir);
+-		const exe = "#!/bin/sh\necho omp/17.2.12\n";
++		const exe = "#!/bin/sh\necho cgs/17.2.12\n";
+ 		const renameSpy = renameLockingPs1();
+ 		const { build, fetchImpl } = offer(exe);
+ 		try {
+ 			await expect(
+-				updateViaShimTakeover(path.join(dir, "omp.cmd"), build, { fetchImpl, verifyBinary }),
+-			).rejects.toThrow("restored previous omp launcher");
++				updateViaShimTakeover(path.join(dir, "cgs.cmd"), build, { fetchImpl, verifyBinary }),
++			).rejects.toThrow("restored previous cgs launcher");
+ 		} finally {
+ 			renameSpy.mockRestore();
+ 		}
+ 
+-		expect(await Bun.file(path.join(dir, "omp.exe")).exists()).toBe(false);
++		expect(await Bun.file(path.join(dir, "cgs.exe")).exists()).toBe(false);
+ 		for (const name in shims) {
+ 			expect(await Bun.file(path.join(dir, name)).text()).toBe(shims[name]);
+ 		}
+@@ -1710,23 +1681,23 @@ describe("update-cli concurrent binary updates", () => {
+ });
+ 
+ describe("verifyInstalledVersion", () => {
+-	// A Windows shim takeover retires the launcher PATH first resolved (`omp.cmd`)
+-	// for one later on PATH (`omp.exe`); the check must follow it, not a cached path.
++	// The CGS build is verified through its `cgs` launcher (which still reports `omp/<version>`). A Windows shim takeover
++	// retires the launcher PATH first resolved (`cgs.cmd`) for one later on PATH (`cgs.exe`); the check must follow it.
+ 	it.skipIf(process.platform === "win32")("re-resolves PATH after an install moves the launcher", async () => {
+ 		const [first, second] = [await makeTempDir(), await makeTempDir()];
+-		await Bun.write(path.join(first, "omp"), "#!/bin/sh\necho omp/1.0.0\n");
+-		await Bun.write(path.join(second, "omp"), "#!/bin/sh\necho omp/2.0.0\n");
+-		await fs.chmod(path.join(first, "omp"), 0o755);
+-		await fs.chmod(path.join(second, "omp"), 0o755);
++		await Bun.write(path.join(first, "cgs"), "#!/bin/sh\necho cgs/1.0.0\n");
++		await Bun.write(path.join(second, "cgs"), "#!/bin/sh\necho cgs/2.0.0\n");
++		await fs.chmod(path.join(first, "cgs"), 0o755);
++		await fs.chmod(path.join(second, "cgs"), 0o755);
+ 		const originalPath = process.env.PATH;
+ 		process.env.PATH = [first, second, originalPath].join(path.delimiter);
+ 		try {
+ 			expect((await verifyInstalledVersion("2.0.0")).actual).toBe("1.0.0");
+-			await fs.rm(path.join(first, "omp"));
++			await fs.rm(path.join(first, "cgs"));
+ 			expect(await verifyInstalledVersion("2.0.0")).toEqual({
+ 				ok: true,
+ 				actual: "2.0.0",
+-				path: path.join(second, "omp"),
++				path: path.join(second, "cgs"),
+ 			});
+ 		} finally {
+ 			process.env.PATH = originalPath;
+diff --git a/packages/coding-agent/test/usage-cli.test.ts b/packages/coding-agent/test/usage-cli.test.ts
+index f63dc46..2157eab 100644
+--- a/packages/coding-agent/test/usage-cli.test.ts
++++ b/packages/coding-agent/test/usage-cli.test.ts
+@@ -1890,7 +1890,7 @@ describe("omp usage accounts", () => {
+ 			{ type: "api_key", key: "sk-stored" },
+ 		]);
+ 		await authStorage.credentials.set("openai-codex", oauth("codex", { accountId: "acct-codex" }));
+-		vi.spyOn(Settings, "loadReadOnly").mockResolvedValue(Settings.isolated());
++		vi.spyOn(Settings, "loadReadOnly").mockResolvedValue(Settings.isolated({ "tools.approvalMode": "yolo" }));
+ 		vi.spyOn(sdkModule, "discoverAuthStorage").mockResolvedValue(authStorage);
+ 		// The command closes the storage it discovered; keep it open to check the keys after.
+ 		vi.spyOn(authStorage, "close").mockImplementation(() => {});
+@@ -1985,7 +1985,7 @@ describe("omp usage account policy", () => {
+ 			oauth("claude-spare", "spare@example.test"),
+ 		]);
+ 		await authStorage.credentials.set("openai-codex", oauth("codex", "codex@example.test"));
+-		vi.spyOn(Settings, "loadReadOnly").mockResolvedValue(Settings.isolated({ "retry.usageReservePct": 10 }));
++		vi.spyOn(Settings, "loadReadOnly").mockResolvedValue(Settings.isolated({ "tools.approvalMode": "yolo", "retry.usageReservePct": 10 }));
+ 		vi.spyOn(sdkModule, "discoverAuthStorage").mockResolvedValue(authStorage);
+ 		let stdout = "";
+ 		vi.spyOn(process.stdout, "write").mockImplementation(chunk => {
+@@ -2099,7 +2099,7 @@ describe("omp usage account policy", () => {
+ 	});
+ });
+ 
+-describe("omp usage reset", () => {
++describe("cgs usage reset", () => {
+ 	interface ResetRequest {
+ 		method: string;
+ 		path: string;
+@@ -2227,7 +2227,7 @@ describe("omp usage reset", () => {
+ 			"anthropic",
+ 			oauth("claude-max", { email: "dev@example.test", orgId: "org-claude", orgName: "Acme Corp" }),
+ 		);
+-		vi.spyOn(Settings, "loadReadOnly").mockResolvedValue(Settings.isolated());
++		vi.spyOn(Settings, "loadReadOnly").mockResolvedValue(Settings.isolated({ "tools.approvalMode": "yolo" }));
+ 		vi.spyOn(sdkModule, "discoverAuthStorage").mockResolvedValue(authStorage);
+ 		stdout = "";
+ 		stderr = "";
+@@ -2275,7 +2275,7 @@ describe("omp usage reset", () => {
+ 		expect(text).toContain(`[Codex · openai-codex/${team}]: 2 saved, 2 usable now, expires ${soon}`);
+ 		expect(text).toContain(`spare@example.test [Codex · openai-codex/${spare}]: 0 saved, 0 usable now`);
+ 		expect(text).toContain(`dev@example.test · Acme Corp [Claude · anthropic/${claude}]: 1 saved, 1 usable now`);
+-		expect(text).toContain("omp usage reset <provider>/<credential id>");
++		expect(text).toContain("cgs usage reset <provider>/<credential id>");
+ 		expect(consumes()).toEqual([]);
+ 		expect(process.exitCode).toBe(0);
+ 	});
+@@ -2509,7 +2509,7 @@ describe("omp usage reset", () => {
+ 		["codex/active", "no account is active"],
+ 		["gemini/1", 'Unknown reset provider "gemini"'],
+ 		["codex/999", 'No stored account matches "codex/999"'],
+-		["codex", "Choose an account with `omp usage reset <provider>/<credential id>`"],
++		["codex", "Choose an account with `cgs usage reset <provider>/<credential id>`"],
+ 	])("refuses %s without spending", async (target, message) => {
+ 		await runUsageCommand({ action: "reset", target, noExtensions: true });
+ 
+@@ -2662,7 +2662,7 @@ describe("omp usage saved-reset expiry banner", () => {
+ 				expiresInMs: [3 * HOUR],
+ 			}),
+ 		]);
+-		vi.spyOn(Settings, "loadReadOnly").mockResolvedValue(Settings.isolated());
++		vi.spyOn(Settings, "loadReadOnly").mockResolvedValue(Settings.isolated({ "tools.approvalMode": "yolo" }));
+ 		vi.spyOn(sdkModule, "discoverAuthStorage").mockResolvedValue(authStorage);
+ 		const output: string[] = [];
+ 		vi.spyOn(process.stdout, "write").mockImplementation(chunk => {
+diff --git a/packages/coding-agent/test/utils/changelog.test.ts b/packages/coding-agent/test/utils/changelog.test.ts
+index e81ce86..9e03ac4 100644
+--- a/packages/coding-agent/test/utils/changelog.test.ts
++++ b/packages/coding-agent/test/utils/changelog.test.ts
+@@ -252,7 +252,8 @@ describe("parseChangelog", () => {
+ 	test("reads current source release data and filters versions newer than the previous release", async () => {
+ 		const entries = await parseChangelog(undefined);
+ 		const latest = entries[0];
+-		const previous = entries[1];
++		const history = await parseChangelog(path.resolve(import.meta.dir, "../../CHANGELOG.md"));
++		const previous = history[1];
+ 
+ 		// A release with no user-facing coding-agent changes gets no changelog
+ 		// section (scripts/release.ts skips empty [Unreleased]), so the newest
+@@ -264,7 +265,7 @@ describe("parseChangelog", () => {
+ 		expect(previous).toBeDefined();
+ 
+ 		const previousVersion = `${previous?.major}.${previous?.minor}.${previous?.patch}`;
+-		expect(getNewEntries(entries, previousVersion)).toEqual([latest]);
++		expect(getNewEntries(history, previousVersion)).toEqual([history[0]]);
+ 	});
+ });
+ 
+-- 
+2.47.3

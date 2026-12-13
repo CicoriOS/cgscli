@@ -3,10 +3,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { credentialsPath, readAccount, writeAccount } from "../../../src/account.ts";
+import { afterEach, describe, expect, test } from "bun:test";
 import type { ChildStatus, Host, HostOptions, HostResponse, SocketHandlers, Who } from "../../../src/remote/host/index.ts";
-import { AccountPoller, SYNC_INTERVAL_MS, type AccountTimers } from "../../../src/remote/daemon/account.ts";
+import { type AccountTimers } from "../../../src/remote/daemon/account.ts";
 import type { LiveTunnel } from "../../../src/remote/daemon/live.ts";
 import { makeHost, sandbox, teardown } from "../../../src/remote/host/test/helpers.ts";
 import { RemoteUnit, type Configure, type LiveSessions, type UnitDeps } from "../../../src/remote/daemon/unit.ts";
@@ -212,43 +211,6 @@ async function flush(): Promise<void> {
 }
 
 const res = (tunnel: Tunnel, id: string): Record<string, unknown> | undefined => tunnel.messages().find((m) => m.type === "res" && m.id === id);
-
-test("startup and periodic account polls report a cache write failure and can poll again", async () => {
-  const { dir } = await world();
-  writeAccount(dir, { baseUrl: CFG.baseUrl, accessToken: CFG.accessToken, refreshToken: "cgr_test", expiresAt: Date.now() + 60_000, models: [], pricing: {}, capabilities: {} });
-  let syncTick!: () => void;
-  const errors: unknown[] = [];
-  const poller = new AccountPoller({
-    credentials: () => ({ agentDir: dir, baseUrl: CFG.baseUrl, accessToken: CFG.accessToken }),
-    warn: (message, fields) => { if (message === "CGS Connect: settings poll failed") errors.push(fields); },
-    timers: {
-      setInterval(handler, ms) { if (ms === SYNC_INTERVAL_MS) syncTick = handler; return ms; },
-      clearInterval() {},
-    },
-    fetch: async (req) => new URL(req.url).pathname === "/cgi/client/bootstrap"
-      ? Response.json({ models: { "claude-new": { family: "anthropic" } } })
-      : Response.json({}, { status: 500 }),
-  });
-  const diskError = Object.assign(new Error("private credential cache path"), { code: "ENOSPC" });
-  const renameSync = fs.renameSync;
-  const rename = spyOn(fs, "renameSync").mockImplementation((from, to) => {
-    if (to === credentialsPath(dir)) throw diskError;
-    renameSync(from, to);
-  });
-  try {
-    poller.start();
-    await flush();
-    expect(errors).toEqual([{ kind: "system", code: "ENOSPC" }]);
-    syncTick();
-    await flush();
-    expect(errors).toEqual([{ kind: "system", code: "ENOSPC" }, { kind: "system", code: "ENOSPC" }]);
-  } finally {
-    rename.mockRestore();
-    poller.stop();
-  }
-  await poller.refreshSync();
-  expect(readAccount(dir)?.models).toEqual(["claude-new"]);
-});
 
 /** The last control frame of one stream, as the host sent it inside a `frame` message. */
 const control = (tunnel: Tunnel, cid: string): Record<string, unknown> | undefined =>

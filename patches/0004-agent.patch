@@ -1,0 +1,379 @@
+From 434dcd7edb59c0487c60f41b9b132b92bcfbfd14 Mon Sep 17 00:00:00 2001
+From: Creeper23456 <Creeper23456@outlook.com>
+Date: Sun, 13 Dec 2026 23:59:00 +0800
+Subject: [PATCH 04/13] agent
+
+Reason: Expose tool scope and unresolved-call guidance in the agent loop.
+Upstream: not submitted; distribution integration (P10, P22).
+Remove-when: the loop supports per-provider tools and post-resolution hooks.
+---
+ packages/agent/src/agent-loop.ts              |  25 ++++-
+ packages/agent/src/agent.ts                   |  38 +++++--
+ packages/agent/src/types.ts                   |   2 +
+ .../agent/test/tool-provider-scope.test.ts    |  92 +++++++++++++++
+ .../agent/test/unknown-tool-guidance.test.ts  | 105 ++++++++++++++++++
+ 5 files changed, 252 insertions(+), 10 deletions(-)
+ create mode 100644 packages/agent/test/tool-provider-scope.test.ts
+ create mode 100644 packages/agent/test/unknown-tool-guidance.test.ts
+
+diff --git a/packages/agent/src/agent-loop.ts b/packages/agent/src/agent-loop.ts
+index 0687906..de6ace4 100644
+--- a/packages/agent/src/agent-loop.ts
++++ b/packages/agent/src/agent-loop.ts
+@@ -40,6 +40,9 @@ import {
+ 	copyCursorExecResolved,
+ 	getStreamingPartialJson,
+ 	kCursorExecResolved,
++	kRequestToolRoster,
++	kUnknownToolGuidance,
++	type RequestToolRosterCarrier,
+ } from "@oh-my-pi/pi-ai/utils/block-symbols";
+ import { schemaDefinesProperty } from "@oh-my-pi/pi-ai/utils/schema/json-schema-validator";
+ import { stamp } from "@oh-my-pi/pi-ai/utils/schema/stamps";
+@@ -3125,9 +3128,23 @@ function suggestToolNames(
+  */
+ function formatToolNotFoundMessage(
+ 	name: string,
++	message: AssistantMessage,
+ 	tools: ReadonlyArray<Pick<AgentTool, "name" | "customWireName">> | undefined,
+ 	fallbackNames?: Iterable<string>,
+ ): string {
++	const guidance = Reflect.get(globalThis, kUnknownToolGuidance);
++	if (typeof guidance === "function") {
++		try {
++			const result: unknown = guidance({
++				api: message.api,
++				name,
++				tools: (message as RequestToolRosterCarrier)[kRequestToolRoster],
++			});
++			if (typeof result === "string" && result.length > 0) return result;
++		} catch {
++			// Error guidance is advisory: preserve the ordinary miss if the hook fails.
++		}
++	}
+ 	const suggestions = suggestToolNames(name, tools, fallbackNames);
+ 	if (suggestions.length === 0) return `Tool ${name} not found`;
+ 	if (suggestions.length === 1) return `Tool ${name} not found. Did you mean ${suggestions[0]}?`;
+@@ -3287,7 +3304,9 @@ async function prepareToolCallDispatch(
+ 		const validate = (args: Record<string, unknown>): Record<string, unknown> | undefined => {
+ 			try {
+ 				if (!tool) {
+-					throw new Error(formatToolNotFoundMessage(toolCall.name, context.tools, suggestFallbackToolNames?.()));
++					throw new Error(
++						formatToolNotFoundMessage(toolCall.name, assistantMessage, context.tools, suggestFallbackToolNames?.()),
++					);
+ 				}
+ 				return validateAgentToolArguments(tool, { ...toolCall, arguments: args });
+ 			} catch (validationError) {
+@@ -3763,7 +3782,9 @@ async function executeToolCalls(
+ 		await runInActiveSpan(toolSpan, async () => {
+ 			try {
+ 				if (!tool) {
+-					throw new Error(formatToolNotFoundMessage(toolCall.name, tools, suggestFallbackToolNames?.()));
++					throw new Error(
++						formatToolNotFoundMessage(toolCall.name, assistantMessage, tools, suggestFallbackToolNames?.()),
++					);
+ 				}
+ 				if (abortBeforeToolExecution()) return;
+ 
+diff --git a/packages/agent/src/agent.ts b/packages/agent/src/agent.ts
+index 1f95b6e..1d1c846 100644
+--- a/packages/agent/src/agent.ts
++++ b/packages/agent/src/agent.ts
+@@ -108,6 +108,25 @@ function refreshToolChoiceForActiveTools(
+ 	return tools.some(tool => tool.name === toolName) ? toolChoice : undefined;
+ }
+ 
++/** Keep only tools whose provider scope admits `provider`; returns the original array when nothing changes. */
++function toolsForProvider(tools: AgentTool[], provider: string): AgentTool[] {
++	let first = -1;
++	for (let index = 0; index < tools.length; index++) {
++		const scope = tools[index]?.providerScope;
++		if (scope !== undefined && scope.length > 0 && !scope.includes(provider)) {
++			first = index;
++			break;
++		}
++	}
++	if (first < 0) return tools;
++	const kept = tools.slice(0, first);
++	for (let index = first + 1; index < tools.length; index++) {
++		const scope = tools[index]?.providerScope;
++		if (scope === undefined || scope.length === 0 || scope.includes(provider)) kept.push(tools[index]!);
++	}
++	return kept;
++}
++
+ export class AgentBusyError extends Error {
+ 	constructor(
+ 		message: string = "Agent is already processing. Use steer() or followUp() to queue messages, or wait for completion.",
+@@ -963,19 +982,20 @@ export class Agent {
+ 	}
+ 
+ 	#toolsForModel(model: Model): AgentTool[] {
+-		if (model.api !== "cursor-agent" || !this.#getCursorTools) return this.#state.tools;
+-		const cursorTools = this.#getCursorTools();
+-		if (cursorTools.length === 0) return this.#state.tools;
++		const base = toolsForProvider(this.#state.tools, model.provider);
++		if (model.api !== "cursor-agent" || !this.#getCursorTools) return base;
++		const cursorTools = toolsForProvider(this.#getCursorTools(), model.provider);
++		if (cursorTools.length === 0) return base;
+ 
+-		const names = new Set(this.#state.tools.map(tool => tool.name));
++		const names = new Set(base.map(tool => tool.name));
+ 		let merged: AgentTool[] | undefined;
+ 		for (const tool of cursorTools) {
+ 			if (names.has(tool.name)) continue;
+-			merged ??= this.#state.tools.slice();
++			merged ??= base.slice();
+ 			merged.push(tool);
+ 			names.add(tool.name);
+ 		}
+-		return merged ?? this.#state.tools;
++		return merged ?? base;
+ 	}
+ 
+ 	/**
+@@ -1006,7 +1026,9 @@ export class Agent {
+ 			pruneDescriptions: this.#pruneToolDescriptions,
+ 		};
+ 		const tools = ownedDialect ? [] : (normalizeTools(this.#toolsForModel(model), toolOptions) ?? []);
+-		const standby = ownedDialect ? undefined : normalizeTools(this.#standbyTools, toolOptions);
++		const standby = ownedDialect
++			? undefined
++			: normalizeTools(toolsForProvider(this.#standbyTools, model.provider), toolOptions);
+ 		let context: Context = { systemPrompt, messages, tools };
+ 		// Side requests reuse the main loop's sent definitions without recording their own; attached before the
+ 		// transform too, so a request-size clamp in it measures them.
+@@ -2100,7 +2122,7 @@ export class Agent {
+ 				context.systemPrompt = this.#state.systemPrompt;
+ 				this.#onModelCallSystemPrompt?.(context.systemPrompt);
+ 				context.tools = this.#toolsForModel(this.#state.model ?? model);
+-				context.standbyTools = this.#standbyTools;
++				context.standbyTools = toolsForProvider(this.#standbyTools, this.#state.model?.provider ?? model.provider);
+ 			},
+ 			beforeModelCall:
+ 				this.#beforeModelCall || this.#additionalBeforeModelCalls.size > 0
+diff --git a/packages/agent/src/types.ts b/packages/agent/src/types.ts
+index 77912ee..7bcbcc4 100644
+--- a/packages/agent/src/types.ts
++++ b/packages/agent/src/types.ts
+@@ -1204,6 +1204,8 @@ export interface AgentTool<
+ 	deferrable?: boolean;
+ 	/** How an enabled tool is presented. See {@link ToolLoadMode}. Omitted is treated as `"essential"` for built-ins; custom-tool adapters normalize omission to `"discoverable"`. */
+ 	loadMode?: ToolLoadMode;
++	/** Provider ids whose requests may declare this tool; omitted or empty means every provider. */
++	providerScope?: readonly string[];
+ 	/** Short one-line summary used for tool discovery indexes. */
+ 	summary?: string;
+ 	/**
+diff --git a/packages/agent/test/tool-provider-scope.test.ts b/packages/agent/test/tool-provider-scope.test.ts
+new file mode 100644
+index 0000000..9926011
+--- /dev/null
++++ b/packages/agent/test/tool-provider-scope.test.ts
+@@ -0,0 +1,92 @@
++import { describe, expect, it } from "bun:test";
++import { type } from "@oh-my-pi/omptype";
++import type { AssistantMessage } from "@oh-my-pi/pi-ai";
++import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
++import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
++import { Agent } from "../src/agent";
++import type { AgentTool } from "../src/types";
++
++function message(text: string): AssistantMessage {
++	return {
++		role: "assistant",
++		content: [{ type: "text", text }],
++		api: "mock",
++		provider: "mock",
++		model: "mock",
++		usage: {
++			input: 0,
++			output: 0,
++			cacheRead: 0,
++			cacheWrite: 0,
++			totalTokens: 0,
++			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
++		},
++		stopReason: "stop",
++		timestamp: Date.now(),
++	};
++}
++
++function tool(name: string, providerScope?: readonly string[]): AgentTool {
++	return {
++		name,
++		label: name,
++		description: name,
++		parameters: type({}) as unknown as AgentTool["parameters"],
++		...(providerScope ? { providerScope } : {}),
++		execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
++	};
++}
++
++function agentFor(model: ReturnType<typeof createMockModel>, tools: AgentTool[], captured: string[][]) {
++	return new Agent({
++		initialState: { model, systemPrompt: ["system"], tools },
++		streamFn: (_model, context) => {
++			captured.push(context.tools?.map(entry => entry.name) ?? []);
++			const stream = new AssistantMessageEventStream();
++			queueMicrotask(() => {
++				const final = message("ok");
++				stream.push({ type: "text_delta", contentIndex: 0, delta: "ok", partial: final });
++				stream.push({ type: "done", reason: "stop", message: final });
++			});
++			return stream;
++		},
++	});
++}
++
++describe("Agent provider-scoped tools", () => {
++	it("omits a scoped tool from requests to other providers and keeps it for its own", async () => {
++		const scoped = tool("claude_only", ["cgs-claude"]);
++		const always = tool("always");
++		const otherModel = createMockModel({ id: "other", provider: "other", responses: [] });
++		const claudeModel = createMockModel({ id: "claude", provider: "cgs-claude", responses: [] });
++
++		const otherNames: string[][] = [];
++		await agentFor(otherModel, [scoped, always], otherNames).prompt("Q?");
++		expect(otherNames[0]).toEqual(["always"]);
++
++		const claudeNames: string[][] = [];
++		await agentFor(claudeModel, [scoped, always], claudeNames).prompt("Q?");
++		expect(claudeNames[0]).toEqual(["claude_only", "always"]);
++	});
++
++	it("applies the same scope to side requests", async () => {
++		const scoped = tool("claude_only", ["cgs-claude"]);
++		const always = tool("always");
++		const other = new Agent({
++			initialState: {
++				model: createMockModel({ id: "other", provider: "other", responses: [] }),
++				systemPrompt: ["system"],
++				tools: [scoped, always],
++			},
++		});
++		const context = await other.buildSideRequestContext([
++			{ role: "user", content: [{ type: "text", text: "Q?" }], timestamp: Date.now() },
++		]);
++		expect(context.tools?.map(entry => entry.name)).toEqual(["always"]);
++	});
++
++	it("does not let an empty scope exclude a tool", () => {
++		const unscoped: AgentTool = tool("empty_scope", []);
++		expect(unscoped.providerScope).toEqual([]);
++	});
++});
+diff --git a/packages/agent/test/unknown-tool-guidance.test.ts b/packages/agent/test/unknown-tool-guidance.test.ts
+new file mode 100644
+index 0000000..4c74ba8
+--- /dev/null
++++ b/packages/agent/test/unknown-tool-guidance.test.ts
+@@ -0,0 +1,105 @@
++import { expect, test } from "bun:test";
++import { type } from "@oh-my-pi/omptype";
++import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
++import type { AgentTool } from "@oh-my-pi/pi-agent-core/types";
++import type { FetchImpl, Message, ToolCall } from "@oh-my-pi/pi-ai";
++import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
++import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
++import { buildModel } from "@oh-my-pi/pi-catalog/build";
++import { createUserMessage } from "./helpers";
++
++const model = buildModel({
++	id: "claude-sonnet-4-6",
++	name: "Sonnet",
++	api: "anthropic-messages",
++	provider: "anthropic",
++	baseUrl: "https://example.test",
++	reasoning: false,
++	input: ["text"],
++	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
++	contextWindow: 64_000,
++	maxTokens: 4096,
++});
++
++function sse(events: Record<string, unknown>[]): Response {
++	return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
++		headers: { "content-type": "text/event-stream" },
++	});
++}
++
++for (const branch of ["prepare", "execute"] as const) {
++	test(`unknown-tool guidance sees the wire roster on a ${branch} miss without replacing fallback resolution`, async () => {
++		const hook = Symbol.for("cgscli.unknownToolGuidance");
++		const previous = Object.getOwnPropertyDescriptor(globalThis, hook);
++		const guidanceInputs: unknown[] = [];
++		const resultByName: Record<string, { content: unknown; isError: boolean }> = {};
++		const usage = { input_tokens: 10, output_tokens: 8 };
++		const requestBodies: unknown[] = [];
++		const fetch: FetchImpl = async (input, init) => {
++			const body: unknown = await new Request(input, init).json();
++			requestBodies.push(body);
++			return sse([
++				{ type: "message_start", message: { id: "msg", model: model.id, usage } },
++				...(requestBodies.length === 1
++					? ["UnknownTool", "mcp_alias"].flatMap((name, index) => [
++							{ type: "content_block_start", index, content_block: { type: "tool_use", id: `call_${index}`, name, input: {} } },
++							{ type: "content_block_stop", index },
++						])
++					: [
++							{ type: "content_block_start", index: 0, content_block: { type: "text", text: "Done" } },
++							{ type: "content_block_stop", index: 0 },
++						]),
++				{ type: "message_delta", delta: { stop_reason: requestBodies.length === 1 ? "tool_use" : "end_turn" }, usage },
++				{ type: "message_stop" },
++			]);
++		};
++		const readTool: AgentTool = {
++			name: "read",
++			label: "Read",
++			description: "Reads a file",
++			parameters: type({}),
++			execute: async () => ({ content: [{ type: "text", text: "MCP fallback ran" }] }),
++		};
++		let unknownCall: ToolCall | undefined;
++		Reflect.set(globalThis, hook, (input: unknown) => {
++			guidanceInputs.push(input);
++			return "test guidance";
++		});
++		try {
++			const stream = agentLoop(
++				[createUserMessage("Check the tool roster")],
++				{ systemPrompt: ["Test"], messages: [], tools: [readTool] },
++				{
++					// A stream may return a different API than the configured model.
++					model: createMockModel({ responses: [] }).model,
++					convertToLlm: messages => messages.filter((m): m is Message => m.role === "user" || m.role === "assistant" || m.role === "toolResult"),
++					resolveFallbackTool: name => name === "mcp_alias" ? readTool : undefined,
++					transformAssistantMessage: message => {
++						unknownCall = message.content.find((block): block is ToolCall => block.type === "toolCall" && block.name === "UnknownTool");
++					},
++					beforeToolCall: async () => {
++						// Simulate a late call-ID change: the first call has no matching prepared entry at dispatch.
++						if (branch === "execute" && unknownCall) unknownCall.id = "late_call";
++					},
++				},
++				undefined,
++				(_model, context) => streamAnthropic(model, context, { apiKey: "sk-ant-test", isOAuth: true, fetch }),
++			);
++			for await (const event of stream) {
++				if (event.type === "message_end" && event.message.role === "toolResult") {
++					resultByName[event.message.toolName] = event.message;
++				}
++			}
++		} finally {
++			if (previous) Object.defineProperty(globalThis, hook, previous);
++			else Reflect.deleteProperty(globalThis, hook);
++		}
++		const roster = [{ name: "_read", description: "Reads a file" }];
++		expect(requestBodies[0]).toMatchObject({ tools: roster });
++		expect(guidanceInputs).toEqual(Array.from({ length: branch === "execute" ? 2 : 1 }, () => ({
++			api: "anthropic-messages", name: "UnknownTool", tools: roster,
++		})));
++		expect(resultByName.UnknownTool).toMatchObject({ isError: true, content: [{ type: "text", text: "test guidance" }] });
++		expect(resultByName.read).toMatchObject({ isError: false, content: [{ type: "text", text: "MCP fallback ran" }] });
++	});
++}
+-- 
+2.47.3

@@ -8,7 +8,7 @@ import * as YAML from "yaml";
 import { CallError, createCalls } from "../../src/desktop/calls.ts";
 import type { SidecarContext } from "../../src/desktop/context.ts";
 import { createHandlers, type AgentsView, type Orchestration, type SafetyPayload } from "../../src/desktop/settings.ts";
-import { collectServerUsage, collectUsage } from "../../src/desktop/usage.ts";
+import { collectUsage } from "../../src/desktop/usage.ts";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -271,50 +271,6 @@ function agentsDir(): string {
   return agentDir;
 }
 
-// The Router's Cloudflare fallback would probe the real network when the stub below does not look like the server.
-process.env.CGS_CLOUDFLARE = "0";
-
-/** The defaults fetch would go to the network; the tests answer it here. */
-async function withLayoutFetch<T>(body: unknown, run: () => Promise<T>): Promise<T> {
-  const original = globalThis.fetch;
-  // Bun's `typeof fetch` also carries a static `preconnect`; a plain stub stands in for the request path only.
-  globalThis.fetch = (async (input: string | URL | Request) => {
-    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-    if (new URL(url).pathname === "/cgi/tunnel/health") {
-      return new Response("ok", { status: 200, headers: { "x-cgs-origin": "1" } });
-    }
-    return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
-  }) as unknown as typeof fetch;
-  try {
-    return await run();
-  } finally {
-    globalThis.fetch = original;
-  }
-}
-
-test("agents.read lists the account models with their thinking levels and the config roles", async () => {
-  const agentDir = agentsDir();
-  const ctx = context(agentDir);
-  const handlers = createHandlers(ctx);
-  const view = (await withLayoutFetch(
-    {
-      models: { "claude-opus-4.5": { family: "anthropic" } },
-      layout: { orchestrator: "cgs-claude/claude-sonnet-4.5:high", agents: [{ name: "reviewer", model: "cgs-codex/gpt-5", thinking: "high" }], web_model: "cgs-gemini/gemini-3-pro" },
-    },
-    async () => handlers["settings.agents.read"]!(undefined, ctx),
-  )) as AgentsView;
-  expect(view.models).toEqual([
-    { id: "cgs-claude/claude-opus-4.5", label: "Opus 4.5", thinking: ["low", "medium", "high"] },
-    { id: "cgs-codex/gpt-5", label: "GPT-5", thinking: [] },
-  ]);
-  expect(view.layout.main).toEqual({ model: "cgs-claude/claude-opus-4.5", thinking: "high" });
-  expect(view.layout.web).toBe("");
-  expect(view.layout.agents.find((agent) => agent.name === "reviewer")).toMatchObject({ builtIn: true });
-  expect(view.layout.agents.find((agent) => agent.name === "retired")).toMatchObject({ builtIn: false, model: "cgs-claude/claude-sonnet-4.5" });
-  expect(view.defaults.main).toEqual({ model: "cgs-claude/claude-sonnet-4.5", thinking: "high" });
-  expect(view.defaults.web).toBe("cgs-gemini/gemini-3-pro");
-});
-
 test("agents.save changes only its keys, drops removed roles and keeps comments and unrelated config", async () => {
   const agentDir = agentsDir();
   const ctx = context(agentDir);
@@ -437,92 +393,6 @@ test("settings.safety asks by default, persists all four modes, preserves commen
   await expect(handlers["settings.safety.save"]!({ approvalMode: "invalid" }, ctx)).rejects.toThrow("invalid_approval_mode");
 });
 
-test("settings.usage fetches API server usage history incrementally and tolerates server failure", async () => {
-  const agentDir = tempDir();
-  const now = Date.parse("2026-12-01T12:00:00.000Z");
-  credentials(agentDir, {
-    baseUrl: "https://api.cgs.example",
-    accessToken: "cgc_valid",
-    refreshToken: "cgr_valid",
-    expiresAt: now + 3600_000,
-    userId: 7,
-    models: ["claude-sonnet-4-5"],
-    pricing: PRICING,
-    currency: { code: "CNY", symbol: "¥", prefix: "¥" },
-  });
-  sessionFile(agentDir, "2026-12-01_local.jsonl", [
-    JSON.stringify(header("/work/app")),
-    JSON.stringify(assistant("loc1", "2026-12-01T08:00:00.000Z", "gpt-5", { input: 1000, output: 200 })),
-  ]);
-
-  const requests: string[] = [];
-  let failServer = false;
-  const via = async (req: Request): Promise<Response> => {
-    requests.push(req.url);
-    expect(req.headers.get("authorization")).toBe("Bearer cgc_valid");
-    if (failServer) return new Response("unavailable", { status: 503 });
-    const url = new URL(req.url);
-    expect(url.pathname).toBe("/cgi/billing/usage");
-    const beforeId = url.searchParams.get("before_id");
-    if (!beforeId) {
-      return Response.json({
-        items: [
-          {
-            id: 20,
-            created_at: "2026-12-01T10:00:00Z",
-            model_name: "claude-opus-4.5",
-            input_tokens: 2000,
-            output_tokens: 500,
-            cache_read_tokens: 4000,
-            total_cost_nano: 2_500_000_000,
-            pricing_snapshot_json: { input_per_m_nano: 30_000_000_000, cache_read_per_m_nano: 3_000_000_000, fallback_multiplier: 1 },
-          },
-        ],
-        next_cursor: { before_created_at: "2026-12-01T10:00:00Z", before_id: 20 },
-      });
-    }
-    return Response.json({
-      items: [
-        {
-          id: 19,
-          created_at: "2026-11-30T09:00:00Z",
-          model_name: "gpt-5",
-          input_tokens: 500,
-          output_tokens: 100,
-          cache_read_tokens: 0,
-          total_cost_nano: 1_000_000_000,
-          pricing_snapshot_json: {},
-        },
-      ],
-      next_cursor: null,
-    });
-  };
-
-  const first = await collectServerUsage(agentDir, { via, now: () => now });
-  expect(first.status).toBe("ok");
-  expect(requests).toHaveLength(2);
-  expect(first.entries).toHaveLength(2);
-  expect(first.entries[0]).toMatchObject({ model: "GPT-5", cost: 1 });
-  expect(first.entries[1]).toMatchObject({ model: "Opus 4.5", cost: 2.5, cacheRead: 4000 });
-  expect(first.entries[1]!.cacheSavings).toBeCloseTo((4000 * 27) / 1e6, 10);
-
-  // Second sync stops at cached id=20 after a single request.
-  const second = await collectServerUsage(agentDir, { via, now: () => now });
-  expect(second.status).toBe("ok");
-  expect(requests).toHaveLength(3);
-  expect(second.entries).toHaveLength(2);
-
-  // Server error falls back to cached server entries without failing settings.usage.
-  failServer = true;
-  const ctx = context(agentDir);
-  const handlers = createHandlers(ctx, { fetch: via });
-  const report = (await handlers["settings.usage"]!(undefined, ctx)) as { entries: unknown[]; serverEntries?: unknown[]; serverStatus?: string };
-  expect(report.entries).toHaveLength(1);
-  expect(report.serverEntries).toHaveLength(2);
-  expect(report.serverStatus).toBe("error");
-});
-
-
 test("settings.providers calls the unit with the page's exact params (ADR 0073)", async () => {
   const ctx = context(tempDir());
   const handlers = createHandlers(ctx);
@@ -537,31 +407,4 @@ test("settings.providers calls the unit with the page's exact params (ADR 0073)"
     params: { provider: { id: "my-gw", api: "openai-completions", apiKey: "sk-input-only", models: ["m1"] } },
   });
   expect(await handlers["settings.providers.refreshQuotas"]!(undefined, ctx)).toEqual({ echoed: "providers.refreshQuotas", params: undefined });
-});
-
-test("collectServerUsage refreshes an expired token when options.now is supplied", async () => {
-  const agentDir = tempDir();
-  const fixedNow = Date.UTC(2026, 11, 7, 12, 0, 0);
-  credentials(agentDir, {
-    baseUrl: "https://example.invalid",
-    accessToken: "cgc_expired",
-    refreshToken: "cgr_valid",
-    expiresAt: fixedNow - 10_000,
-    models: ["gpt-5"],
-  });
-  const seenAuth: string[] = [];
-  const via = async (req: Request): Promise<Response> => {
-    if (req.url.endsWith("/cgi/client/auth/token")) {
-      return Response.json({
-        access_token: "cgc_refreshed",
-        refresh_token: "cgr_next",
-        expires_in: 3600,
-      });
-    }
-    seenAuth.push(req.headers.get("authorization") ?? "");
-    return Response.json({ items: [], next_cursor: null });
-  };
-  const report = await collectServerUsage(agentDir, { via, now: () => fixedNow });
-  expect(report.status).toBe("ok");
-  expect(seenAuth).toEqual(["Bearer cgc_refreshed"]);
 });

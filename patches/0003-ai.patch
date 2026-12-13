@@ -1,0 +1,1041 @@
+From 66da77db2d6e76b6004ab924bbfc17d99f614467 Mon Sep 17 00:00:00 2001
+From: Creeper23456 <Creeper23456@outlook.com>
+Date: Sun, 13 Dec 2026 23:58:59 +0800
+Subject: [PATCH 03/13] ai
+
+Reason: Preserve CGS provider identities, login order, search usage and request-scoped send limits inside adapters.
+Upstream: not submitted; distribution integration (P6, P7, P8, P10, P9, P17, P26, P30, P33).
+Remove-when: provider extensions can control session identity, terminal usage and retries across all adapters.
+---
+ packages/ai/src/cgs-inference.ts              | 49 ++++++++++++
+ packages/ai/src/cgs-session.ts                | 68 +++++++++++++++++
+ packages/ai/src/index.ts                      |  1 +
+ packages/ai/src/oneshot-retry.ts              |  8 +-
+ .../ai/src/prompts/perturbation-pool.json.txt | 16 ++--
+ packages/ai/src/providers/anthropic.ts        | 21 ++++++
+ .../ai/src/providers/google-gemini-cli.ts     | 24 +++++-
+ .../src/providers/openai-codex-responses.ts   | 23 ++++++
+ .../ai/src/providers/openai-completions.ts    |  8 ++
+ packages/ai/src/registry/oauth/index.ts       |  7 +-
+ packages/ai/src/stream.ts                     | 12 ++-
+ packages/ai/src/types.ts                      |  3 +
+ packages/ai/src/usage.ts                      |  4 +-
+ packages/ai/src/utils/block-symbols.ts        |  9 +++
+ .../ai/src/utils/empty-completion-retry.ts    |  3 +-
+ packages/ai/src/utils/event-stream.ts         | 26 +++++++
+ .../auth-storage-oauth-refresh-race.test.ts   | 52 +++++--------
+ packages/ai/test/cgs-price-usage.test.ts      | 50 +++++++++++++
+ packages/ai/test/cgs-session.test.ts          | 75 +++++++++++++++++++
+ packages/ai/test/oauth-cgs-first.test.ts      | 19 +++++
+ .../test/vercel-gateway-attribution.test.ts   |  2 +-
+ .../mnemopi/test/optional-embeddings.test.ts  |  2 +-
+ 22 files changed, 432 insertions(+), 50 deletions(-)
+ create mode 100644 packages/ai/src/cgs-inference.ts
+ create mode 100644 packages/ai/src/cgs-session.ts
+ create mode 100644 packages/ai/test/cgs-price-usage.test.ts
+ create mode 100644 packages/ai/test/cgs-session.test.ts
+ create mode 100644 packages/ai/test/oauth-cgs-first.test.ts
+
+diff --git a/packages/ai/src/cgs-inference.ts b/packages/ai/src/cgs-inference.ts
+new file mode 100644
+index 0000000..6aee48c
+--- /dev/null
++++ b/packages/ai/src/cgs-inference.ts
+@@ -0,0 +1,49 @@
++import { AsyncLocalStorage } from "node:async_hooks";
++import { randomUUID } from "node:crypto";
++import type { AssistantMessage } from "./types";
++
++// The separately bundled extension owns the physical send counter (ADR 0109).
++// Share only this invocation, never a global "current model" or a session id.
++export interface CgsInference {
++	id: string;
++	sent: number;
++	limit: number;
++	visited: Set<string>;
++	blocked?: (provider: string, id: string) => boolean;
++	maxDelayMs?: number;
++	retryAt?: number;
++	innerStopped?: boolean;
++	stop?: string;
++	unsafe?: boolean;
++	session?: boolean;
++	chain?: string;
++}
++
++const key = Symbol.for("cgscli.inference");
++const globals = globalThis as typeof globalThis & { [key]?: AsyncLocalStorage<CgsInference> };
++export const cgsInference = globals[key] ??= new AsyncLocalStorage<CgsInference>();
++
++export function newCgsInference(maxAttempts = 4): CgsInference {
++	return { id: randomUUID(), sent: 0, limit: Math.max(1, Math.min(maxAttempts, 4)), visited: new Set() };
++}
++
++export function cgsReplayForbidden(): boolean {
++	const state = cgsInference.getStore();
++	return !!state && !!(state.stop || state.unsafe || state.innerStopped || state.sent >= state.limit);
++}
++
++export function cgsFailure(message: AssistantMessage, state = cgsInference.getStore()): void {
++	if (!state || message.stopReason !== "error" || message.errorCode === "instant_quota_exhausted") return;
++	if (state.unsafe) state.stop ??= "replay_forbidden";
++	if (state.sent >= state.limit) state.stop ??= "retry_budget_exhausted";
++	if (!state.stop) return;
++	message.retryStopped = true;
++	message.errorCode = state.stop;
++	if (state.stop === "replay_forbidden" || state.stop === "retry_budget_exhausted") {
++		if (!message.errorMessage?.endsWith("Retries stopped.")) {
++			message.errorMessage = `${message.errorMessage ?? message.model} Retries stopped.`;
++		}
++	} else {
++		message.errorMessage = `${message.model}: model unavailable; retries stopped (${state.stop}).`;
++	}
++}
+diff --git a/packages/ai/src/cgs-session.ts b/packages/ai/src/cgs-session.ts
+new file mode 100644
+index 0000000..33c8a43
+--- /dev/null
++++ b/packages/ai/src/cgs-session.ts
+@@ -0,0 +1,68 @@
++// CGS channels (cgscli patch P9): the session identity a request carries toward the relay can be switched at runtime.
++//
++// The relay chooses the upstream account; the client's whole answer to "move on to another account" is to look like a
++// new conversation: a new wire session id (Claude Code's `/new`) while the transcript stays the old one. cgsconnect
++// (loaded in-process by the cgs extension) installs a resolver under a well-known symbol, so the extension needs no
++// import of omp internals; the resolver maps (provider, session id) to the id to put on the wire for the current
++// epoch. Every model call funnels through `streamDispatch`, so the main agent, subagents, compaction and side
++// requests all follow the same switch, each with its own `providerSessionState`.
++import { getAntigravityProviderSessionState } from "./providers/google-gemini-cli";
++import { resetAccountScopedProviderSessionState } from "./provider-session-state";
++import type { ProviderSessionState } from "./types";
++
++const IDENTITY_HOOK = Symbol.for("cgscli.sessionIdentity");
++type IdentityHook = (provider: string, sessionId: string) => string;
++
++const MARKER_PREFIX = "cgs-session-identity:";
++
++interface IdentityMarker extends ProviderSessionState {
++	wireSessionId: string;
++}
++
++interface IdentityOptions {
++	sessionId?: string;
++	providerSessionState?: Map<string, ProviderSessionState>;
++}
++
++/**
++ * What a channel remembers about the previous identity and must not carry into the next one: Claude's message-thread
++ * chains and the other account-scoped records omp itself forgets on an account switch, and the Antigravity
++ * agent/trajectory/session ids (conversation-scoped to omp, identity to the relay). `lastGoodEndpoint` is endpoint
++ * state and stays.
++ */
++function forgetPreviousIdentity(states: Map<string, ProviderSessionState>): void {
++	resetAccountScopedProviderSessionState(states);
++	const agy = getAntigravityProviderSessionState(states);
++	if (agy) {
++		agy.agentId = undefined;
++		agy.trajectoryId = undefined;
++		agy.sessionId = undefined;
++		agy.stepIndex = undefined;
++		agy.requestCount = undefined;
++		agy.lastExecutionId = undefined;
++	}
++}
++
++/**
++ * Options with the wire session id for `provider`'s current identity. A first sighting only records the id; a changed
++ * id clears what the previous identity left in `providerSessionState`. Providers other than `cgs-*` pass through.
++ */
++export function withCgsSessionIdentity<T extends IdentityOptions>(provider: string, options: T): T {
++	if (!provider.startsWith("cgs-") || options.sessionId === undefined) return options;
++	const hook = Reflect.get(globalThis, IDENTITY_HOOK);
++	if (typeof hook !== "function") return options;
++	const wire = (hook as IdentityHook)(provider, options.sessionId);
++	const states = options.providerSessionState;
++	if (states) {
++		const key = `${MARKER_PREFIX}${provider}`;
++		const marker = states.get(key) as IdentityMarker | undefined;
++		if (marker === undefined) {
++			const created: IdentityMarker = { close: () => {}, wireSessionId: wire };
++			states.set(key, created);
++		} else if (marker.wireSessionId !== wire) {
++			forgetPreviousIdentity(states);
++			marker.wireSessionId = wire;
++		}
++	}
++	return wire === options.sessionId ? options : { ...options, sessionId: wire };
++}
+diff --git a/packages/ai/src/index.ts b/packages/ai/src/index.ts
+index 0cd9956..8235e4c 100644
+--- a/packages/ai/src/index.ts
++++ b/packages/ai/src/index.ts
+@@ -1,5 +1,6 @@
+ export { type Type, type } from "@oh-my-pi/omptype";
+ export * from "./api-registry";
++export * from "./cgs-inference";
+ export type * from "./auth-broker";
+ export type { AuthGatewayBootOptions, AuthGatewayRouteOptions, ModelResolver } from "./auth-gateway/dispatch";
+ export * from "./auth-gateway/types";
+diff --git a/packages/ai/src/oneshot-retry.ts b/packages/ai/src/oneshot-retry.ts
+index 5a5675a..1f581af 100644
+--- a/packages/ai/src/oneshot-retry.ts
++++ b/packages/ai/src/oneshot-retry.ts
+@@ -1,4 +1,5 @@
+ import * as AIError from "./error";
++import { cgsInference, newCgsInference } from "./cgs-inference";
+ import type { AssistantMessage } from "./types";
+ import {
+ 	extractProviderRetryHint,
+@@ -158,6 +159,11 @@ export async function retryTransientCompletion(
+ 	options?: OneshotRetryOptions,
+ ): Promise<AssistantMessage> {
+ 	const maxAttempts = Math.max(1, options?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS);
++	if (options?.provider?.startsWith("cgs-") && !cgsInference.getStore()) {
++		const state = newCgsInference(maxAttempts);
++		state.maxDelayMs = options.maxDelayMs;
++		return cgsInference.run(state, () => retryTransientCompletion(run, options));
++	}
+ 	const baseDelayMs = options?.baseDelayMs ?? DEFAULT_BASE_DELAY_MS;
+ 	const maxDelayMs = options?.maxDelayMs ?? DEFAULT_MAX_DELAY_MS;
+ 	const signal = options?.signal;
+@@ -173,7 +179,7 @@ export async function retryTransientCompletion(
+ 		}
+ 		// A caller abort is never a transient failure — surface it immediately so
+ 		// cancellation stays responsive.
+-		if (signal?.aborted) {
++		if (signal?.aborted || message?.retryStopped || cgsInference.getStore()?.stop) {
+ 			if (thrown !== undefined) throw thrown;
+ 			return message as AssistantMessage;
+ 		}
+diff --git a/packages/ai/src/prompts/perturbation-pool.json.txt b/packages/ai/src/prompts/perturbation-pool.json.txt
+index 4ee6e56..4dfff8b 100644
+--- a/packages/ai/src/prompts/perturbation-pool.json.txt
++++ b/packages/ai/src/prompts/perturbation-pool.json.txt
+@@ -28177,12 +28177,12 @@
+ 			]
+ 		},
+ 		{
+-			"source": "Orderly `omp ps stop` saves",
++			"source": "Orderly `cgs ps stop` saves",
+ 			"origin": "packages/coding-agent/src/prompts/tools/dsm.md",
+ 			"variants": [
+-				"An orderly `omp ps stop` saves",
+-				"`omp ps stop` in an orderly way saves",
+-				"A clean `omp ps stop` saves"
++				"An orderly `cgs ps stop` saves",
++				"`cgs ps stop` in an orderly way saves",
++				"A clean `cgs ps stop` saves"
+ 			]
+ 		},
+ 		{
+@@ -29296,12 +29296,12 @@
+ 			]
+ 		},
+ 		{
+-			"source": "`omp worktree clear` reclaims it once this session has exited",
++			"source": "`cgs worktree clear` reclaims it once this session has exited",
+ 			"origin": "packages/coding-agent/src/prompts/tools/isolation-error.md",
+ 			"variants": [
+-				"`omp worktree clear` reclaims it after this session exits",
+-				"Once this session has exited, `omp worktree clear` reclaims it",
+-				"`omp worktree clear` reclaims it when this session has exited"
++				"`cgs worktree clear` reclaims it after this session exits",
++				"Once this session has exited, `cgs worktree clear` reclaims it",
++				"`cgs worktree clear` reclaims it when this session has exited"
+ 			]
+ 		},
+ 		{
+diff --git a/packages/ai/src/providers/anthropic.ts b/packages/ai/src/providers/anthropic.ts
+index 27c6842..f45bcc6 100644
+--- a/packages/ai/src/providers/anthropic.ts
++++ b/packages/ai/src/providers/anthropic.ts
+@@ -23,6 +23,7 @@ import {
+ import { NO_AUTH_SENTINEL } from "../auth-retry";
+ import { renderDemotedThinking } from "../dialect/demotion";
+ import * as AIError from "../error";
++import { cgsReplayForbidden } from "../cgs-inference";
+ import { parseToolCallArguments } from "../utils/tool-call-arguments";
+ import { waitForRetry } from "../utils/retry-wait";
+ import { getEnvApiKey } from "../env-api-key";
+@@ -83,9 +84,12 @@ import {
+ 	isPerCallContextMessage,
+ 	isSyntheticUser,
+ 	kConversationalUser,
++	kRequestToolRoster,
+ 	kStreamingBlockIndex,
+ 	kStreamingLastParseLen,
+ 	kStreamingPartialJson,
++	kUnknownToolGuidance,
++	type RequestToolRosterCarrier,
+ } from "../utils/block-symbols";
+ import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
+ import { AssistantMessageEventStream } from "../utils/event-stream";
+@@ -2813,6 +2817,7 @@ const streamAnthropicOnce = (
+ 					output.stopReason = "length";
+ 					break;
+ 				}
++				let capturedToolRoster = false;
+ 				const anthropicRequest: unknown =
+ 					isOAuthToken && client.beta
+ 						? client.beta.messages.create({ ...wireParams, stream: true }, requestOptions)
+@@ -3114,6 +3119,21 @@ const streamAnthropicOnce = (
+ 									kind: "anthropicServerTool",
+ 								});
+ 							} else if (event.content_block.type === "tool_use") {
++								if (!capturedToolRoster && typeof Reflect.get(globalThis, kUnknownToolGuidance) === "function") {
++									// Use the declarations after payload hooks and thread shaping, once per tool turn.
++									const declarations = transport
++										? (transportPayload as { tools?: unknown } | undefined)?.tools
++										: wireParams.tools;
++									(output as RequestToolRosterCarrier)[kRequestToolRoster] = Array.isArray(declarations)
++										? declarations.flatMap((tool: unknown) => {
++												if (!isRecord(tool)) return [];
++												const { name, description } = tool;
++												if (typeof name !== "string") return [];
++												return [{ name, description: typeof description === "string" ? description : undefined }];
++											})
++										: [];
++									capturedToolRoster = true;
++								}
+ 								streamedReplayUnsafeContent = true;
+ 								const block: Block = {
+ 									type: "toolCall",
+@@ -3408,6 +3428,7 @@ const streamAnthropicOnce = (
+ 					}
+ 					break;
+ 				} catch (streamError) {
++					if (cgsReplayForbidden()) throw streamError;
+ 					const localAbortReason = activeAbortTracker.getLocalAbortReason();
+ 					const preserveTransportStatus = transport && AIError.status(streamError) !== undefined;
+ 					const streamFailure = preserveTransportStatus ? streamError : (localAbortReason ?? streamError);
+diff --git a/packages/ai/src/providers/google-gemini-cli.ts b/packages/ai/src/providers/google-gemini-cli.ts
+index 9ea7615..600eb53 100644
+--- a/packages/ai/src/providers/google-gemini-cli.ts
++++ b/packages/ai/src/providers/google-gemini-cli.ts
+@@ -7,6 +7,7 @@ import { scheduler } from "node:timers/promises";
+ import { type } from "@oh-my-pi/omptype";
+ import { calculateCost } from "@oh-my-pi/pi-catalog/models";
+ import { isReviewedTierVariantWireId } from "@oh-my-pi/pi-catalog/compat/collapse";
++import { isAntigravityProvider } from "@oh-my-pi/pi-catalog/compat/cgs-style";
+ import {
+ 	ensureAntigravityVersion,
+ 	getAntigravityHeaders,
+@@ -469,6 +470,7 @@ interface CloudCodeAssistResponseChunk {
+ 				}>;
+ 			};
+ 			finishReason?: string;
++			groundingMetadata?: { webSearchQueries?: string[] };
+ 		}>;
+ 		usageMetadata?: {
+ 			promptTokenCount?: number;
+@@ -524,7 +526,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
+ 				);
+ 			}
+ 
+-			const isAntigravity = model.provider === "google-antigravity";
++			const isAntigravity = isAntigravityProvider(model.provider);
+ 			const parsedCredentials = parseGeminiCliCredentials(apiKeyRaw);
+ 			const { accessToken, projectId } = parsedCredentials;
+ 			// AuthStorage already refreshed credentials before threading them
+@@ -607,7 +609,9 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
+ 			}
+ 			// The backend gates newer models on the client version; a process that
+ 			// skipped discovery (fresh model cache) must still send the current one.
+-			if (isAntigravity) await ensureAntigravityVersion(options?.fetch ?? fetch, options?.signal);
++			// Only the official host asks Google's updater for the client version: a relay-bound channel keeps the
++			// pinned fallback instead of reaching past its gateway.
++			if (model.provider === "google-antigravity") await ensureAntigravityVersion(options?.fetch ?? fetch, options?.signal);
+ 			// Antigravity mirrors the native Go client: no `Accept`, gzip only, and
+ 			// no Claude-thinking beta on Claude 5.x (the compat flag scopes it).
+ 			const requestHeaders = {
+@@ -813,6 +817,8 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
+ 						abortSignal: options?.signal,
+ 					},
+ 				);
++				const cgsUsage = model.provider === "cgs-antigravity";
++				let webSearch = 0;
+ 				for await (const chunk of chunks) {
+ 					if (chunk.error) {
+ 						const detail =
+@@ -922,6 +928,20 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
+ 					if (responseData.usageMetadata) {
+ 						output.usage = mapGoogleUsage(responseData.usageMetadata);
+ 						calculateCost(model, output.usage, output.timestamp);
++						// The CGS estimator needs an explicit split, including zero thoughts.
++						if (cgsUsage) output.usage.reasoningTokens ??= 0;
++					}
++					if (cgsUsage) {
++						let reportedSearches = 0;
++						for (const entry of responseData.candidates ?? []) {
++							const queries = entry.groundingMetadata?.webSearchQueries;
++							if (!Array.isArray(queries)) continue;
++							for (const query of queries) {
++								if (typeof query === "string" && query.trim()) reportedSearches++;
++							}
++						}
++						webSearch = Math.max(webSearch, reportedSearches);
++						if (webSearch > 0) output.usage.server = { webSearch };
+ 					}
+ 				}
+ 
+diff --git a/packages/ai/src/providers/openai-codex-responses.ts b/packages/ai/src/providers/openai-codex-responses.ts
+index cb691b3..c76afa8 100644
+--- a/packages/ai/src/providers/openai-codex-responses.ts
++++ b/packages/ai/src/providers/openai-codex-responses.ts
+@@ -26,6 +26,7 @@ import {
+ } from "@oh-my-pi/pi-utils";
+ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
+ import * as AIError from "../error";
++import { cgsReplayForbidden } from "../cgs-inference";
+ import { parseToolCallArguments, replayableToolCallArguments } from "../utils/tool-call-arguments";
+ import { getEnvApiKey } from "../env-api-key";
+ import type {
+@@ -786,6 +787,7 @@ class CodexStreamRuntime {
+ 	providerRetryAttempt = 0;
+ 	sawTerminalEvent = false;
+ 	canSafelyReplayWebsocketOverSse = true;
++	cgsWebSearchEvents = 0;
+ 	whitespaceToolCallArgumentsDelta?: CodexWhitespaceToolCallArgumentsDeltaState;
+ 	whitespaceLoopRetries = 0;
+ 
+@@ -817,6 +819,7 @@ class CodexStreamRuntime {
+ 		this.nativeOutputEntries.length = 0;
+ 		this.pendingSummaryDeltas.clear();
+ 		this.cutoffSummaries = createSequentialCutoffSummaryState();
++		this.cgsWebSearchEvents = 0;
+ 	}
+ 
+ 	finalizeNativeOutputItems(): Array<Record<string, unknown>> {
+@@ -2353,6 +2356,12 @@ class CodexStreamProcessor {
+ 			return firstTokenTime;
+ 		}
+ 
++		if (eventType === "response.web_search_call.completed" && this.model.provider === "cgs-codex") {
++			this.runtime.cgsWebSearchEvents++;
++			output.usage.server = { webSearch: this.runtime.cgsWebSearchEvents };
++			return firstTokenTime;
++		}
++
+ 		if (eventType === "response.completed" || eventType === "response.done" || eventType === "response.incomplete") {
+ 			this.#handleResponseCompleted(rawEvent);
+ 			return firstTokenTime;
+@@ -2617,6 +2626,19 @@ class CodexStreamProcessor {
+ 		const endTurn = response && "end_turn" in response ? response.end_turn : undefined;
+ 
+ 		populateResponsesUsageFromResponse(output, usage);
++		if (model.provider === "cgs-codex") {
++			let reportedSearches = 0;
++			if (response && "output" in response && Array.isArray(response.output)) {
++				for (const item of response.output) {
++					const search = asRecord(item);
++					if (search?.type === "web_search_call" && (search.status === undefined || search.status === "completed")) {
++						reportedSearches++;
++					}
++				}
++			}
++			const webSearch = Math.max(runtime.cgsWebSearchEvents, reportedSearches);
++			if (webSearch > 0) output.usage.server = { webSearch };
++		}
+ 		recordCodexTurnUsageDiagnostics(runtime.websocketState, usage, output.usage);
+ 		if (responseId) {
+ 			output.responseId = responseId;
+@@ -2709,6 +2731,7 @@ class CodexStreamProcessor {
+ 	}
+ 
+ 	async #recoverStreamError(error: unknown): Promise<boolean> {
++		if (cgsReplayForbidden()) return false;
+ 		if (
+ 			error instanceof CodexSteerCommitError &&
+ 			this.runtime.websocketState &&
+diff --git a/packages/ai/src/providers/openai-completions.ts b/packages/ai/src/providers/openai-completions.ts
+index ac416c0..bb6b6c1 100644
+--- a/packages/ai/src/providers/openai-completions.ts
++++ b/packages/ai/src/providers/openai-completions.ts
+@@ -1058,6 +1058,10 @@ const streamOpenAICompletionsOnce = (
+ 				activeReasoningEffortFallbackKey = reasoningEffortFallbackKey;
+ 				const replacedParams = await options?.onPayload?.(params, model);
+ 				if (replacedParams !== undefined) params = replacedParams as typeof params;
++				if (model.capabilities?.instant) {
++					const wire = params as unknown as Record<string, unknown>;
++					for (const key of ["reasoning_effort", "reasoning", "thinking", "enable_thinking", "thinking_budget"]) delete wire[key];
++				}
+ 				activeRequestParams = params;
+ 				rawRequestDump = {
+ 					provider: model.provider,
+@@ -1086,6 +1090,7 @@ const streamOpenAICompletionsOnce = (
+ 						body: params,
+ 						signal: requestSignal,
+ 						maxAttempts: options?.maxHttpAttempts,
++						shouldRetryResponse: model.capabilities?.instant ? () => false : undefined,
+ 						fetch: wrapFetchForCopilotFallback(
+ 							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
+ 							model.provider === "github-copilot",
+@@ -2045,6 +2050,9 @@ const streamOpenAICompletionsOnce = (
+ 			});
+ 			output.stopReason = result.stopReason;
+ 			output.errorStatus = result.status;
++			if (model.capabilities?.instant && capturedErrorResponse) {
++				output.errorCode = AIError.OpenAIHttpError.parseEnvelope(capturedErrorResponse.bodyJson, capturedErrorResponse.bodyText).code;
++			}
+ 			if (error instanceof OpenAIHttpError && AIError.isTransientStatus(result.status)) {
+ 				transportExhaustedMessages.add(output);
+ 			}
+diff --git a/packages/ai/src/registry/oauth/index.ts b/packages/ai/src/registry/oauth/index.ts
+index f7da389..38fc88f 100644
+--- a/packages/ai/src/registry/oauth/index.ts
++++ b/packages/ai/src/registry/oauth/index.ts
+@@ -31,6 +31,8 @@ const builtInOAuthProviders: OAuthProviderInfo[] = PROVIDER_REGISTRY.filter(
+ 	storeCredentialsAs: provider.storeCredentialsAs,
+ }));
+ 
++/** Id the CGS extension registers its login under (cgscli plugin/omp-extension); listed first by {@link getOAuthProviders}. */
++const CGS_PROVIDER_ID = "cgs";
+ const customOAuthProviders = new Map<string, OAuthProviderInterface>();
+ 
+ /** Paused provider ids the end user turned back on (see {@link setUnpausedProviders}). */
+@@ -263,7 +265,10 @@ export function getOAuthProviders(): OAuthProviderInfo[] {
+ 	const builtIns = builtInOAuthProviders.filter(
+ 		provider => !customOAuthProviders.has(provider.id) && providerPauseReason(provider.id) === undefined,
+ 	);
+-	return [...builtIns, ...customProviders];
++	// The CGS build's own sign-in is always the first entry; the selector, `omp login` and the setup scene all take their order from here.
++	const all = [...builtIns, ...customProviders];
++	const cgs = all.findIndex(provider => provider.id === CGS_PROVIDER_ID);
++	return cgs > 0 ? [all[cgs], ...all.slice(0, cgs), ...all.slice(cgs + 1)] : all;
+ }
+ 
+ /** Provider id that stores `providerId`'s credentials: login aliases (`openai-codex-device`) map to their target (`openai-codex`). */
+diff --git a/packages/ai/src/stream.ts b/packages/ai/src/stream.ts
+index 16662b9..a3caf2c 100644
+--- a/packages/ai/src/stream.ts
++++ b/packages/ai/src/stream.ts
+@@ -18,6 +18,8 @@ import {
+ } from "@oh-my-pi/pi-catalog/model-thinking";
+ import { $env, logger } from "@oh-my-pi/pi-utils";
+ import { getCustomApi } from "./api-registry";
++import { withCgsSessionIdentity } from "./cgs-session";
++import { cgsInference, cgsReplayForbidden, newCgsInference } from "./cgs-inference";
+ import {
+ 	type ApiKeyResolution,
+ 	createAuthRetryKeyState,
+@@ -418,6 +420,9 @@ export function stream<TApi extends Api>(
+ 	context: Context,
+ 	options?: OptionsForApi<TApi>,
+ ): AssistantMessageEventStream {
++	if (model.provider.startsWith("cgs-") && !cgsInference.getStore()) {
++		return cgsInference.run(newCgsInference(options?.maxHttpAttempts), () => stream(model, context, options));
++	}
+ 	if (model.resolveHeaders) {
+ 		return withResolvedModelHeaders(model, options?.signal, resolvedModel => stream(resolvedModel, context, options));
+ 	}
+@@ -455,7 +460,7 @@ function streamDispatch<TApi extends Api>(
+ 	assertProviderEnabled(model.provider);
+ 	const requestOptions = withSupportedSamplingParams(
+ 		model,
+-		withTransportFetch(model, (options || {}) as StreamOptions),
++		withTransportFetch(model, withCgsSessionIdentity(model.provider, (options || {}) as StreamOptions)),
+ 	) as OptionsForApi<TApi>;
+ 	assertExplicitOpenAIResponsesPromptCacheSupport(model, requestOptions);
+ 
+@@ -786,6 +791,9 @@ export function streamSimple<TApi extends Api>(
+ 	context: Context,
+ 	options?: SimpleStreamOptions,
+ ): AssistantMessageEventStream {
++	if (model.provider.startsWith("cgs-") && !cgsInference.getStore()) {
++		return cgsInference.run(newCgsInference(options?.maxHttpAttempts), () => streamSimple(model, context, options));
++	}
+ 	const sessionOptions = withInferenceSessionId(options);
+ 	// Requests without an effort keep unknown thinking controls off the wire.
+ 	const effortRequested =
+@@ -888,6 +896,7 @@ function streamSimpleRequest<TApi extends Api>(
+ 					if (
+ 						!emittedReplayUnsafeEvent &&
+ 						event.type === "error" &&
++						!cgsReplayForbidden() &&
+ 						isRetryableUpstreamError(
+ 							model,
+ 							event.error,
+@@ -916,6 +925,7 @@ function streamSimpleRequest<TApi extends Api>(
+ 			} catch (error) {
+ 				if (
+ 					!emittedReplayUnsafeEvent &&
++					!cgsReplayForbidden() &&
+ 					isRetryableUpstreamError(
+ 						model,
+ 						error,
+diff --git a/packages/ai/src/types.ts b/packages/ai/src/types.ts
+index d464b5d..069a53c 100644
+--- a/packages/ai/src/types.ts
++++ b/packages/ai/src/types.ts
+@@ -1456,6 +1456,9 @@ export interface AssistantMessage {
+ 	stopReason: StopReason;
+ 	stopDetails?: StopDetails | null;
+ 	errorMessage?: string;
++	errorCode?: string;
++	/** CGS has stopped automatic replay of this request. */
++	retryStopped?: boolean;
+ 	/** Stable recovery-classification text when errorMessage includes display-only diagnostics. */
+ 	errorClassificationMessage?: string;
+ 	/** True only when an exact request-body-read timeout failed on a full Responses replay, not a previous-response delta. */
+diff --git a/packages/ai/src/usage.ts b/packages/ai/src/usage.ts
+index 93ed65c..bd64b62 100644
+--- a/packages/ai/src/usage.ts
++++ b/packages/ai/src/usage.ts
+@@ -6,7 +6,7 @@
+  */
+ import { type } from "@oh-my-pi/omptype";
+ import type { FetchImpl, Provider, ServiceTier } from "./types";
+-export type UsageUnit = "percent" | "tokens" | "requests" | "credits" | "usd" | "minutes" | "bytes" | "unknown";
++export type UsageUnit = "percent" | "tokens" | "requests" | "credits" | "usd" | "currency" | "minutes" | "bytes" | "unknown";
+ 
+ export type UsageStatus = "ok" | "warning" | "exhausted" | "unknown";
+ 
+@@ -294,7 +294,7 @@ export interface ClientUsageSummary {
+ // ─── Zod schemas (wire-shape validation for the broker `/v1/usage` endpoint) ─
+ 
+ export const usageUnitSchema = type(
+-	"'percent' | 'tokens' | 'requests' | 'credits' | 'usd' | 'minutes' | 'bytes' | 'unknown'",
++	"'percent' | 'tokens' | 'requests' | 'credits' | 'usd' | 'currency' | 'minutes' | 'bytes' | 'unknown'",
+ );
+ export const usageStatusSchema = type("'ok' | 'warning' | 'exhausted' | 'unknown'");
+ 
+diff --git a/packages/ai/src/utils/block-symbols.ts b/packages/ai/src/utils/block-symbols.ts
+index 8693521..da669f2 100644
+--- a/packages/ai/src/utils/block-symbols.ts
++++ b/packages/ai/src/utils/block-symbols.ts
+@@ -222,3 +222,12 @@ export function setContextHistoryIndex(message: ContextHistoryIndexCarrier, inde
+ export function clearContextHistoryIndex(message: ContextHistoryIndexCarrier): void {
+ 	delete message[kContextHistoryIndex];
+ }
++
++/** Private CGS extension hook; supplies presentation data, never executors or arguments. */
++export const kUnknownToolGuidance = Symbol.for("cgscli.unknownToolGuidance");
++
++/** Per-response copy of the wire roster, retained across message spreads but not JSON. */
++export const kRequestToolRoster = Symbol("provider.message.requestToolRoster");
++export type RequestToolRosterCarrier = object & {
++	[kRequestToolRoster]?: readonly Readonly<{ name: string; description?: string }>[];
++};
+diff --git a/packages/ai/src/utils/empty-completion-retry.ts b/packages/ai/src/utils/empty-completion-retry.ts
+index b538d8b..77b2ffd 100644
+--- a/packages/ai/src/utils/empty-completion-retry.ts
++++ b/packages/ai/src/utils/empty-completion-retry.ts
+@@ -14,6 +14,7 @@
+  * classifier and are separately bounded by the caller's policy.
+  */
+ import * as AIError from "../error";
++import { cgsReplayForbidden } from "../cgs-inference";
+ import type { AssistantMessage, AssistantMessageEvent, Context } from "../types";
+ import { AssistantMessageEventStream } from "./event-stream";
+ import { waitForRetry } from "./retry-wait";
+@@ -179,7 +180,7 @@ export function withReplaySafeStreamRetry<M, O extends StreamRetryOptions>(
+ 				providerErrorRetries++;
+ 			}
+ 
+-			if (delayMs !== undefined && !signal?.aborted) {
++			if (delayMs !== undefined && !signal?.aborted && !cgsReplayForbidden()) {
+ 				try {
+ 					await waitForRetry(options?.providerRetryWait, delayMs, signal);
+ 				} catch (waitError) {
+diff --git a/packages/ai/src/utils/event-stream.ts b/packages/ai/src/utils/event-stream.ts
+index 3969085..6cda1d4 100644
+--- a/packages/ai/src/utils/event-stream.ts
++++ b/packages/ai/src/utils/event-stream.ts
+@@ -1,4 +1,5 @@
+ import * as AIError from "../error";
++import { cgsFailure, cgsInference } from "../cgs-inference";
+ import type { AssistantMessage, AssistantMessageEvent } from "../types";
+ 
+ /** Anything a stream watchdog can consult for in-flight consumer-side local work. */
+@@ -215,14 +216,30 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
+ 	}
+ }
+ 
++const cgsUsagePriced = new WeakSet<AssistantMessage>();
++
++function priceCgsUsage(message: AssistantMessage): void {
++	const { provider } = message;
++	if (provider !== "cgs-claude" && provider !== "cgs-codex" &&
++		provider !== "cgs-openai" && provider !== "cgs-antigravity") return;
++	if (cgsUsagePriced.has(message)) return;
++	const priceUsage: unknown = Reflect.get(globalThis, Symbol.for("cgscli.priceUsage"));
++	if (typeof priceUsage === "function") {
++		cgsUsagePriced.add(message);
++		priceUsage(message);
++	}
++}
++
+ export class AssistantMessageEventStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
+ 	constructor() {
+ 		super(
+ 			event => event.type === "done" || event.type === "error",
+ 			event => {
+ 				if (event.type === "done") {
++					priceCgsUsage(event.message);
+ 					return event.message;
+ 				} else if (event.type === "error") {
++					priceCgsUsage(event.error);
+ 					return event.error;
+ 				}
+ 				throw new AIError.ProviderResponseError("Unexpected event type for final result", { kind: "envelope" });
+@@ -233,7 +250,14 @@ export class AssistantMessageEventStream extends EventStream<AssistantMessageEve
+ 	override push(event: AssistantMessageEvent): void {
+ 		if (this.done) return;
+ 
++		const state = cgsInference.getStore();
++		if (state && (event.type === "image_end" || event.type === "toolcall_end" ||
++			((event.type === "text_delta" || event.type === "thinking_delta" || event.type === "toolcall_delta") && event.delta.length) ||
++			((event.type === "text_end" || event.type === "thinking_end") && event.content.length))) {
++			state.unsafe = true;
++		}
+ 		if (event.type === "error" && event.error.stopReason === "error") {
++			cgsFailure(event.error, state);
+ 			AIError.classifyMessage(event.error);
+ 		}
+ 
+@@ -251,8 +275,10 @@ export class AssistantMessageEventStream extends EventStream<AssistantMessageEve
+ 		this.done = true;
+ 		if (result !== undefined) {
+ 			if (result.stopReason === "error") {
++				cgsFailure(result);
+ 				AIError.classifyMessage(result);
+ 			}
++			priceCgsUsage(result);
+ 			this.resultSettled = true;
+ 			this.resolveFinalResult(result);
+ 		} else if (!this.resultSettled) {
+diff --git a/packages/ai/test/auth-storage-oauth-refresh-race.test.ts b/packages/ai/test/auth-storage-oauth-refresh-race.test.ts
+index bd8ebac..c4d5a04 100644
+--- a/packages/ai/test/auth-storage-oauth-refresh-race.test.ts
++++ b/packages/ai/test/auth-storage-oauth-refresh-race.test.ts
+@@ -28,6 +28,15 @@ describe("AuthStorage OAuth refresh race", () => {
+ 		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-auth-oauth-race-"));
+ 		store = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+ 		events = [];
++		oauthUtils.registerOAuthProvider({
++			id: "unit-refresh-race", name: "Refresh race", sourceId: "auth-storage-oauth-refresh-race-test",
++			async login() { throw new Error("unexpected login"); },
++			async refreshToken(credentials) {
++				if (credentials.refresh === "stale-refresh") throw new Error('HTTP 400 invalid_grant {"error":"invalid_grant"}');
++				return credentials;
++			},
++			getApiKey(credentials) { return credentials.access; },
++		});
+ 		authStorage = new AuthStorage(store, {
+ 			onCredentialDisabled: event => {
+ 				events.push(event);
+@@ -53,7 +62,7 @@ describe("AuthStorage OAuth refresh race", () => {
+ 
+ 		// Seed the shared DB with one expired OAuth credential; this simulates the
+ 		// state two cooperating omp processes both load from the persisted row.
+-		await authStorage.credentials.set("anthropic", [
++		await authStorage.credentials.set("unit-refresh-race", [
+ 			{
+ 				type: "oauth",
+ 				access: "stale-access",
+@@ -61,7 +70,7 @@ describe("AuthStorage OAuth refresh race", () => {
+ 				expires: Date.now() - 60_000,
+ 			},
+ 		]);
+-		const storedBefore = store.listAuthCredentials("anthropic");
++		const storedBefore = store.listAuthCredentials("unit-refresh-race");
+ 		expect(storedBefore).toHaveLength(1);
+ 		const credentialId = storedBefore[0]!.id;
+ 
+@@ -77,28 +86,19 @@ describe("AuthStorage OAuth refresh race", () => {
+ 
+ 		// Mock mirrors Anthropic: only the stale refresh token is rejected, because
+ 		// real rotation invalidates the previous refresh token on use.
+-		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async (provider, creds) => {
+-			const credential = creds[provider];
+-			if (credential?.refresh === "stale-refresh") {
+-				throw new Error(
+-					'HTTP 400 invalid_grant {"error":"invalid_grant","error_description":"Refresh token not found or invalid"}',
+-				);
+-			}
+-			return { newCredentials: credential!, apiKey: credential!.access };
+-		});
+ 
+ 		await withEnv(SUPPRESS_ANTHROPIC_ENV, async () => {
+-			const apiKey = await authStorage!.keys.get("anthropic", "session-race");
++			const apiKey = await authStorage!.keys.get("unit-refresh-race", "session-race");
+ 
+ 			// We should have picked up the rotated credential instead of disabling
+ 			// the row that the peer just updated.
+ 			expect(apiKey).toBe("fresh-access-from-peer");
+ 			expect(events).toHaveLength(0);
+-			expect(authStorage!.credentials.has("anthropic")).toBe(true);
++			expect(authStorage!.credentials.has("unit-refresh-race")).toBe(true);
+ 
+ 			// The row must still be active in storage; before the fix it would be
+ 			// soft-deleted with disabled_cause set to the invalid_grant error.
+-			const stored = store!.listAuthCredentials("anthropic");
++			const stored = store!.listAuthCredentials("unit-refresh-race");
+ 			expect(stored).toHaveLength(1);
+ 			expect(stored[0]?.id).toBe(credentialId);
+ 			expect(stored[0]?.credential.type).toBe("oauth");
+@@ -111,7 +111,7 @@ describe("AuthStorage OAuth refresh race", () => {
+ 	test("does not disable when peer rotates between pre-check and CAS disable", async () => {
+ 		if (!authStorage || !store) throw new Error("test setup failed");
+ 
+-		await authStorage.credentials.set("anthropic", [
++		await authStorage.credentials.set("unit-refresh-race", [
+ 			{
+ 				type: "oauth",
+ 				access: "stale-access",
+@@ -119,7 +119,7 @@ describe("AuthStorage OAuth refresh race", () => {
+ 				expires: Date.now() - 60_000,
+ 			},
+ 		]);
+-		const storedBefore = store.listAuthCredentials("anthropic");
++		const storedBefore = store.listAuthCredentials("unit-refresh-race");
+ 		expect(storedBefore).toHaveLength(1);
+ 		const credentialId = storedBefore[0]!.id;
+ 
+@@ -127,15 +127,6 @@ describe("AuthStorage OAuth refresh race", () => {
+ 		// refresh token to our snapshot will therefore see the SAME stale token
+ 		// and fall through to the disable. We then race a peer rotation into the
+ 		// window between the pre-check and the CAS, which the CAS must detect.
+-		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async (provider, creds) => {
+-			const credential = creds[provider];
+-			if (credential?.refresh === "stale-refresh") {
+-				throw new Error(
+-					'HTTP 400 invalid_grant {"error":"invalid_grant","error_description":"Refresh token not found or invalid"}',
+-				);
+-			}
+-			return { newCredentials: credential!, apiKey: credential!.access };
+-		});
+ 
+ 		const sharedStore = store;
+ 		const originalTryDisable = sharedStore.tryDisableAuthCredentialIfMatches.bind(sharedStore);
+@@ -155,7 +146,7 @@ describe("AuthStorage OAuth refresh race", () => {
+ 			});
+ 
+ 		await withEnv(SUPPRESS_ANTHROPIC_ENV, async () => {
+-			const apiKey = await authStorage!.keys.get("anthropic", "session-cas-race");
++			const apiKey = await authStorage!.keys.get("unit-refresh-race", "session-cas-race");
+ 
+ 			// CAS lost → reload → pick up the peer-rotated credential.
+ 			expect(apiKey).toBe("fresh-access-from-peer");
+@@ -163,7 +154,7 @@ describe("AuthStorage OAuth refresh race", () => {
+ 			expect(tryDisableSpy).toHaveBeenCalled();
+ 
+ 			// Row must still be active, with the peer's rotated tokens.
+-			const stored = sharedStore.listAuthCredentials("anthropic");
++			const stored = sharedStore.listAuthCredentials("unit-refresh-race");
+ 			expect(stored).toHaveLength(1);
+ 			expect(stored[0]?.id).toBe(credentialId);
+ 			expect(stored[0]?.credential.type).toBe("oauth");
+@@ -179,7 +170,7 @@ describe("AuthStorage OAuth refresh race", () => {
+ 
+ 		// Single-process scenario: refresh genuinely fails and no peer updated the
+ 		// row. The credential should still be soft-deleted.
+-		await authStorage.credentials.set("anthropic", [
++		await authStorage.credentials.set("unit-refresh-race", [
+ 			{
+ 				type: "oauth",
+ 				access: "expired-access",
+@@ -188,12 +179,9 @@ describe("AuthStorage OAuth refresh race", () => {
+ 			},
+ 		]);
+ 
+-		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async () => {
+-			throw new Error('invalid_grant {"error":"invalid_grant"}');
+-		});
+ 
+ 		await withEnv(SUPPRESS_ANTHROPIC_ENV, async () => {
+-			const apiKey = await authStorage!.keys.get("anthropic", "session-real-failure");
++			const apiKey = await authStorage!.keys.get("unit-refresh-race", "session-real-failure");
+ 
+ 			expect(apiKey).toBeUndefined();
+ 			expect(events).toHaveLength(1);
+diff --git a/packages/ai/test/cgs-price-usage.test.ts b/packages/ai/test/cgs-price-usage.test.ts
+new file mode 100644
+index 0000000..8bd7217
+--- /dev/null
++++ b/packages/ai/test/cgs-price-usage.test.ts
+@@ -0,0 +1,50 @@
++import { expect, test } from "bun:test";
++import type { AssistantMessage } from "../src/types";
++import { AssistantMessageEventStream } from "../src/utils/event-stream";
++
++function message(provider: string): AssistantMessage {
++	return {
++		role: "assistant",
++		provider,
++		api: "anthropic-messages",
++		model: "a",
++		content: [],
++		stopReason: "stop",
++		timestamp: 0,
++		usage: {
++			input: 0,
++			output: 0,
++			cacheRead: 0,
++			cacheWrite: 0,
++			totalTokens: 0,
++			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
++		},
++	};
++}
++
++test("finalizes a CGS estimate once, before result or terminal consumers run", async () => {
++	const key = Symbol.for("cgscli.priceUsage");
++	const prior: unknown = Reflect.get(globalThis, key);
++	let calls = 0;
++	Reflect.set(globalThis, key, (value: AssistantMessage) => {
++		calls++;
++		value.usage.cost.total = 3;
++	});
++	try {
++		const stream = new AssistantMessageEventStream();
++		const done = message("cgs-claude");
++		stream.push({ type: "done", reason: "stop", message: done });
++		stream.end(done);
++		expect((await stream.result()).usage.cost.total).toBe(3);
++		const forwarded = new AssistantMessageEventStream();
++		forwarded.end(done);
++		expect(calls).toBe(1);
++		const other = new AssistantMessageEventStream();
++		other.end(message("anthropic"));
++		expect((await other.result()).usage.cost.total).toBe(0);
++		expect(calls).toBe(1);
++	} finally {
++		if (prior === undefined) Reflect.deleteProperty(globalThis, key);
++		else Reflect.set(globalThis, key, prior);
++	}
++});
+diff --git a/packages/ai/test/cgs-session.test.ts b/packages/ai/test/cgs-session.test.ts
+new file mode 100644
+index 0000000..c07aa03
+--- /dev/null
++++ b/packages/ai/test/cgs-session.test.ts
+@@ -0,0 +1,75 @@
++import { afterEach, describe, expect, it } from "bun:test";
++import { withCgsSessionIdentity } from "../src/cgs-session";
++import { ANTHROPIC_PROVIDER_SESSION_STATE_KEY, anthropicProviderSessionStateKey } from "../src/providers/anthropic-state";
++import { getAntigravityProviderSessionState } from "../src/providers/google-gemini-cli";
++import type { ProviderSessionState } from "../src/types";
++
++const HOOK = Symbol.for("cgscli.sessionIdentity");
++type States = Map<string, ProviderSessionState>;
++
++/** The resolver cgsconnect installs: per channel epoch, a different wire id per base session. */
++function install(epochs: Record<string, number>): void {
++	Reflect.set(globalThis, HOOK, (provider: string, base: string) => ((epochs[provider] ?? 0) === 0 ? base : `${base}#${provider}#${epochs[provider]}`));
++}
++
++afterEach(() => {
++	Reflect.deleteProperty(globalThis, HOOK);
++});
++
++function claudeThreads(states: States): Map<string, unknown> {
++	const state = { close: () => {}, threads: new Map<string, unknown>([["t1", {}]]) };
++	states.set(anthropicProviderSessionStateKey("http://cgsconnect.invalid", "claude-haiku-5-5"), state);
++	return state.threads;
++}
++
++describe("CGS session identity switch (cgscli patch P9)", () => {
++	it("leaves other providers and a missing resolver alone", () => {
++		const options = { sessionId: "s1", providerSessionState: new Map() as States };
++		expect(withCgsSessionIdentity("cgs-claude", options)).toBe(options);
++		install({ anthropic: 3, "cgs-claude": 3 });
++		expect(withCgsSessionIdentity("anthropic", options)).toBe(options);
++	});
++
++	it("puts the channel's current wire id on the request, and keeps it while the epoch holds", () => {
++		const options = { sessionId: "s1", providerSessionState: new Map() as States };
++		install({});
++		expect(withCgsSessionIdentity("cgs-claude", options).sessionId).toBe("s1");
++		install({ "cgs-claude": 1 });
++		expect(withCgsSessionIdentity("cgs-claude", options).sessionId).toBe("s1#cgs-claude#1");
++		expect(withCgsSessionIdentity("cgs-claude", options).sessionId).toBe("s1#cgs-claude#1");
++		expect(withCgsSessionIdentity("cgs-codex", options).sessionId).toBe("s1");
++	});
++
++	it("a new identity clears what the old one left: Claude threads and Antigravity ids, never the endpoint", () => {
++		const states: States = new Map();
++		const threads = claudeThreads(states);
++		const agy = getAntigravityProviderSessionState(states)!;
++		Object.assign(agy, { lastGoodEndpoint: "http://e", agentId: "a", trajectoryId: "t", sessionId: "7", stepIndex: 4, requestCount: 2, lastExecutionId: "x" });
++		install({});
++		withCgsSessionIdentity("cgs-claude", { sessionId: "s1", providerSessionState: states });
++		expect(threads.size).toBe(1); // a first sighting only records
++		install({ "cgs-claude": 1 });
++		withCgsSessionIdentity("cgs-claude", { sessionId: "s1", providerSessionState: states });
++		expect(threads.size).toBe(0);
++		expect(agy).toMatchObject({ lastGoodEndpoint: "http://e", agentId: undefined, trajectoryId: undefined, sessionId: undefined, stepIndex: undefined, requestCount: undefined, lastExecutionId: undefined });
++		// later calls in the same epoch do not clear again
++		threads.set("t2", {});
++		withCgsSessionIdentity("cgs-claude", { sessionId: "s1", providerSessionState: states });
++		expect(threads.size).toBe(1);
++	});
++
++	it("the main agent and a subagent (own session id, own state map) both follow the switch", () => {
++		const main: States = new Map();
++		const sub: States = new Map();
++		const mainThreads = claudeThreads(main);
++		const subThreads = claudeThreads(sub);
++		install({});
++		withCgsSessionIdentity("cgs-claude", { sessionId: "main", providerSessionState: main });
++		withCgsSessionIdentity("cgs-claude", { sessionId: "sub", providerSessionState: sub });
++		install({ "cgs-claude": 1 });
++		expect(withCgsSessionIdentity("cgs-claude", { sessionId: "main", providerSessionState: main }).sessionId).toBe("main#cgs-claude#1");
++		expect(withCgsSessionIdentity("cgs-claude", { sessionId: "sub", providerSessionState: sub }).sessionId).toBe("sub#cgs-claude#1");
++		expect([mainThreads.size, subThreads.size]).toEqual([0, 0]);
++		expect(ANTHROPIC_PROVIDER_SESSION_STATE_KEY).toBe("anthropic-messages");
++	});
++});
+diff --git a/packages/ai/test/oauth-cgs-first.test.ts b/packages/ai/test/oauth-cgs-first.test.ts
+new file mode 100644
+index 0000000..b1ecb77
+--- /dev/null
++++ b/packages/ai/test/oauth-cgs-first.test.ts
+@@ -0,0 +1,19 @@
++import { afterEach, expect, test } from "bun:test";
++import { getOAuthProviders, registerOAuthProvider, unregisterOAuthProvider } from "../src/registry/oauth";
++
++afterEach(() => unregisterOAuthProvider("cgs"));
++
++const cgs = { id: "cgs", name: "Cicori Good Service", login: async () => "k" } as never;
++
++test("an extension-registered cgs login is listed first; the other entries keep their order", () => {
++	const before = getOAuthProviders().map(p => p.id);
++	registerOAuthProvider(cgs);
++	const after = getOAuthProviders().map(p => p.id);
++	expect(after[0]).toBe("cgs");
++	expect(after.slice(1)).toEqual(before);
++});
++
++test("without a cgs login the list is unchanged", () => {
++	const ids = getOAuthProviders().map(p => p.id);
++	expect(ids).not.toContain("cgs");
++});
+diff --git a/packages/ai/test/vercel-gateway-attribution.test.ts b/packages/ai/test/vercel-gateway-attribution.test.ts
+index 8b60371..240a7dc 100644
+--- a/packages/ai/test/vercel-gateway-attribution.test.ts
++++ b/packages/ai/test/vercel-gateway-attribution.test.ts
+@@ -47,7 +47,7 @@ describe("Vercel AI Gateway app attribution", () => {
+ 			expect([model.api, headers.get("http-referer"), headers.get("x-title")]).toEqual([
+ 				model.api,
+ 				"https://omp.sh/",
+-				"omp",
++				"cgs",
+ 			]);
+ 		}
+ 	});
+diff --git a/packages/mnemopi/test/optional-embeddings.test.ts b/packages/mnemopi/test/optional-embeddings.test.ts
+index 7bcb79d..36c1243 100644
+--- a/packages/mnemopi/test/optional-embeddings.test.ts
++++ b/packages/mnemopi/test/optional-embeddings.test.ts
+@@ -179,7 +179,7 @@ describe("optional embeddings", () => {
+ 				expect(request.headers.get("content-type")).toBe("application/json");
+ 				expect(request.headers.get("user-agent")).toBe(`omp/${packageJson.version}`);
+ 				expect(request.headers.get("http-referer")).toBe("https://omp.sh/");
+-				expect(request.headers.get("x-openrouter-title")).toBe("omp");
++				expect(request.headers.get("x-openrouter-title")).toBe("cgs");
+ 				expect(request.headers.get("x-openrouter-categories")).toBe("cli-agent");
+ 				expect(request.headers.get("x-title")).toBeNull();
+ 				expect(request.headers.get("authorization")).toBeNull();
+-- 
+2.47.3

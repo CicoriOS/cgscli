@@ -1,0 +1,103 @@
+From c3b330c814d668f18bb81c3df1e65fa1f959fcca Mon Sep 17 00:00:00 2001
+From: Creeper23456 <Creeper23456@outlook.com>
+Date: Sun, 13 Dec 2026 23:59:02 +0800
+Subject: [PATCH 05/13] stats
+
+Reason: Keep externally billed CGS calls out of local dollar totals.
+Upstream: not submitted; distribution integration (P7, P17).
+Remove-when: stats distinguish external currency and billing.
+---
+ .../src/client/routes/FrustrationRoute.tsx    |  2 +-
+ packages/stats/src/db.ts                      |  2 +
+ packages/stats/src/frustration.ts             |  2 +-
+ packages/stats/test/cgs-cost.test.ts          | 40 +++++++++++++++++++
+ 4 files changed, 44 insertions(+), 2 deletions(-)
+ create mode 100644 packages/stats/test/cgs-cost.test.ts
+
+diff --git a/packages/stats/src/client/routes/FrustrationRoute.tsx b/packages/stats/src/client/routes/FrustrationRoute.tsx
+index 7854ffa..81e80e2 100644
+--- a/packages/stats/src/client/routes/FrustrationRoute.tsx
++++ b/packages/stats/src/client/routes/FrustrationRoute.tsx
+@@ -186,7 +186,7 @@ interface JudgePanelProps {
+ }
+ 
+ const UNAVAILABLE_HINT =
+-	"Judging needs the omp host process: open the dashboard with omp stats and configure a judge model. Until then messages are classified by regex signals.";
++	"Judging needs the omp host process: open the dashboard with cgs stats and configure a judge model. Until then messages are classified by regex signals.";
+ 
+ function JudgePanel({ active, range, judgeAvailable, job, onRunStarted, onRunChanged }: JudgePanelProps) {
+ 	const [modalOpen, setModalOpen] = useState(false);
+diff --git a/packages/stats/src/db.ts b/packages/stats/src/db.ts
+index 62b5008..07a016d 100644
+--- a/packages/stats/src/db.ts
++++ b/packages/stats/src/db.ts
+@@ -694,6 +694,8 @@ interface ResolvedCost {
+ }
+ 
+ function resolveStoredCost(stats: MessageStatsInput): ResolvedCost {
++	// CGS channels are billed by the API relay and shown on its own bill; omp's totals do not count them.
++	if (stats.provider === "cgs" || stats.provider.startsWith("cgs-")) return { cost: ZERO_USAGE_COST, unpriced: false };
+ 	// `usage.cost` is absent when the session entry recorded no price at all, and
+ 	// legacy payloads can carry a partially-populated cost object (e.g. only
+ 	// `total`). The messages table declares every cost_* column as REAL NOT NULL,
+diff --git a/packages/stats/src/frustration.ts b/packages/stats/src/frustration.ts
+index 2f3a992..dabc720 100644
+--- a/packages/stats/src/frustration.ts
++++ b/packages/stats/src/frustration.ts
+@@ -79,7 +79,7 @@ const ATTEMPTS_PER_TEXT = 3;
+ const CIRCUIT_BREAKER_FAILURES = 25;
+ 
+ const NO_PROVIDER_REASON =
+-	"This dashboard was started without a judge (standalone omp-stats). Run `omp stats` to classify.";
++	"This dashboard was started without a judge (standalone omp-stats). Run `cgs stats` to classify.";
+ const NO_MODEL_REASON = "No judge model is available. Configure the `judge` model role.";
+ 
+ let judgeProvider: StatsJudgeProvider | undefined;
+diff --git a/packages/stats/test/cgs-cost.test.ts b/packages/stats/test/cgs-cost.test.ts
+new file mode 100644
+index 0000000..c1de43b
+--- /dev/null
++++ b/packages/stats/test/cgs-cost.test.ts
+@@ -0,0 +1,40 @@
++import { describe, expect, it } from "bun:test";
++import { getRecentRequests, initDb, insertMessageStats } from "@oh-my-pi/omp-stats/db";
++import type { MessageStats } from "@oh-my-pi/omp-stats/types";
++import { installStatsTestIsolation } from "./helpers/temp-agent";
++
++installStatsTestIsolation("@pi-stats-cgs-");
++
++function stats(provider: string, entryId: string): MessageStats {
++	return {
++		sessionFile: "/tmp/cgs-session.jsonl",
++		entryId,
++		folder: "/tmp/project",
++		model: "some-model",
++		provider,
++		api: "anthropic-messages",
++		timestamp: Date.now(),
++		duration: 1000,
++		ttft: 100,
++		stopReason: "stop",
++		errorMessage: null,
++		usage: {
++			input: 1000,
++			output: 500,
++			cacheRead: 0,
++			cacheWrite: 0,
++			totalTokens: 1500,
++			cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, total: 3 },
++		},
++		agentType: "main",
++	} as MessageStats;
++}
++
++describe("CGS channels in omp's totals (cgscli patch P7)", () => {
++	it("records no cost for CGS channels, which the API relay bills; other providers keep theirs", async () => {
++		await initDb();
++		insertMessageStats([stats("anthropic", "a"), stats("cgs-claude", "b"), stats("cgs", "c")]);
++		const cost = Object.fromEntries(getRecentRequests(10).map(row => [row.provider, row.usage.cost.total]));
++		expect(cost).toEqual({ anthropic: 3, "cgs-claude": 0, cgs: 0 });
++	});
++});
+-- 
+2.47.3

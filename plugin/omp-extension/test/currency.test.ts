@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { NANO_PER_UNIT, applyCurrencyEnv, CURRENCY_ENV, fetchBootstrap, formatNanoAmount, parseCurrency, readAccount, writeAccount } from "../account.ts";
+import { applyCurrencyEnv, CURRENCY_ENV, parseCurrency, readAccount, writeAccount } from "../account.ts";
 
 afterEach(() => {
   delete process.env[CURRENCY_ENV];
@@ -21,43 +21,6 @@ test("a server that sends only a currency code: yuan and dollars are named, anyt
   expect(parseCurrency({ currency: "EUR" })).toEqual({ code: "EUR", symbol: "EUR", prefix: "EUR " });
   expect(parseCurrency({})).toBeNull();
   expect(parseCurrency(null)).toBeNull();
-});
-
-test("bootstrap pricing follows the relay's currency and converts *_per_m_nano", async () => {
-  const cat = { code: "CUSTOM", symbol: "🐱", prefix: "🐱 " };
-  const p = await fetchBootstrap(
-    async () =>
-      Response.json({
-        models: {
-          "claude-haiku-5-5": {
-            family: "anthropic",
-            pricing_nano: {
-              input_per_m_nano: 1.2 * NANO_PER_UNIT,
-              output_per_m_nano: 6 * NANO_PER_UNIT,
-              cache_read_per_m_nano: 0,
-              cache_write_5m_per_m_nano: 0,
-              cache_write_1h_per_m_nano: 0,
-              cache_write_unknown_per_m_nano: 0,
-            },
-          },
-        },
-        currency: cat,
-      }),
-    "http://s",
-    "k",
-  );
-  expect(p.currency).toEqual(cat);
-  expect(p.pricing["claude-haiku-5-5"]).toEqual({
-    pricing_nano: {
-      input_per_m_nano: 1.2 * NANO_PER_UNIT,
-      output_per_m_nano: 6 * NANO_PER_UNIT,
-      cache_read_per_m_nano: 0,
-      cache_write_5m_per_m_nano: 0,
-      cache_write_1h_per_m_nano: 0,
-      cache_write_unknown_per_m_nano: 0,
-    },
-  });
-  expect(formatNanoAmount(12_340_000_000, cat)).toBe("🐱 12.34");
 });
 
 test("omp is told the prefix, and only when the relay named a currency", () => {

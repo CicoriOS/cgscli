@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { bundleDependencies, ENTRY_SHELLS, PREBUILT_ENTRIES, setBundleVersion, stageExtension } from "../pack-release.ts";
+import { releaseDefines, bundleDependencies, ENTRY_SHELLS, PREBUILT_ENTRIES, setBundleVersion, stageExtension } from "../pack-release.ts";
 
 const manifest = {
   version: "19.2.1",
@@ -103,3 +103,28 @@ test("release stages optional --bench extension only when benchDir is provided",
     await rm(benchDir, { recursive: true, force: true });
    }
  });
+
+test("compiled API binding ignores both runtime variables and only accepts an explicit build origin", async () => {
+  const buildOrigin = "http://127.0.0.1:43210";
+  const runtime = { CGS_BASE_URL: "http://127.0.0.1:9999", CGS_BUILD_BASE_URL: "https://unused.invalid" };
+  const stage = await mkdtemp(path.join(os.tmpdir(), "cgs-binding-"));
+  try {
+    for (const origin of ["", buildOrigin]) {
+      const result = await Bun.build({
+        entrypoints: [path.resolve(import.meta.dir, "../../packages/connect/src/defaults.ts")],
+        target: "bun", outdir: stage, naming: origin ? "test.js" : "official.js",
+        define: releaseDefines({ CGS_BASE_URL: runtime.CGS_BASE_URL, CGS_BUILD_BASE_URL: origin && origin + "/" }),
+      });
+      const api = await import(result.outputs[0]!.path);
+      expect(api.logicalOrigin(runtime)).toBe(origin || "https://ai.cicori.com");
+      expect(api.candidatesFrom(runtime)).toEqual(origin ? [origin] : api.DEFAULT_CANDIDATES);
+      expect(api.candidatesFrom(runtime)).not.toContain(runtime.CGS_BASE_URL);
+      expect(api.hasCustomBaseUrl(runtime)).toBe(Boolean(origin));
+    }
+    for (const invalid of ["invalid", "ftp://localhost", "https://example.org/path"]) {
+      expect(() => releaseDefines({ CGS_BUILD_BASE_URL: invalid })).toThrow("CGS_BUILD_BASE_URL");
+    }
+  } finally {
+    await rm(stage, { recursive: true, force: true });
+  }
+});

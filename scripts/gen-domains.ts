@@ -90,8 +90,7 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const check = args.includes("--check");
   const at = args.indexOf("--base");
-  const base = (at >= 0 ? args[at + 1] : undefined)?.trim() || process.env.CGS_BASE_URL?.trim() || DEFAULT_BASE;
-
+  const base = (at >= 0 ? args[at + 1] : undefined)?.trim() || DEFAULT_BASE;
   if (check) {
     const text = fs.readFileSync(TARGET, "utf8");
     const problems = checkText(text);

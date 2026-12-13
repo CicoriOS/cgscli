@@ -27,10 +27,12 @@ export interface ConnectService {
 }
 
 /** cgsconnect as a library inside the omp process: provider traffic leaves through the router or injected gateway transport. */
-export function createConnect(o: RouterOptions & Pick<ProviderHubOptions, "tokenManager" | "transport" | "onUntrustedPackNeeded">): ConnectService {
+export function createConnect(o: RouterOptions & Pick<ProviderHubOptions, "tokenManager" | "transport" | "onUntrustedPackNeeded" | "muxTransport">): ConnectService {
   const router = createRouter(o);
   const hub = createProviderHub({
     router,
+    inferenceDir: o.dataDir,
+    muxTransport: o.muxTransport,
     deviceSeed: deviceSeed(o.dataDir),
     ...(o.tokenManager ? { tokenManager: o.tokenManager } : {}),
     ...(o.transport ? { transport: o.transport } : {}),

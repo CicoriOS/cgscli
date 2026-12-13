@@ -82,7 +82,7 @@ export async function fetchDeviceUsage(
 }
 
 // Minimal structural copies of omp's UsageReport (ai/src/usage.ts); the extension must not import omp internals.
-// `currency` is the unit patch P7 adds to omp (patches/0003).
+// The CGS build adds the `currency` usage unit to omp.
 export interface CgsUsageLimit {
   id: string;
   label: string;

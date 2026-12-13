@@ -1,0 +1,172 @@
+From d3de055537616f81fd1a60d9460418546dd702ee Mon Sep 17 00:00:00 2001
+From: Creeper23456 <Creeper23456@outlook.com>
+Date: Sun, 13 Dec 2026 23:59:14 +0800
+Subject: [PATCH 13/13] docs
+
+Reason: Keep published examples and reference material usable with the installed CLI.
+Upstream: not submitted; distribution integration (P14, P11).
+Remove-when: documentation can be generated for a custom executable.
+---
+ README.md                    |  8 --------
+ README.zh-CN.md              |  8 --------
+ docs/agent-hub.md            |  2 +-
+ docs/cli-reference.md        |  7 ++-----
+ docs/rpc.md                  | 11 ++++++-----
+ docs/stream.md               |  2 --
+ docs/user-facing-packages.md | 12 ------------
+ 7 files changed, 9 insertions(+), 41 deletions(-)
+
+diff --git a/README.md b/README.md
+index abda0e1..865a93a 100644
+--- a/README.md
++++ b/README.md
+@@ -184,14 +184,6 @@ Pair a reviewer model to the 'advisor' role and it reads every turn the main age
+ 
+ _[Watch the capture ↗](https://omp.sh/clips/advisor.mp4)_
+ 
+-### 07 · Hand someone the link, they're in.
+-
+-/collab puts your live session on a relay and hands back a link — and a QR. A teammate joins from another terminal with omp join, or just opens it in a browser. Share read-write to pair on the same agent, or /collab view for a read-only link anyone can watch but no one can steer. Frames are sealed client-side; the relay never sees your keys.
+-
+-![omp TUI: /collab view prints 'Collab session started!' with an omp join command, a my.omp.sh browser link, the note 'Anyone with this link can watch the session but cannot prompt the agent', and a large scannable QR code.](https://omp.sh/clips/collab-poster.webp)
+-
+-_[Watch the capture ↗](https://omp.sh/clips/collab.mp4)_
+-
+ ### 08 · Read a pdf on arxiv, why not?
+ 
+ web_search chains twenty-five ranked providers and hands whatever URLs it finds straight to read. Arxiv PDFs, GitHub pages, Stack Overflow threads come back as structured markdown with anchors intact — the same tool surface you use on local files. Cite, follow, quote, never lose where you came from.
+diff --git a/README.zh-CN.md b/README.zh-CN.md
+index 5712597..3b27f0a 100644
+--- a/README.zh-CN.md
++++ b/README.zh-CN.md
+@@ -181,14 +181,6 @@ _[观看录屏 ↗](https://omp.sh/clips/irc.mp4)_
+ 
+ _[观看录屏 ↗](https://omp.sh/clips/advisor.mp4)_
+ 
+-### 07 · 把链接发给别人，他们就进来了。
+-
+-/collab 会把你的实时会话放到中继服务器上，并返回一个链接和二维码。队友可以在另一个终端用 omp join 加入，或者直接在浏览器中打开。以读写方式共享即可结对使用同一个智能体；/collab view 则生成只读链接，任何人都能观看但无法操控。数据帧在客户端加密，中继服务器永远拿不到你的密钥。
+-
+-![omp TUI：/collab view 打印 “Collab session started!”，附带 omp join 命令、my.omp.sh 浏览器链接、提示 “Anyone with this link can watch the session but cannot prompt the agent”，以及一个可扫描的大二维码。](https://omp.sh/clips/collab-poster.webp)
+-
+-_[观看录屏 ↗](https://omp.sh/clips/collab.mp4)_
+-
+ ### 08 · 读一篇 arXiv 上的 PDF？有何不可。
+ 
+ web_search 串联了二十五个按优先级排列的搜索提供商，并把找到的 URL 直接交给 read。arXiv PDF、GitHub 页面、Stack Overflow 帖子都会以结构化 Markdown 返回，锚点完整保留——与处理本地文件使用同一套工具。引用、跟进、摘录，永远不会丢失出处。
+diff --git a/docs/agent-hub.md b/docs/agent-hub.md
+index 12608d9..b12cbf2 100644
+--- a/docs/agent-hub.md
++++ b/docs/agent-hub.md
+@@ -120,4 +120,4 @@ Agent Hub is the human-facing live session view. Adjacent commands and internal
+ 
+ Advisor rows are intentionally excluded from the agent-facing peer roster, `history://` index, and `agent://` messaging workflows.
+ 
+-See also [Task Agent Discovery and Selection](./task-agent-discovery.md), [Collaboration](./collab.md), and [Advisor, WATCHDOG.md, and WATCHDOG.yml](./advisor-watchdog.md).
++See also [Task Agent Discovery and Selection](./task-agent-discovery.md) and [Advisor, WATCHDOG.md, and WATCHDOG.yml](./advisor-watchdog.md).
+diff --git a/docs/cli-reference.md b/docs/cli-reference.md
+index ac30196..9535f0c 100644
+--- a/docs/cli-reference.md
++++ b/docs/cli-reference.md
+@@ -277,7 +277,6 @@ Run `omp <command> --help` for each command's own flags and examples.
+ | `bench`                     | Benchmark models: TTFT/prefill vs decode throughput with p50/p95 across chat, prefill, generation, and prompt-cache workloads, rendered in a live dashboard (`--prefill-bytes` sizes the synthetic prefill input). `--detailed` runs single-user, `--par`-way parallel (aggregate tok/s and scaling), and prefill phases per model.                                                                                                                                                                                                                                                                                    |                                                                                                                                                      |
+ | `browser-relay`             | Run the local CDP relay used by Eval's browser API to drive your own Chrome tabs.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | [computer use](./computer-use.md)                                                                                                                    |
+ | `cleanse`                   | Detect and fix project diagnostics with weighted parallel subagents.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |                                                                                                                                                      |
+-| `collab`                    | List active local Collab hosts without exposing URLs; `collab link <instanceId\|pid>` retrieves a control link (`--view` for view-only).                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | [collab](./collab.md)                                                                                                                                |
+ | `clip`                      | Upload a `/record` recording to live.omp.sh as a public clip and print its URL.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |                                                                                                                                                      |
+ | `commit`                    | Generate a commit message and update changelogs.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |                                                                                                                                                      |
+ | `completions`               | Print a shell completion script (bash, zsh, or fish).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |                                                                                                                                                      |
+@@ -293,7 +292,6 @@ Run `omp <command> --help` for each command's own flags and examples.
+ | `if-bench`                  | Benchmark instruction following and working memory: one cached thread of glyph array actions with a cat-sound directive that moves through the prompt.                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |                                                                                                                                                      |
+ | `images`, `img`             | Inspect, diagnose, probe, and purge image publication backends.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |                                                                                                                                                      |
+ | `install`                   | Install or link an extension package (alias of `plugin install` / `plugin link`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | [extensions](./extensions.md)                                                                                                                        |
+-| `join`                      | Join a shared collab session (same as `/join`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | [collab](./collab.md)                                                                                                                                |
+ | `login`                     | Log in to a model provider from the terminal (counterpart of `/login`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |                                                                                                                                                      |
+ | `models`                    | List, search, and refresh available models.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | [models](./models.md)                                                                                                                                |
+ | `plugin`, `plugins`         | Manage plugins (install, uninstall, list, etc.).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | [extensions](./extensions.md), [marketplace](./marketplace.md)                                                                                       |
+@@ -319,9 +317,8 @@ Run `omp <command> --help` for each command's own flags and examples.
+ | `worktree`, `wt`            | Add, list, or clear git worktrees; uses clone-first behavior when enabled.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |                                                                                                                                                      |
+ | `search`, `q`, `web-search` | Test web search providers from the CLI.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | [web_search tool](./tools/web_search.md)                                                                                                             |
+ 
+-> `install`, `join`, `browser-relay`, `auth-gateway`, and `tiny-models` are also
+-> reachable through related mechanisms (the `plugin` command, the `/join` slash
+-> command, and so on). The table lists each as it is registered in
++> `install`, `browser-relay`, `auth-gateway`, and `tiny-models` are also reachable
++> through related mechanisms (such as the `plugin` command). The table lists each as it is registered in
+ > `packages/coding-agent/src/cli-commands.ts`.
+ 
+ `__complete` is an internal, hidden subcommand used by shell completion scripts.
+diff --git a/docs/rpc.md b/docs/rpc.md
+index 5f4aa68..4a952a3 100644
+--- a/docs/rpc.md
++++ b/docs/rpc.md
+@@ -26,7 +26,7 @@ Behavior notes:
+ 
+ - `@file` CLI arguments are rejected in RPC mode.
+ - `--no-ui` (with `--mode rpc` or `--mode rpc-ui`) runs extensions headless: `ctx.hasUI` is `false`, dialogs resolve to their defaults, and extension presentation updates are dropped. With `rpc-ui`, tool UI such as `ask` remains enabled. With `rpc`, no UI requests are emitted except for a host-issued `login`. See [Extension UI Sub-Protocol](#extension-ui-sub-protocol) for the exact boundaries.
+-- CLI RPC modes disable automatic session title generation (`PI_NO_TITLE=1`) to avoid an extra model call. `rpc-ui` also sets `PI_NO_PTY=1`.
++- By default, `rpc`, `rpc-ui`, and `acp` disable automatic session title generation (`PI_NO_TITLE=1`) to avoid an extra model call. Hosts can set `PI_RPC_TITLE=1` to opt in; `--no-title` still takes precedence. `rpc-ui` also sets `PI_NO_PTY=1`.
+ - RPC/ACP pin neutral defaults for settings declaring the corresponding `protocolDefault`, including task isolation/execution, memory, advisor, and advisor tier settings. RPC additionally pins async-job and bash/eval auto-background defaults. Explicit project/global config, `--config`, and isolated settings remain authoritative; on-disk config changes are watched in long-lived CLI RPC processes. Todo settings are not host-defaulted.
+ - The process claims stdin before extension discovery, then parses it one non-empty JSONL line at a time. Malformed JSON emits a recoverable `command: "parse"` failure and does not terminate the loop.
+ - At startup it writes a `ready` frame before processing commands. The frame advertises supported protocol versions and transport limits.
+@@ -256,6 +256,7 @@ correlate it via `id`. Ordering across concurrent commands is not guaranteed
+ - `{ id?, type: "get_branch_messages" }`
+ - `{ id?, type: "get_last_assistant_text" }`
+ - `{ id?, type: "set_session_name", name: string }`
++- `{ id?, type: "set_title_language", language: string | null }` → `data: { language: string | null }`: sets the language for future generated title text (e.g. `"Chinese (Simplified)"`). Pass `null` or `"English"` for the default. This setting lasts for the RPC process, is not saved to session files, and does not rename existing sessions or enable title generation. Card icons and codes keep their usual format.
+ - `{ id?, type: "handoff", customInstructions?: string }`
+ 
+ `handoff` fails while a response is streaming. On success, its payload is `{ savedPath? }` or `null` when no handoff was produced. Session transitions (`new_session`, `switch_session`, `branch`, `fork`, `open_session`) report cancellation when an extension prevents the transition.
+@@ -1367,10 +1368,10 @@ Use `--mode rpc --no-ui` for a host without a tool UI surface; use `--mode rpc-u
+ 
+ Runtime note:
+ 
+-- Automatic session title generation is disabled in RPC mode, and `setTitle` UI
+-  requests are also suppressed by default because most hosts do not have a
+-  meaningful terminal-title surface. Set `PI_RPC_EMIT_TITLE=1` to opt back in to
+-  the UI event only.
++- Automatic session title generation is disabled in RPC mode unless the host
++  sets `PI_RPC_TITLE=1`. Separately, `setTitle` UI requests are suppressed by
++  default because most hosts do not have a meaningful terminal-title surface.
++  Set `PI_RPC_EMIT_TITLE=1` to opt in to the UI event.
+ 
+ Example:
+ 
+diff --git a/docs/stream.md b/docs/stream.md
+index c4be21e..01ef471 100644
+--- a/docs/stream.md
++++ b/docs/stream.md
+@@ -2,8 +2,6 @@
+ 
+ `omp stream` broadcasts your omp sessions to `live.omp.sh/<username>` — a Twitch-style page with the live terminal and a chat column. Viewers see exactly what your terminal shows (minus secrets); they cannot type into the session.
+ 
+-Stream is independent from [Collab](collab.md). Collab replicates the session itself (entries, events, prompts) to guests who can drive the agent; Stream sends only rendered screen rows, one way, to an audience.
+-
+ ## Quick start
+ 
+ Streaming needs a stencil.so account. Sign in once from any omp session with `/login` → **Stencil (invite only)**; the credential is stored with your other logins and refreshed automatically. For scripts and local development, `STENCIL_API_KEY=<token>` overrides the stored credential; `STENCIL_AUTH_URL` re-bases the sign-in (`auth.stencil.so`) and `STENCIL_BASE_URL` the Stencil API (`api.stencil.so`) at a local server.
+diff --git a/docs/user-facing-packages.md b/docs/user-facing-packages.md
+index 7207685..67e6c9b 100644
+--- a/docs/user-facing-packages.md
++++ b/docs/user-facing-packages.md
+@@ -83,18 +83,6 @@ Sources: [`packages/browser-relay/README.md`](../packages/browser-relay/README.m
+ - Security/limits: it binds loopback only. Chrome
+   internal pages, DevTools, Web Store, extension pages, and tabs with DevTools open cannot attach.
+ 
+-### `packages/collab-web` — browser client for collaborative sessions
+-
+-Sources: [`packages/collab-web/README.md`](../packages/collab-web/README.md), [`packages/collab-web/package.json`](../packages/collab-web/package.json), [`docs/collab.md`](./collab.md).
+-
+-- Package: private `@oh-my-pi/collab-web`; production client: <https://my.omp.sh/>.
+-- Feature: browser guest UI for `/collab` sessions, including streaming transcript, tool cards,
+-  subagent views, prompts, and host interruption.
+-- Local paths: `bun run dev` serves the UI on port 3000; `bun run mock-host` runs an offline relay
+-  and scripted host; `bun run build` emits a static SPA under `dist/`.
+-- Constraints: non-local deployments require HTTPS and a reachable secure WebSocket relay. The room
+-  key stays in the URL fragment and is not sent to the relay.
+-
+ ### `packages/snapcompact` — bitmap context-compression API
+ 
+ Sources: [`packages/snapcompact/README.md`](../packages/snapcompact/README.md), [`packages/snapcompact/package.json`](../packages/snapcompact/package.json), [`packages/snapcompact/src/index.ts`](../packages/snapcompact/src/index.ts).
+-- 
+2.47.3

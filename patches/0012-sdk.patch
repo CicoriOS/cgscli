@@ -1,0 +1,1189 @@
+From 151bbd33b9f384cd6691dd35635a208ebe84df6a Mon Sep 17 00:00:00 2001
+From: Creeper23456 <Creeper23456@outlook.com>
+Date: Sun, 13 Dec 2026 23:59:13 +0800
+Subject: [PATCH 12/13] sdk
+
+Reason: Align SDK examples and RPC command references with the installed CLI.
+Upstream: not submitted; distribution integration (P14, P24, P30, P31).
+Remove-when: SDKs use a configurable executable throughout.
+---
+ sdk/go/omp-rpc/wire.go                  | 296 +++++++++++++++++++++-
+ sdk/python/omp-rpc/src/omp_rpc/_wire.py | 171 ++++++++++++-
+ sdk/rust/omp-rpc/src/wire.rs            | 322 +++++++++++++++++++++++-
+ 3 files changed, 783 insertions(+), 6 deletions(-)
+
+diff --git a/sdk/go/omp-rpc/wire.go b/sdk/go/omp-rpc/wire.go
+index ca5aed1..744fcae 100644
+--- a/sdk/go/omp-rpc/wire.go
++++ b/sdk/go/omp-rpc/wire.go
+@@ -2532,6 +2532,120 @@ func (v *UsageLimitState) decodeFrom(raw map[string]json.RawMessage) error {
+ 	return nil
+ }
+ 
++type InstantTarget struct {
++	Provider string `json:"provider"`
++	ModelID  string `json:"modelId"`
++}
++
++func (v *InstantTarget) UnmarshalJSON(data []byte) error {
++	return decodeWith(data, "InstantTarget", v.decodeFrom)
++}
++
++func (v *InstantTarget) decodeFrom(raw map[string]json.RawMessage) error {
++	var out InstantTarget
++	d := fieldDecoder{raw: raw, owner: "InstantTarget"}
++	d.required("provider", &out.Provider)
++	d.required("modelId", &out.ModelID)
++	if d.err != nil {
++		return d.err
++	}
++	*v = out
++	return nil
++}
++
++type InstantState struct {
++	Status        InstantStateStatus `json:"status"`
++	NextRefreshAt *float64           `json:"nextRefreshAt,omitempty"`
++	MainAgent     *InstantTarget     `json:"mainAgent,omitempty"`
++}
++
++func (v *InstantState) UnmarshalJSON(data []byte) error {
++	return decodeWith(data, "InstantState", v.decodeFrom)
++}
++
++func (v *InstantState) decodeFrom(raw map[string]json.RawMessage) error {
++	var out InstantState
++	d := fieldDecoder{raw: raw, owner: "InstantState"}
++	d.required("status", &out.Status)
++	d.optional("nextRefreshAt", &out.NextRefreshAt)
++	d.optional("mainAgent", &out.MainAgent)
++	if d.err != nil {
++		return d.err
++	}
++	*v = out
++	return nil
++}
++
++type InstantStateStatus string
++
++const (
++	InstantStateStatusAvailable        InstantStateStatus = "available"
++	InstantStateStatusExhausted        InstantStateStatus = "exhausted"
++	InstantStateStatusRechargeRequired InstantStateStatus = "recharge_required"
++	InstantStateStatusSuspended        InstantStateStatus = "suspended"
++	InstantStateStatusBudgetPaused     InstantStateStatus = "budget_paused"
++	InstantStateStatusUnknown          InstantStateStatus = "unknown"
++)
++
++func (v *InstantStateStatus) UnmarshalJSON(data []byte) error {
++	s, err := decodeString(data, "InstantStateStatus")
++	if err != nil {
++		return err
++	}
++	switch value := InstantStateStatus(s); value {
++	case InstantStateStatusAvailable, InstantStateStatusExhausted, InstantStateStatusRechargeRequired, InstantStateStatusSuspended, InstantStateStatusBudgetPaused, InstantStateStatusUnknown:
++		*v = value
++		return nil
++	}
++	return unknownValue("InstantStateStatus", s)
++}
++
++type DesktopAutoMode string
++
++const (
++	DesktopAutoModeManual  DesktopAutoMode = "manual"
++	DesktopAutoModeInstant DesktopAutoMode = "instant"
++	DesktopAutoModeAuto    DesktopAutoMode = "auto"
++	DesktopAutoModeEco     DesktopAutoMode = "eco"
++	DesktopAutoModeDaily   DesktopAutoMode = "daily"
++	DesktopAutoModePro     DesktopAutoMode = "pro"
++	DesktopAutoModeMadDog  DesktopAutoMode = "mad_dog"
++)
++
++func (v *DesktopAutoMode) UnmarshalJSON(data []byte) error {
++	s, err := decodeString(data, "DesktopAutoMode")
++	if err != nil {
++		return err
++	}
++	switch value := DesktopAutoMode(s); value {
++	case DesktopAutoModeManual, DesktopAutoModeInstant, DesktopAutoModeAuto, DesktopAutoModeEco, DesktopAutoModeDaily, DesktopAutoModePro, DesktopAutoModeMadDog:
++		*v = value
++		return nil
++	}
++	return unknownValue("DesktopAutoMode", s)
++}
++
++type DesktopAutoState struct {
++	Available bool            `json:"available"`
++	Mode      DesktopAutoMode `json:"mode"`
++}
++
++func (v *DesktopAutoState) UnmarshalJSON(data []byte) error {
++	return decodeWith(data, "DesktopAutoState", v.decodeFrom)
++}
++
++func (v *DesktopAutoState) decodeFrom(raw map[string]json.RawMessage) error {
++	var out DesktopAutoState
++	d := fieldDecoder{raw: raw, owner: "DesktopAutoState"}
++	d.required("available", &out.Available)
++	d.required("mode", &out.Mode)
++	if d.err != nil {
++		return d.err
++	}
++	*v = out
++	return nil
++}
++
+ type SessionState struct {
+ 	SessionID     string         `json:"sessionId"`
+ 	Model         *ModelInfo     `json:"model,omitempty"`
+@@ -2819,11 +2933,31 @@ func (v *ModelPickerRole) decodeFrom(raw map[string]json.RawMessage) error {
+ 	return nil
+ }
+ 
++type InstantModelPickerCapability struct {
++	Instant bool `json:"instant"`
++}
++
++func (v *InstantModelPickerCapability) UnmarshalJSON(data []byte) error {
++	return decodeWith(data, "InstantModelPickerCapability", v.decodeFrom)
++}
++
++func (v *InstantModelPickerCapability) decodeFrom(raw map[string]json.RawMessage) error {
++	var out InstantModelPickerCapability
++	d := fieldDecoder{raw: raw, owner: "InstantModelPickerCapability"}
++	d.required("instant", &out.Instant)
++	if d.err != nil {
++		return d.err
++	}
++	*v = out
++	return nil
++}
++
+ // One row of omp's session model picker.
+ type ModelPickerRow struct {
+-	Provider string `json:"provider"`
+-	ID       string `json:"id"`
+-	Name     string `json:"name"`
++	Provider     string                        `json:"provider"`
++	ID           string                        `json:"id"`
++	Name         string                        `json:"name"`
++	Capabilities *InstantModelPickerCapability `json:"capabilities,omitempty"`
+ 	// The quick role this row applies (`@` search); pass it to `set_model`.
+ 	Role *string `json:"role,omitempty"`
+ 	// Visible roles the model holds, built-in order first.
+@@ -2848,6 +2982,7 @@ func (v *ModelPickerRow) decodeFrom(raw map[string]json.RawMessage) error {
+ 	d.required("provider", &out.Provider)
+ 	d.required("id", &out.ID)
+ 	d.required("name", &out.Name)
++	d.optional("capabilities", &out.Capabilities)
+ 	d.optional("role", &out.Role)
+ 	d.optional("roles", &out.Roles)
+ 	d.optional("thinking", &out.Thinking)
+@@ -4450,6 +4585,34 @@ func (v ModelChangedEvent) MarshalJSON() ([]byte, error) {
+ 	return encodeObject(plain(v), `"type":"model_changed"`, nil)
+ }
+ 
++type InstantQuotaExhaustedEvent struct {
++	NextRefreshAt *float64       `json:"nextRefreshAt,omitempty"`
++	MainAgent     *InstantTarget `json:"mainAgent,omitempty"`
++}
++
++func (v *InstantQuotaExhaustedEvent) UnmarshalJSON(data []byte) error {
++	return decodeWith(data, "InstantQuotaExhaustedEvent", v.decodeFrom)
++}
++
++func (v *InstantQuotaExhaustedEvent) decodeFrom(raw map[string]json.RawMessage) error {
++	var out InstantQuotaExhaustedEvent
++	d := fieldDecoder{raw: raw, owner: "InstantQuotaExhaustedEvent"}
++	d.constant("type", "instant_quota_exhausted")
++	d.constant("status", "exhausted")
++	d.optional("nextRefreshAt", &out.NextRefreshAt)
++	d.optional("mainAgent", &out.MainAgent)
++	if d.err != nil {
++		return d.err
++	}
++	*v = out
++	return nil
++}
++
++func (v InstantQuotaExhaustedEvent) MarshalJSON() ([]byte, error) {
++	type plain InstantQuotaExhaustedEvent
++	return encodeObject(plain(v), `"type":"instant_quota_exhausted","status":"exhausted"`, nil)
++}
++
+ type ConfigWarningsChangedEvent struct{}
+ 
+ func (v *ConfigWarningsChangedEvent) UnmarshalJSON(data []byte) error {
+@@ -4772,6 +4935,7 @@ func (CacheWarmingEndEvent) isRpcAgentEvent()        {}
+ func (RetryFallbackAppliedEvent) isRpcAgentEvent()   {}
+ func (RetryFallbackSucceededEvent) isRpcAgentEvent() {}
+ func (ModelChangedEvent) isRpcAgentEvent()           {}
++func (InstantQuotaExhaustedEvent) isRpcAgentEvent()  {}
+ func (ConfigWarningsChangedEvent) isRpcAgentEvent()  {}
+ func (AdvisorCostChangedEvent) isRpcAgentEvent()     {}
+ func (AdvisorYieldedEvent) isRpcAgentEvent()         {}
+@@ -4848,6 +5012,8 @@ func (v *RpcAgentEvent) decodeFrom(raw map[string]json.RawMessage) error {
+ 		value, err = decodeVariant[RetryFallbackSucceededEvent](raw)
+ 	case "model_changed":
+ 		value, err = decodeVariant[ModelChangedEvent](raw)
++	case "instant_quota_exhausted":
++		value, err = decodeVariant[InstantQuotaExhaustedEvent](raw)
+ 	case "config_warnings_changed":
+ 		value, err = decodeVariant[ConfigWarningsChangedEvent](raw)
+ 	case "advisor_cost_changed":
+@@ -7048,6 +7214,7 @@ func (CacheWarmingEndEvent) isRpcNotification()         {}
+ func (RetryFallbackAppliedEvent) isRpcNotification()    {}
+ func (RetryFallbackSucceededEvent) isRpcNotification()  {}
+ func (ModelChangedEvent) isRpcNotification()            {}
++func (InstantQuotaExhaustedEvent) isRpcNotification()   {}
+ func (ConfigWarningsChangedEvent) isRpcNotification()   {}
+ func (AdvisorCostChangedEvent) isRpcNotification()      {}
+ func (AdvisorYieldedEvent) isRpcNotification()          {}
+@@ -7161,6 +7328,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
+ 		value, err = decodeVariant[RetryFallbackSucceededEvent](raw)
+ 	case "model_changed":
+ 		value, err = decodeVariant[ModelChangedEvent](raw)
++	case "instant_quota_exhausted":
++		value, err = decodeVariant[InstantQuotaExhaustedEvent](raw)
+ 	case "config_warnings_changed":
+ 		value, err = decodeVariant[ConfigWarningsChangedEvent](raw)
+ 	case "advisor_cost_changed":
+@@ -7253,6 +7422,7 @@ func (CacheWarmingEndEvent) isRpcServerFrame()         {}
+ func (RetryFallbackAppliedEvent) isRpcServerFrame()    {}
+ func (RetryFallbackSucceededEvent) isRpcServerFrame()  {}
+ func (ModelChangedEvent) isRpcServerFrame()            {}
++func (InstantQuotaExhaustedEvent) isRpcServerFrame()   {}
+ func (ConfigWarningsChangedEvent) isRpcServerFrame()   {}
+ func (AdvisorCostChangedEvent) isRpcServerFrame()      {}
+ func (AdvisorYieldedEvent) isRpcServerFrame()          {}
+@@ -7376,6 +7546,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
+ 		value, err = decodeVariant[RetryFallbackSucceededEvent](raw)
+ 	case "model_changed":
+ 		value, err = decodeVariant[ModelChangedEvent](raw)
++	case "instant_quota_exhausted":
++		value, err = decodeVariant[InstantQuotaExhaustedEvent](raw)
+ 	case "config_warnings_changed":
+ 		value, err = decodeVariant[ConfigWarningsChangedEvent](raw)
+ 	case "advisor_cost_changed":
+@@ -7851,6 +8023,44 @@ func (v *GetLastAssistantTextResult) decodeFrom(raw map[string]json.RawMessage)
+ 	return nil
+ }
+ 
++type SetTitleLanguageResult struct {
++	Language *string `json:"language"`
++}
++
++func (v *SetTitleLanguageResult) UnmarshalJSON(data []byte) error {
++	return decodeWith(data, "SetTitleLanguageResult", v.decodeFrom)
++}
++
++func (v *SetTitleLanguageResult) decodeFrom(raw map[string]json.RawMessage) error {
++	var out SetTitleLanguageResult
++	d := fieldDecoder{raw: raw, owner: "SetTitleLanguageResult"}
++	d.nullable("language", &out.Language)
++	if d.err != nil {
++		return d.err
++	}
++	*v = out
++	return nil
++}
++
++type SetSafeguardLanguageResult struct {
++	Language *string `json:"language"`
++}
++
++func (v *SetSafeguardLanguageResult) UnmarshalJSON(data []byte) error {
++	return decodeWith(data, "SetSafeguardLanguageResult", v.decodeFrom)
++}
++
++func (v *SetSafeguardLanguageResult) decodeFrom(raw map[string]json.RawMessage) error {
++	var out SetSafeguardLanguageResult
++	d := fieldDecoder{raw: raw, owner: "SetSafeguardLanguageResult"}
++	d.nullable("language", &out.Language)
++	if d.err != nil {
++		return d.err
++	}
++	*v = out
++	return nil
++}
++
+ type GetMessagesResult struct {
+ 	Messages []AgentMessage `json:"messages"`
+ }
+@@ -8169,6 +8379,62 @@ func (c Commands) GetState(ctx context.Context) (SessionState, error) {
+ 	return out, err
+ }
+ 
++// GetInstantStateCommand holds the parameters of "get_instant_state".
++type GetInstantStateCommand struct {
++	Refresh *bool `json:"refresh,omitempty"`
++}
++
++// GetInstantState sends "get_instant_state": Read this session's Instant quota state.
++func (c Commands) GetInstantState(ctx context.Context, p GetInstantStateCommand) (InstantState, error) {
++	var out InstantState
++	err := c.call(ctx, "get_instant_state", p, 0, &out)
++	return out, err
++}
++
++// SwitchInstantToMainCommand holds the parameters of "switch_instant_to_main".
++type SwitchInstantToMainCommand struct {
++	Provider string `json:"provider"`
++	ModelID  string `json:"modelId"`
++}
++
++// SwitchInstantToMain sends "switch_instant_to_main": Switch this exhausted session to the explicitly confirmed Main Agent.
++func (c Commands) SwitchInstantToMain(ctx context.Context, p SwitchInstantToMainCommand) (InstantTarget, error) {
++	var out InstantTarget
++	err := c.call(ctx, "switch_instant_to_main", p, 0, &out)
++	return out, err
++}
++
++// GetDesktopAuto sends "get_desktop_auto": Read this session's Desktop Auto mode and availability.
++func (c Commands) GetDesktopAuto(ctx context.Context) (DesktopAutoState, error) {
++	var out DesktopAutoState
++	err := c.call(ctx, "get_desktop_auto", nil, 0, &out)
++	return out, err
++}
++
++// SetDesktopAutoCommand holds the parameters of "set_desktop_auto".
++type SetDesktopAutoCommand struct {
++	Mode DesktopAutoMode `json:"mode"`
++}
++
++// SetDesktopAuto sends "set_desktop_auto": Switch this session's Desktop Auto mode.
++func (c Commands) SetDesktopAuto(ctx context.Context, p SetDesktopAutoCommand) (DesktopAutoState, error) {
++	var out DesktopAutoState
++	err := c.call(ctx, "set_desktop_auto", p, 0, &out)
++	return out, err
++}
++
++// ResolveDesktopAutoCommand holds the parameters of "resolve_desktop_auto".
++type ResolveDesktopAutoCommand struct {
++	Text string `json:"text"`
++}
++
++// ResolveDesktopAuto sends "resolve_desktop_auto": Classify and apply a Desktop Auto tier for the submitted prompt.
++func (c Commands) ResolveDesktopAuto(ctx context.Context, p ResolveDesktopAutoCommand) (DesktopAutoState, error) {
++	var out DesktopAutoState
++	err := c.call(ctx, "resolve_desktop_auto", p, 0, &out)
++	return out, err
++}
++
+ // SetFastModeCommand holds the parameters of "set_fast_mode".
+ type SetFastModeCommand struct {
+ 	Enabled bool `json:"enabled"`
+@@ -8703,6 +8969,30 @@ func (c Commands) SetSessionName(ctx context.Context, p SetSessionNameCommand) e
+ 	return c.call(ctx, "set_session_name", p, 0, nil)
+ }
+ 
++// SetTitleLanguageCommand holds the parameters of "set_title_language".
++type SetTitleLanguageCommand struct {
++	Language *string `json:"language"`
++}
++
++// SetTitleLanguage sends "set_title_language": Set the language of future generated titles for this RPC process; null or English uses the default.
++func (c Commands) SetTitleLanguage(ctx context.Context, p SetTitleLanguageCommand) (SetTitleLanguageResult, error) {
++	var out SetTitleLanguageResult
++	err := c.call(ctx, "set_title_language", p, 0, &out)
++	return out, err
++}
++
++// SetSafeguardLanguageCommand holds the parameters of "set_safeguard_language".
++type SetSafeguardLanguageCommand struct {
++	Language *string `json:"language"`
++}
++
++// SetSafeguardLanguage sends "set_safeguard_language": Set the language of Safeguard audit reasons and confirmation prompts for this RPC process; null or English uses the default.
++func (c Commands) SetSafeguardLanguage(ctx context.Context, p SetSafeguardLanguageCommand) (SetSafeguardLanguageResult, error) {
++	var out SetSafeguardLanguageResult
++	err := c.call(ctx, "set_safeguard_language", p, 0, &out)
++	return out, err
++}
++
+ // HandoffCommand holds the parameters of "handoff".
+ type HandoffCommand struct {
+ 	CustomInstructions *string `json:"customInstructions,omitempty"`
+diff --git a/sdk/python/omp-rpc/src/omp_rpc/_wire.py b/sdk/python/omp-rpc/src/omp_rpc/_wire.py
+index 307c2fb..3ccacd4 100644
+--- a/sdk/python/omp-rpc/src/omp_rpc/_wire.py
++++ b/sdk/python/omp-rpc/src/omp_rpc/_wire.py
+@@ -135,6 +135,11 @@ _SLOW_MODE_SCOPE_VALUES: Final[frozenset[str]] = frozenset({"session", "global"}
+ _decode_slow_mode_scope = cast("Decoder[SlowModeScope]", literal(_SLOW_MODE_SCOPE_VALUES))
+ 
+ 
++DesktopAutoMode: TypeAlias = Literal["manual", "instant", "auto", "eco", "daily", "pro", "mad_dog"]
++_DESKTOP_AUTO_MODE_VALUES: Final[frozenset[str]] = frozenset({"manual", "instant", "auto", "eco", "daily", "pro", "mad_dog"})
++_decode_desktop_auto_mode = cast("Decoder[DesktopAutoMode]", literal(_DESKTOP_AUTO_MODE_VALUES))
++
++
+ BtwStatus: TypeAlias = Literal["running", "complete", "cancelled", "error", "interrupted"]
+ """Side-question turn lifecycle; `interrupted` marks a turn whose process died while it ran."""
+ _BTW_STATUS_VALUES: Final[frozenset[str]] = frozenset({"running", "complete", "cancelled", "error", "interrupted"})
+@@ -646,6 +651,25 @@ class UsageLimitWrapUp:
+     """Epoch seconds when the limit that was hit resets, if reported."""
+ 
+ 
++@dataclass(slots=True, frozen=True, kw_only=True)
++class InstantTarget:
++    provider: str
++    model_id: str
++
++
++@dataclass(slots=True, frozen=True, kw_only=True)
++class InstantState:
++    status: Literal["available", "exhausted", "recharge_required", "suspended", "budget_paused", "unknown"]
++    next_refresh_at: float | None = None
++    main_agent: InstantTarget | None = None
++
++
++@dataclass(slots=True, frozen=True, kw_only=True)
++class DesktopAutoState:
++    available: bool
++    mode: DesktopAutoMode
++
++
+ @dataclass(slots=True, frozen=True, kw_only=True)
+ class SessionState:
+     session_id: str
+@@ -770,12 +794,18 @@ class ModelPickerRole:
+     """Auto-selected: the role has no configured model."""
+ 
+ 
++@dataclass(slots=True, frozen=True, kw_only=True)
++class InstantModelPickerCapability:
++    instant: bool
++
++
+ @dataclass(slots=True, frozen=True, kw_only=True)
+ class ModelPickerRow:
+     """One row of omp's session model picker."""
+     provider: str
+     id: str
+     name: str
++    capabilities: InstantModelPickerCapability | None = None
+     role: str | None = None
+     """The quick role this row applies (`@` search); pass it to `set_model`."""
+     roles: tuple[ModelPickerRole, ...] | None = None
+@@ -1249,6 +1279,14 @@ class ModelChangedEvent:
+     type: Literal["model_changed"] = "model_changed"
+ 
+ 
++@dataclass(slots=True, frozen=True, kw_only=True)
++class InstantQuotaExhaustedEvent:
++    type: Literal["instant_quota_exhausted"] = "instant_quota_exhausted"
++    status: Literal["exhausted"] = "exhausted"
++    next_refresh_at: float | None = None
++    main_agent: InstantTarget | None = None
++
++
+ @dataclass(slots=True, frozen=True, kw_only=True)
+ class ConfigWarningsChangedEvent:
+     type: Literal["config_warnings_changed"] = "config_warnings_changed"
+@@ -1783,6 +1821,16 @@ class GetSessionLeaseResult:
+     unknown: tuple[str, ...]
+ 
+ 
++@dataclass(slots=True, frozen=True, kw_only=True)
++class SetTitleLanguageResult:
++    language: str | None
++
++
++@dataclass(slots=True, frozen=True, kw_only=True)
++class SetSafeguardLanguageResult:
++    language: str | None
++
++
+ @dataclass(slots=True, frozen=True, kw_only=True)
+ class LogoutResult:
+     remaining_source: str | None = None
+@@ -1806,7 +1854,7 @@ UsageLimitState: TypeAlias = UsageLimitLowPriority | UsageLimitWrapUp
+ """Provider-neutral state of an account past its usage limit, discriminated by `stage`."""
+ 
+ 
+-RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
++RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | InstantQuotaExhaustedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
+ """A session event, discriminated by `type`; `set_event_filter` selects which are sent."""
+ 
+ 
+@@ -2123,6 +2171,31 @@ def parse_usage_limit_wrap_up(value: object, path: str = "UsageLimitWrapUp") ->
+     )
+ 
+ 
++def parse_instant_target(value: object, path: str = "InstantTarget") -> InstantTarget:
++    payload = expect_object(value, path)
++    return InstantTarget(
++        provider=required(payload, "provider", decode_str, path),
++        model_id=required(payload, "modelId", decode_str, path),
++    )
++
++
++def parse_instant_state(value: object, path: str = "InstantState") -> InstantState:
++    payload = expect_object(value, path)
++    return InstantState(
++        status=required(payload, "status", cast('Decoder[Literal["available", "exhausted", "recharge_required", "suspended", "budget_paused", "unknown"]]', literal(frozenset({"available", "exhausted", "recharge_required", "suspended", "budget_paused", "unknown"}))), path),
++        next_refresh_at=optional(payload, "nextRefreshAt", decode_float, path),
++        main_agent=optional(payload, "mainAgent", parse_instant_target, path),
++    )
++
++
++def parse_desktop_auto_state(value: object, path: str = "DesktopAutoState") -> DesktopAutoState:
++    payload = expect_object(value, path)
++    return DesktopAutoState(
++        available=required(payload, "available", decode_bool, path),
++        mode=required(payload, "mode", _decode_desktop_auto_mode, path),
++    )
++
++
+ def parse_session_state(value: object, path: str = "SessionState") -> SessionState:
+     payload = expect_object(value, path)
+     return SessionState(
+@@ -2236,12 +2309,20 @@ def parse_model_picker_role(value: object, path: str = "ModelPickerRole") -> Mod
+     )
+ 
+ 
++def parse_instant_model_picker_capability(value: object, path: str = "InstantModelPickerCapability") -> InstantModelPickerCapability:
++    payload = expect_object(value, path)
++    return InstantModelPickerCapability(
++        instant=required(payload, "instant", decode_bool, path),
++    )
++
++
+ def parse_model_picker_row(value: object, path: str = "ModelPickerRow") -> ModelPickerRow:
+     payload = expect_object(value, path)
+     return ModelPickerRow(
+         provider=required(payload, "provider", decode_str, path),
+         id=required(payload, "id", decode_str, path),
+         name=required(payload, "name", decode_str, path),
++        capabilities=optional(payload, "capabilities", parse_instant_model_picker_capability, path),
+         role=optional(payload, "role", decode_str, path),
+         roles=optional(payload, "roles", array(parse_model_picker_role), path),
+         thinking=optional(payload, "thinking", array(_decode_configured_thinking_level), path),
+@@ -2766,6 +2847,16 @@ def parse_model_changed_event(value: object, path: str = "ModelChangedEvent") ->
+     )
+ 
+ 
++def parse_instant_quota_exhausted_event(value: object, path: str = "InstantQuotaExhaustedEvent") -> InstantQuotaExhaustedEvent:
++    payload = expect_object(value, path)
++    required(payload, "type", cast('Decoder[Literal["instant_quota_exhausted"]]', literal(frozenset({"instant_quota_exhausted"}))), path)
++    required(payload, "status", cast('Decoder[Literal["exhausted"]]', literal(frozenset({"exhausted"}))), path)
++    return InstantQuotaExhaustedEvent(
++        next_refresh_at=optional(payload, "nextRefreshAt", decode_float, path),
++        main_agent=optional(payload, "mainAgent", parse_instant_target, path),
++    )
++
++
+ def parse_config_warnings_changed_event(value: object, path: str = "ConfigWarningsChangedEvent") -> ConfigWarningsChangedEvent:
+     payload = expect_object(value, path)
+     required(payload, "type", cast('Decoder[Literal["config_warnings_changed"]]', literal(frozenset({"config_warnings_changed"}))), path)
+@@ -3368,6 +3459,20 @@ def parse_get_session_lease_result(value: object, path: str = "GetSessionLeaseRe
+     )
+ 
+ 
++def parse_set_title_language_result(value: object, path: str = "SetTitleLanguageResult") -> SetTitleLanguageResult:
++    payload = expect_object(value, path)
++    return SetTitleLanguageResult(
++        language=required(payload, "language", nullable(decode_str), path),
++    )
++
++
++def parse_set_safeguard_language_result(value: object, path: str = "SetSafeguardLanguageResult") -> SetSafeguardLanguageResult:
++    payload = expect_object(value, path)
++    return SetSafeguardLanguageResult(
++        language=required(payload, "language", nullable(decode_str), path),
++    )
++
++
+ def parse_logout_result(value: object, path: str = "LogoutResult") -> LogoutResult:
+     payload = expect_object(value, path)
+     return LogoutResult(
+@@ -3421,6 +3526,7 @@ _RPC_AGENT_EVENT_CASES: Final[dict[str, Decoder[RpcAgentEvent]]] = {
+         "retry_fallback_applied": parse_retry_fallback_applied_event,
+         "retry_fallback_succeeded": parse_retry_fallback_succeeded_event,
+         "model_changed": parse_model_changed_event,
++        "instant_quota_exhausted": parse_instant_quota_exhausted_event,
+         "config_warnings_changed": parse_config_warnings_changed_event,
+         "advisor_cost_changed": parse_advisor_cost_changed_event,
+         "advisor_yielded": parse_advisor_yielded_event,
+@@ -3480,6 +3586,7 @@ _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
+         "retry_fallback_applied": parse_rpc_agent_event,
+         "retry_fallback_succeeded": parse_rpc_agent_event,
+         "model_changed": parse_rpc_agent_event,
++        "instant_quota_exhausted": parse_rpc_agent_event,
+         "config_warnings_changed": parse_rpc_agent_event,
+         "advisor_cost_changed": parse_rpc_agent_event,
+         "advisor_yielded": parse_rpc_agent_event,
+@@ -3576,6 +3683,37 @@ class WireClient:
+         params: dict[str, object] = {}
+         return parse_session_state(self._command("get_state", params), "get_state")
+ 
++    def get_instant_state(self, refresh: bool | None = None) -> InstantState:
++        """Read this session's Instant quota state."""
++        params: dict[str, object] = {}
++        if refresh is not None:
++            params["refresh"] = refresh
++        return parse_instant_state(self._command("get_instant_state", params), "get_instant_state")
++
++    def switch_instant_to_main(self, provider: str, model_id: str) -> InstantTarget:
++        """Switch this exhausted session to the explicitly confirmed Main Agent."""
++        params: dict[str, object] = {}
++        params["provider"] = provider
++        params["modelId"] = model_id
++        return parse_instant_target(self._command("switch_instant_to_main", params), "switch_instant_to_main")
++
++    def get_desktop_auto(self) -> DesktopAutoState:
++        """Read this session's Desktop Auto mode and availability."""
++        params: dict[str, object] = {}
++        return parse_desktop_auto_state(self._command("get_desktop_auto", params), "get_desktop_auto")
++
++    def set_desktop_auto(self, mode: DesktopAutoMode) -> DesktopAutoState:
++        """Switch this session's Desktop Auto mode."""
++        params: dict[str, object] = {}
++        params["mode"] = mode
++        return parse_desktop_auto_state(self._command("set_desktop_auto", params), "set_desktop_auto")
++
++    def resolve_desktop_auto(self, text: str) -> DesktopAutoState:
++        """Classify and apply a Desktop Auto tier for the submitted prompt."""
++        params: dict[str, object] = {}
++        params["text"] = text
++        return parse_desktop_auto_state(self._command("resolve_desktop_auto", params), "resolve_desktop_auto")
++
+     def set_fast_mode(self, enabled: bool) -> FastModeResult:
+         """Enable or disable fast mode for the session."""
+         params: dict[str, object] = {}
+@@ -3893,6 +4031,18 @@ class WireClient:
+         params["name"] = name
+         self._command("set_session_name", params)
+ 
++    def set_title_language(self, language: str | None) -> SetTitleLanguageResult:
++        """Set the language of future generated titles for this RPC process; null or English uses the default."""
++        params: dict[str, object] = {}
++        params["language"] = language
++        return parse_set_title_language_result(self._command("set_title_language", params), "set_title_language")
++
++    def set_safeguard_language(self, language: str | None) -> SetSafeguardLanguageResult:
++        """Set the language of Safeguard audit reasons and confirmation prompts for this RPC process; null or English uses the default."""
++        params: dict[str, object] = {}
++        params["language"] = language
++        return parse_set_safeguard_language_result(self._command("set_safeguard_language", params), "set_safeguard_language")
++
+     def handoff(self, custom_instructions: str | None = None) -> HandoffResult | None:
+         """Hand the conversation off to a fresh session; null when no handoff was produced."""
+         params: dict[str, object] = {}
+@@ -4146,6 +4296,10 @@ class WireClient:
+         """Subscribe to `model_changed` frames."""
+         return self._listen("model_changed", listener)
+ 
++    def on_instant_quota_exhausted(self, listener: Callable[[InstantQuotaExhaustedEvent], None]) -> Callable[[], None]:
++        """Subscribe to `instant_quota_exhausted` frames."""
++        return self._listen("instant_quota_exhausted", listener)
++
+     def on_config_warnings_changed(self, listener: Callable[[ConfigWarningsChangedEvent], None]) -> Callable[[], None]:
+         """Subscribe to `config_warnings_changed` frames."""
+         return self._listen("config_warnings_changed", listener)
+@@ -4257,6 +4411,8 @@ __all__ = [
+     "ConfirmUiRequest",
+     "ContextUsage",
+     "CustomMessage",
++    "DesktopAutoMode",
++    "DesktopAutoState",
+     "DeveloperMessage",
+     "DictationEndEvent",
+     "DictationStateEvent",
+@@ -4284,6 +4440,10 @@ __all__ = [
+     "HostUriSchemeDefinition",
+     "ImageContent",
+     "InputUiRequest",
++    "InstantModelPickerCapability",
++    "InstantQuotaExhaustedEvent",
++    "InstantState",
++    "InstantTarget",
+     "InterruptMode",
+     "IrcMessageEvent",
+     "LineRange",
+@@ -4349,7 +4509,9 @@ __all__ = [
+     "SessionStats",
+     "SessionTree",
+     "SetEditorTextUiRequest",
++    "SetSafeguardLanguageResult",
+     "SetStatusUiRequest",
++    "SetTitleLanguageResult",
+     "SetTitleUiRequest",
+     "SetWidgetUiRequest",
+     "ShellForkOutcome",
+@@ -4456,6 +4618,7 @@ __all__ = [
+     "parse_confirm_ui_request",
+     "parse_context_usage",
+     "parse_custom_message",
++    "parse_desktop_auto_state",
+     "parse_developer_message",
+     "parse_dictation_end_event",
+     "parse_dictation_state_event",
+@@ -4479,6 +4642,10 @@ __all__ = [
+     "parse_host_uri_scheme_definition",
+     "parse_image_content",
+     "parse_input_ui_request",
++    "parse_instant_model_picker_capability",
++    "parse_instant_quota_exhausted_event",
++    "parse_instant_state",
++    "parse_instant_target",
+     "parse_irc_message_event",
+     "parse_line_range",
+     "parse_live_connect_result",
+@@ -4535,7 +4702,9 @@ __all__ = [
+     "parse_session_stats",
+     "parse_session_tree",
+     "parse_set_editor_text_ui_request",
++    "parse_set_safeguard_language_result",
+     "parse_set_status_ui_request",
++    "parse_set_title_language_result",
+     "parse_set_title_ui_request",
+     "parse_set_widget_ui_request",
+     "parse_shell_fork_outcome",
+diff --git a/sdk/rust/omp-rpc/src/wire.rs b/sdk/rust/omp-rpc/src/wire.rs
+index fadf4ce..0952866 100644
+--- a/sdk/rust/omp-rpc/src/wire.rs
++++ b/sdk/rust/omp-rpc/src/wire.rs
+@@ -3096,6 +3096,61 @@ impl<'de> Deserialize<'de> for UsageLimitState {
+ 	}
+ }
+ 
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct InstantTarget {
++	pub provider: String,
++	#[serde(rename = "modelId")]
++	pub model_id: String,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct InstantState {
++	pub status: InstantStateStatus,
++	#[serde(rename = "nextRefreshAt", default, skip_serializing_if = "Option::is_none")]
++	pub next_refresh_at: Option<f64>,
++	#[serde(rename = "mainAgent", default, skip_serializing_if = "Option::is_none")]
++	pub main_agent: Option<InstantTarget>,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
++pub enum DesktopAutoMode {
++	#[serde(rename = "manual")]
++	Manual,
++	#[serde(rename = "instant")]
++	Instant,
++	#[serde(rename = "auto")]
++	Auto,
++	#[serde(rename = "eco")]
++	Eco,
++	#[serde(rename = "daily")]
++	Daily,
++	#[serde(rename = "pro")]
++	Pro,
++	#[serde(rename = "mad_dog")]
++	MadDog,
++}
++
++impl DesktopAutoMode {
++	/// Wire value.
++	pub fn as_str(self) -> &'static str {
++		match self {
++			Self::Manual => "manual",
++			Self::Instant => "instant",
++			Self::Auto => "auto",
++			Self::Eco => "eco",
++			Self::Daily => "daily",
++			Self::Pro => "pro",
++			Self::MadDog => "mad_dog",
++		}
++	}
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct DesktopAutoState {
++	pub available: bool,
++	pub mode: DesktopAutoMode,
++}
++
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+ pub struct SessionState {
+ 	#[serde(rename = "sessionId")]
+@@ -3279,12 +3334,19 @@ pub struct ModelPickerRole {
+ 	pub auto: Option<bool>,
+ }
+ 
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct InstantModelPickerCapability {
++	pub instant: bool,
++}
++
+ /// One row of omp's session model picker.
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+ pub struct ModelPickerRow {
+ 	pub provider: String,
+ 	pub id: String,
+ 	pub name: String,
++	#[serde(default, skip_serializing_if = "Option::is_none")]
++	pub capabilities: Option<InstantModelPickerCapability>,
+ 	/// The quick role this row applies (`@` search); pass it to `set_model`.
+ 	#[serde(default, skip_serializing_if = "Option::is_none")]
+ 	pub role: Option<String>,
+@@ -4009,6 +4071,15 @@ pub struct RetryFallbackSucceededEvent {
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+ pub struct ModelChangedEvent {}
+ 
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct InstantQuotaExhaustedEvent {
++	pub status: LitExhausted,
++	#[serde(rename = "nextRefreshAt", default, skip_serializing_if = "Option::is_none")]
++	pub next_refresh_at: Option<f64>,
++	#[serde(rename = "mainAgent", default, skip_serializing_if = "Option::is_none")]
++	pub main_agent: Option<InstantTarget>,
++}
++
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+ pub struct ConfigWarningsChangedEvent {}
+ 
+@@ -4110,6 +4181,7 @@ pub enum RpcAgentEvent {
+ 	RetryFallbackApplied(RetryFallbackAppliedEvent),
+ 	RetryFallbackSucceeded(RetryFallbackSucceededEvent),
+ 	ModelChanged(ModelChangedEvent),
++	InstantQuotaExhausted(InstantQuotaExhaustedEvent),
+ 	ConfigWarningsChanged(ConfigWarningsChangedEvent),
+ 	AdvisorCostChanged(AdvisorCostChangedEvent),
+ 	AdvisorYielded(AdvisorYieldedEvent),
+@@ -4153,6 +4225,7 @@ impl RpcAgentEvent {
+ 			Some("retry_fallback_applied") => |value| serde_json::from_value(value).map(Self::RetryFallbackApplied),
+ 			Some("retry_fallback_succeeded") => |value| serde_json::from_value(value).map(Self::RetryFallbackSucceeded),
+ 			Some("model_changed") => |value| serde_json::from_value(value).map(Self::ModelChanged),
++			Some("instant_quota_exhausted") => |value| serde_json::from_value(value).map(Self::InstantQuotaExhausted),
+ 			Some("config_warnings_changed") => |value| serde_json::from_value(value).map(Self::ConfigWarningsChanged),
+ 			Some("advisor_cost_changed") => |value| serde_json::from_value(value).map(Self::AdvisorCostChanged),
+ 			Some("advisor_yielded") => |value| serde_json::from_value(value).map(Self::AdvisorYielded),
+@@ -4197,6 +4270,7 @@ impl Serialize for RpcAgentEvent {
+ 			Self::RetryFallbackApplied(member) => serialize_tagged(member, &[("type", "retry_fallback_applied")], serializer),
+ 			Self::RetryFallbackSucceeded(member) => serialize_tagged(member, &[("type", "retry_fallback_succeeded")], serializer),
+ 			Self::ModelChanged(member) => serialize_tagged(member, &[("type", "model_changed")], serializer),
++			Self::InstantQuotaExhausted(member) => serialize_tagged(member, &[("type", "instant_quota_exhausted")], serializer),
+ 			Self::ConfigWarningsChanged(member) => serialize_tagged(member, &[("type", "config_warnings_changed")], serializer),
+ 			Self::AdvisorCostChanged(member) => serialize_tagged(member, &[("type", "advisor_cost_changed")], serializer),
+ 			Self::AdvisorYielded(member) => serialize_tagged(member, &[("type", "advisor_yielded")], serializer),
+@@ -4925,6 +4999,16 @@ impl<'de> Deserialize<'de> for ExtensionUiResponse {
+ 	}
+ }
+ 
++/// Client presence signal for an active timeout dialog: true pauses the timeout while present, false restarts it on departure.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct ExtensionUiActivity {
++	pub r#type: LitExtensionUiActivity,
++	pub id: String,
++	pub active: bool,
++	#[serde(rename = "timeoutMs", default, skip_serializing_if = "Option::is_none")]
++	pub timeout_ms: Option<f64>,
++}
++
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+ pub struct HostToolCallRequest {
+ 	pub id: String,
+@@ -5255,7 +5339,7 @@ impl RpcNotification {
+ 			Some("session_info_update") => |value| serde_json::from_value(value).map(Self::SessionInfoUpdate),
+ 			Some("config_update") => |value| serde_json::from_value(value).map(Self::ConfigUpdate),
+ 			Some("rpc_frame_error") => |value| serde_json::from_value(value).map(Self::RpcFrameError),
+-			Some("agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcAgentEvent),
++			Some("agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "instant_quota_exhausted" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcAgentEvent),
+ 			_ => |value| Ok(Self::Unknown(value)),
+ 		};
+ 		decode(value)
+@@ -5318,7 +5402,7 @@ impl RpcServerFrame {
+ 		let decode: fn(Value) -> Result<Self, serde_json::Error> = match value.get("type").and_then(Value::as_str) {
+ 			Some("response") => |value| serde_json::from_value(value).map(Self::Response),
+ 			Some("host_tool_call" | "host_tool_cancel" | "host_uri_request" | "host_uri_cancel") => |value| serde_json::from_value(value).map(Self::RpcHostRequest),
+-			Some("ready" | "prompt_result" | "session_settled" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_end" | "btw_delta" | "btw_record" | "command_output" | "session_info_update" | "config_update" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
++			Some("ready" | "prompt_result" | "session_settled" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_end" | "btw_delta" | "btw_record" | "command_output" | "session_info_update" | "config_update" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "instant_quota_exhausted" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
+ 			_ => |value| Ok(Self::Unknown(value)),
+ 		};
+ 		decode(value)
+@@ -5420,6 +5504,29 @@ pub struct OpenSessionParams {
+ 	pub model_id: Option<String>,
+ }
+ 
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct GetInstantStateParams {
++	#[serde(default, skip_serializing_if = "Option::is_none")]
++	pub refresh: Option<bool>,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct SwitchInstantToMainParams {
++	pub provider: String,
++	#[serde(rename = "modelId")]
++	pub model_id: String,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct SetDesktopAutoParams {
++	pub mode: DesktopAutoMode,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct ResolveDesktopAutoParams {
++	pub text: String,
++}
++
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+ pub struct SetFastModeParams {
+ 	pub enabled: bool,
+@@ -5776,6 +5883,30 @@ pub struct SetSessionNameParams {
+ 	pub name: String,
+ }
+ 
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct SetTitleLanguageParams {
++	#[serde(deserialize_with = "Deserialize::deserialize")]
++	pub language: Option<String>,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct SetTitleLanguageResult {
++	#[serde(deserialize_with = "Deserialize::deserialize")]
++	pub language: Option<String>,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct SetSafeguardLanguageParams {
++	#[serde(deserialize_with = "Deserialize::deserialize")]
++	pub language: Option<String>,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct SetSafeguardLanguageResult {
++	#[serde(deserialize_with = "Deserialize::deserialize")]
++	pub language: Option<String>,
++}
++
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+ pub struct HandoffParams {
+ 	#[serde(rename = "customInstructions", default, skip_serializing_if = "Option::is_none")]
+@@ -6110,6 +6241,36 @@ impl<'de> Deserialize<'de> for LitCompleted {
+ 	}
+ }
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
++pub enum InstantStateStatus {
++	#[serde(rename = "available")]
++	Available,
++	#[serde(rename = "exhausted")]
++	Exhausted,
++	#[serde(rename = "recharge_required")]
++	RechargeRequired,
++	#[serde(rename = "suspended")]
++	Suspended,
++	#[serde(rename = "budget_paused")]
++	BudgetPaused,
++	#[serde(rename = "unknown")]
++	Unknown,
++}
++
++impl InstantStateStatus {
++	/// Wire value.
++	pub fn as_str(self) -> &'static str {
++		match self {
++			Self::Available => "available",
++			Self::Exhausted => "exhausted",
++			Self::RechargeRequired => "recharge_required",
++			Self::Suspended => "suspended",
++			Self::BudgetPaused => "budget_paused",
++			Self::Unknown => "unknown",
++		}
++	}
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+ pub enum LogoutAccountType {
+ 	#[serde(rename = "api_key")]
+@@ -6128,6 +6289,27 @@ impl LogoutAccountType {
+ 	}
+ }
+ 
++/// The constant `"exhausted"`.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
++pub struct LitExhausted;
++
++impl Serialize for LitExhausted {
++	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++		serializer.serialize_str("exhausted")
++	}
++}
++
++impl<'de> Deserialize<'de> for LitExhausted {
++	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
++		let value = Value::deserialize(deserializer)?;
++		if value.as_str() == Some("exhausted") {
++			Ok(Self)
++		} else {
++			Err(D::Error::custom(format!("expected \"exhausted\", got {value}")))
++		}
++	}
++}
++
+ /// The constant `"cost_cap"`.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+ pub struct LitCostCap;
+@@ -6209,6 +6391,27 @@ impl<'de> Deserialize<'de> for LitTrue {
+ 	}
+ }
+ 
++/// The constant `"extension_ui_activity"`.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
++pub struct LitExtensionUiActivity;
++
++impl Serialize for LitExtensionUiActivity {
++	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++		serializer.serialize_str("extension_ui_activity")
++	}
++}
++
++impl<'de> Deserialize<'de> for LitExtensionUiActivity {
++	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
++		let value = Value::deserialize(deserializer)?;
++		if value.as_str() == Some("extension_ui_activity") {
++			Ok(Self)
++		} else {
++			Err(D::Error::custom(format!("expected \"extension_ui_activity\", got {value}")))
++		}
++	}
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+ pub enum HostUriResultContentType {
+ 	#[serde(rename = "text/markdown")]
+@@ -6577,6 +6780,87 @@ impl Command for GetStateCommand {
+ 	}
+ }
+ 
++/// Read this session's Instant quota state.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
++pub struct GetInstantStateCommand {
++	#[serde(default, skip_serializing_if = "Option::is_none")]
++	pub refresh: Option<bool>,
++}
++
++impl Command for GetInstantStateCommand {
++	const NAME: &'static str = "get_instant_state";
++	const TIMEOUT_MS: Option<u64> = None;
++	type Output = InstantState;
++
++	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
++		serde_json::from_value::<InstantState>(data.unwrap_or_else(|| Value::Object(Map::new())))
++	}
++}
++
++/// Switch this exhausted session to the explicitly confirmed Main Agent.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct SwitchInstantToMainCommand {
++	pub provider: String,
++	#[serde(rename = "modelId")]
++	pub model_id: String,
++}
++
++impl Command for SwitchInstantToMainCommand {
++	const NAME: &'static str = "switch_instant_to_main";
++	const TIMEOUT_MS: Option<u64> = None;
++	type Output = InstantTarget;
++
++	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
++		serde_json::from_value::<InstantTarget>(data.unwrap_or_else(|| Value::Object(Map::new())))
++	}
++}
++
++/// Read this session's Desktop Auto mode and availability.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
++pub struct GetDesktopAutoCommand {}
++
++impl Command for GetDesktopAutoCommand {
++	const NAME: &'static str = "get_desktop_auto";
++	const TIMEOUT_MS: Option<u64> = None;
++	type Output = DesktopAutoState;
++
++	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
++		serde_json::from_value::<DesktopAutoState>(data.unwrap_or_else(|| Value::Object(Map::new())))
++	}
++}
++
++/// Switch this session's Desktop Auto mode.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct SetDesktopAutoCommand {
++	pub mode: DesktopAutoMode,
++}
++
++impl Command for SetDesktopAutoCommand {
++	const NAME: &'static str = "set_desktop_auto";
++	const TIMEOUT_MS: Option<u64> = None;
++	type Output = DesktopAutoState;
++
++	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
++		serde_json::from_value::<DesktopAutoState>(data.unwrap_or_else(|| Value::Object(Map::new())))
++	}
++}
++
++/// Classify and apply a Desktop Auto tier for the submitted prompt.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct ResolveDesktopAutoCommand {
++	pub text: String,
++}
++
++impl Command for ResolveDesktopAutoCommand {
++	const NAME: &'static str = "resolve_desktop_auto";
++	const TIMEOUT_MS: Option<u64> = None;
++	type Output = DesktopAutoState;
++
++	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
++		serde_json::from_value::<DesktopAutoState>(data.unwrap_or_else(|| Value::Object(Map::new())))
++	}
++}
++
+ /// Enable or disable fast mode for the session.
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+ pub struct SetFastModeCommand {
+@@ -7443,6 +7727,40 @@ impl Command for SetSessionNameCommand {
+ 	}
+ }
+ 
++/// Set the language of future generated titles for this RPC process; null or English uses the default.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
++pub struct SetTitleLanguageCommand {
++	#[serde(deserialize_with = "Deserialize::deserialize")]
++	pub language: Option<String>,
++}
++
++impl Command for SetTitleLanguageCommand {
++	const NAME: &'static str = "set_title_language";
++	const TIMEOUT_MS: Option<u64> = None;
++	type Output = SetTitleLanguageResult;
++
++	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
++		serde_json::from_value::<SetTitleLanguageResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
++	}
++}
++
++/// Set the language of Safeguard audit reasons and confirmation prompts for this RPC process; null or English uses the default.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
++pub struct SetSafeguardLanguageCommand {
++	#[serde(deserialize_with = "Deserialize::deserialize")]
++	pub language: Option<String>,
++}
++
++impl Command for SetSafeguardLanguageCommand {
++	const NAME: &'static str = "set_safeguard_language";
++	const TIMEOUT_MS: Option<u64> = None;
++	type Output = SetSafeguardLanguageResult;
++
++	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
++		serde_json::from_value::<SetSafeguardLanguageResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
++	}
++}
++
+ /// Hand the conversation off to a fresh session; null when no handoff was produced.
+ #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+ pub struct HandoffCommand {
+-- 
+2.47.3

@@ -10,15 +10,21 @@ const LOGICAL_ORIGIN = "https://ai.cicori.com";
 export const DEFAULT_CANDIDATES: readonly string[] =
   DISCOVERED_SEEDS.length > 0 ? [...DISCOVERED_SEEDS] : [LOGICAL_ORIGIN];
 
-/** CGS_BASE_URL replaces the whole list: a test server must never fall back to production. */
-export function candidatesFrom(env: NodeJS.ProcessEnv = process.env): string[] {
-  const override = env.CGS_BASE_URL?.trim();
-  return override ? [override.replace(/\/+$/, "")] : [...DEFAULT_CANDIDATES];
+// The packer always defines a string. Only unbundled source can use an injected test environment.
+declare const __CGS_BUILD_BASE_URL__: string;
+function customOrigin(env: NodeJS.ProcessEnv): string | undefined {
+  return typeof __CGS_BUILD_BASE_URL__ === "string" ? __CGS_BUILD_BASE_URL__ : env.CGS_BASE_URL?.trim().replace(/\/+$/, "");
 }
 
-/** The origin stored with the credential: the server's own name (or the override), never a Bootstrap-selected mirror. */
-export const logicalOrigin = (env: NodeJS.ProcessEnv = process.env): string =>
-  env.CGS_BASE_URL?.trim() ? candidatesFrom(env)[0]! : LOGICAL_ORIGIN;
+export const hasCustomBaseUrl = (env: NodeJS.ProcessEnv = process.env): boolean => Boolean(customOrigin(env));
+
+export function candidatesFrom(env: NodeJS.ProcessEnv = process.env): string[] {
+  const origin = customOrigin(env);
+  return origin ? [origin] : [...DEFAULT_CANDIDATES];
+}
+
+/** Credentials belong to the logical site, never to a mirror selected during bootstrap. */
+export const logicalOrigin = (env: NodeJS.ProcessEnv = process.env): string => customOrigin(env) || LOGICAL_ORIGIN;
 
 /** Cloudflare preferred-IP fallback (ADR 0015): on unless CGS_CLOUDFLARE=0. It only acts when no candidate answers on the normal route. */
 export function cloudflareFrom(env: NodeJS.ProcessEnv = process.env): { enabled: boolean } {

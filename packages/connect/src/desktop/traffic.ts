@@ -4,7 +4,7 @@
 // server's logical origin; the Router re-aims a request by its path, so any origin in the URL reaches the chosen one.
 import os from "node:os";
 import path from "node:path";
-import { candidatesFrom, cloudflareFrom } from "../defaults.ts";
+import { candidatesFrom, cloudflareFrom, hasCustomBaseUrl } from "../defaults.ts";
 import { createRouter, type RouterImpl, type RouterOptions } from "../router/index.ts";
 
 export interface Traffic {
@@ -29,7 +29,7 @@ export function createTraffic(env: NodeJS.ProcessEnv = process.env, options: Par
       upstream: candidatesFrom(env),
       cloudflare: cloudflareFrom(env),
       dataDir: connectDir(env),
-      discoverDomains: !env.CGS_BASE_URL?.trim(),
+      discoverDomains: !hasCustomBaseUrl(env),
       env,
       ...options,
     }));

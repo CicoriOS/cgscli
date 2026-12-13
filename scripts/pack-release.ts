@@ -82,6 +82,17 @@ export function setBundleVersion(bundle: string, ompVersion: string, cgsVersion:
   return bundle.slice(0, use.index) + `${use[1]}=${JSON.stringify(cgsVersion)}` + bundle.slice(use.index + assignment.length);
 }
 
+/** Define even the empty default so a release never reads an API origin at runtime. */
+export function releaseDefines(env: NodeJS.ProcessEnv = process.env) {
+  const raw = env.CGS_BUILD_BASE_URL?.trim();
+  const url = raw ? URL.parse(raw) : null;
+  if (raw && (!url || !["http:", "https:"].includes(url.protocol) || url.username || url.password ||
+      url.pathname !== "/" || url.search || url.hash)) {
+    throw new Error("CGS_BUILD_BASE_URL must be an HTTP(S) origin");
+  }
+  return { __CGS_BUILD_BASE_URL__: JSON.stringify(url?.origin ?? "") };
+}
+
 /**
  * ADR 0065 §2.4: compile the runtime entries into the package and leave thin `.ts` shells at their stable paths.
  * `root` keeps the output beside each source (`[dir]/[name].js`), so every `import.meta.url` lookup inside the bundle
@@ -94,6 +105,7 @@ export async function stageExtension(stage: string, options?: { benchDir?: strin
     target: "bun",
     format: "esm",
     splitting: true,
+    define: releaseDefines(),
     root,
     outdir: stage,
     external: ["@oh-my-pi/*"],

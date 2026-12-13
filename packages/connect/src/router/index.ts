@@ -4,6 +4,7 @@ import http2 from "node:http2";
 import fs from "node:fs";
 import path from "node:path";
 import type { Router, RouterStatus } from "../contracts.ts";
+import { inferenceStore, permits } from "../providers/inference.ts";
 import { PRODUCTION_ROOT_KEYS, rootsFromHex, verifyBundle, type Roots, type TunnelConfig } from "./bundle.ts";
 import { defaultCarrierUrl, dialTunnel, HEALTH_PATH, makeWsCarrier, ORIGIN_HEADER, targetKey, type Carrier, type Target } from "./tunnel.ts";
 import { bootstrap } from "./bootstrap.ts";
@@ -17,7 +18,8 @@ const MAX_REQUEST_BODY = 64 << 20;
 const RELAY_ATTEMPTS = 3;
 /** Handshakes in a row a socket node may fail before its health is tested (see `socket`). */
 const SOCKET_FAILURES = 3;
-/** How long a socket handshake may stay unopened before the attempt is abandoned (see `socket`). */
+/** Consecutive failed health-check cycles (each `SOCKET_FAILURES` handshakes) before rotating off a node whose HTTP health still passes. */
+const SOCKET_UPGRADE_CYCLES = 2;
 const SOCKET_OPEN_TIMEOUT_MS = 15_000;
 
 export interface RouterOptions {
@@ -286,8 +288,12 @@ export function createRouter(o: RouterOptions): RouterImpl {
     return true;
   }
 
+  function admitSend(req: Request) {
+    const permit = permits.get(req);
+    return permit && inferenceStore(o.dataDir).send(permit, () => true);
+  }
   const sendDirect = (req: Request, body: Uint8Array | undefined) =>
-    direct(new Request(new URL(new URL(req.url).pathname + new URL(req.url).search, up), {
+    admitSend(req) ?? direct(new Request(new URL(new URL(req.url).pathname + new URL(req.url).search, up), {
       method: req.method,
       headers: cleanHeaders(req.headers),
       body: body as unknown as BodyInit | undefined,
@@ -334,6 +340,8 @@ export function createRouter(o: RouterOptions): RouterImpl {
         }
         const client = await session;
         dialed = true;
+        const refusal = admitSend(req);
+        if (refusal) return refusal;
         return await h2Request(client, req.method, u.pathname + u.search, Object.fromEntries(cleanHeaders(req.headers)), body, req.signal);
       } catch (e) {
         last = e;
@@ -655,19 +663,28 @@ export function createRouter(o: RouterOptions): RouterImpl {
   // The node sockets use. It is chosen once and does not follow `up` around (HTTP may move on a CDN hiccup; presence may not).
   let socketNode: URL | null = null;
   let handshakeFailures = 0;
+  let socketGeneration = 0;
 
   async function socketFailed(node: URL): Promise<void> {
-    if (socketNode !== node || ++handshakeFailures < SOCKET_FAILURES) return;
-    handshakeFailures = 0;
-    // The node still answers the health test: whatever refuses sockets is not the node going away, so the device stays where it is.
-    if (await directHealthy(node)) return;
-    await rebootstrap();
-    if (socketNode === node && up.origin !== node.origin) {
-      log(`socket node ${node.host} unhealthy; moving to ${up.host}`);
-      socketNode = up;
+    if (socketNode !== node || ++handshakeFailures % SOCKET_FAILURES !== 0) return;
+    const generation = ++socketGeneration;
+    const healthy = await directHealthy(node);
+    if (generation !== socketGeneration || (healthy && handshakeFailures < SOCKET_FAILURES * SOCKET_UPGRADE_CYCLES)) return;
+    // A proxy can pass HTTP probes and consistently reject Upgrade. Walk
+    // past this origin, including when the first two candidates both fail.
+    const at = candidates.findIndex(c => c.origin === node.origin);
+    const others = at < 0 ? candidates : [...candidates.slice(at + 1), ...candidates.slice(0, at)];
+    let next = others.length ? await bootstrap(others, { direct, log, patienceMs: o.patienceMs }) : null;
+    if (!next && generation === socketGeneration) {
+      await rebootstrap();
+      next = up;
+    }
+    if (generation === socketGeneration && next && next.origin !== node.origin) {
+      log(`socket node ${node.host} ${healthy ? "refusing websocket upgrades" : "unhealthy"}; moving to ${next.host}`);
+      handshakeFailures = 0;
+      socketNode = next;
     }
   }
-
   async function socket(path: string, headers: Record<string, string>): Promise<WebSocket> {
     await firstBoot;
     const node = (socketNode ??= up);
@@ -705,7 +722,10 @@ export function createRouter(o: RouterOptions): RouterImpl {
     ws.addEventListener("open", () => {
       opened = true;
       settled();
-      if (socketNode === node) handshakeFailures = 0;
+      if (socketNode === node) {
+        handshakeFailures = 0;
+        socketGeneration++;
+      }
     });
     ws.addEventListener("error", refuse);
     ws.addEventListener("close", refuse);

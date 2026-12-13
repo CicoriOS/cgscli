@@ -1,0 +1,484 @@
+From 56e12196525f57c2e469ee594694e832d401d1e1 Mon Sep 17 00:00:00 2001
+From: Creeper23456 <Creeper23456@outlook.com>
+Date: Sun, 13 Dec 2026 23:58:55 +0800
+Subject: [PATCH 01/13] utils
+
+Reason: Keep worker selectors, logs, directories and retry opt-out consistent across processes.
+Upstream: not submitted; distribution integration (P17, P18, P25, P29).
+Remove-when: host settings and fetch honor the same names, retention and no-replay policy.
+---
+ packages/utils/src/dirs.ts                    | 13 +++++++----
+ packages/utils/src/fetch-retry.ts             |  4 +++-
+ packages/utils/src/logger.ts                  |  7 +++---
+ packages/utils/src/worker-host.ts             |  5 ++++-
+ .../utils/test/dirs-python-gateway.test.ts    |  6 ++---
+ packages/utils/test/dirs-xdg.test.ts          | 16 +++++++-------
+ packages/utils/test/dirs.test.ts              |  2 +-
+ packages/utils/test/fetch-retry.test.ts       | 19 ++++++++++++++++
+ .../utils/test/fixtures/local-day-probe.ts    |  2 +-
+ .../fixtures/stderr-guard-rotation-probe.ts   |  4 ++--
+ packages/utils/test/logger-contract.test.ts   |  8 +++----
+ .../utils/test/logger-multiprocess.test.ts    |  9 ++++----
+ .../utils/test/natives-dir-override.test.ts   |  6 ++---
+ packages/utils/test/profiles.test.ts          | 22 +++++++++----------
+ packages/utils/test/stderr-guard.test.ts      |  4 ++--
+ packages/utils/test/worker-host.test.ts       |  2 ++
+ 16 files changed, 80 insertions(+), 49 deletions(-)
+
+diff --git a/packages/utils/src/dirs.ts b/packages/utils/src/dirs.ts
+index 466073c..2eb0bc9 100644
+--- a/packages/utils/src/dirs.ts
++++ b/packages/utils/src/dirs.ts
+@@ -19,8 +19,8 @@ import { engines, version } from "../package.json" with { type: "json" };
+ import { isEnoent, isEnotdir } from "./fs-error";
+ import { isBunTestRuntime } from "./test-runtime";
+ 
+-/** App name (e.g. "omp") */
+-export const APP_NAME: string = "omp";
++/** The command name users type (the CGS build installs as `cgs`); every hint that names the command prints it. */
++export const APP_NAME: string = "cgs";
+ 
+ /** Public homepage that inference gateways (OpenRouter, Vercel AI Gateway) credit omp traffic to. */
+ export const APP_URL: string = "https://omp.sh/";
+@@ -701,7 +701,7 @@ export function getLogsDir(): string {
+ 
+ /**
+  * Local-timezone `YYYY-MM-DD` day key (zero-padded), formatted exactly like
+- * the rotating log sink's file naming: log files are named `omp.<day>.<pid>.log`
++ * the rotating log sink's file naming: log files are named `<app>.<day>.<pid>.log`
+  * with the LOCAL day, not the UTC day `toISOString()` yields. Anything that
+  * computes "today's" log path or matches same-day log files by name must use
+  * this key, or between local midnight and UTC midnight it points at files that
+@@ -711,7 +711,12 @@ export function localDay(date: Date): string {
+ 	return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+ }
+ 
+-/** Get this process's dated log path (~/.omp/logs/omp.YYYY-MM-DD.PID.log, local-day named like the rotating sink). */
++/** Match current and pre-branding files for both retention and diagnostics: day, PID, rollover. */
++export const PROCESS_LOG_PATTERN = new RegExp(
++	String.raw`^(?:${APP_NAME}|omp)\.(\d{4}-\d{2}-\d{2})\.(\d+)\.log(?:\.(\d+))?$`,
++);
++
++/** Get this process's dated log path, local-day named like the rotating sink. */
+ export function getLogPath(date = new Date(), pid = process.pid): string {
+ 	return path.join(getLogsDir(), `${APP_NAME}.${localDay(date)}.${pid}.log`);
+ }
+diff --git a/packages/utils/src/fetch-retry.ts b/packages/utils/src/fetch-retry.ts
+index a073e5b..8f7f1fc 100644
+--- a/packages/utils/src/fetch-retry.ts
++++ b/packages/utils/src/fetch-retry.ts
+@@ -346,7 +346,8 @@ const DEFAULT_MAX_ATTEMPTS = 5;
+ 
+ /**
+  * Fetch with bounded retries and sensible defaults. Retries on any
+- * `isRetryableStatus` (5xx, 408, 429) and on transient network errors. Server
++ * `isRetryableStatus` (5xx, 408, 429) and on transient network errors. A response
++ * with `x-should-retry: false` is returned without retrying. Server
+  * `Retry-After`/quota hints are honoured up to `maxDelayMs`; a hint that exceeds
+  * the cap returns the current response so the caller can fail fast. Aborts on
+  * `init.signal` propagate as `"Request was aborted"`.
+@@ -397,6 +398,7 @@ export async function fetchWithRetry(
+ 		}
+ 
+ 		if (!isRetryableStatus(response.status)) return response;
++		if (response.headers.get("x-should-retry")?.trim().toLowerCase() === "false") return response;
+ 		if (attempt + 1 >= maxAttempts) return response;
+ 
+ 		const retryBody = await response.clone().text();
+diff --git a/packages/utils/src/logger.ts b/packages/utils/src/logger.ts
+index 94d0d6f..a4eab03 100644
+--- a/packages/utils/src/logger.ts
++++ b/packages/utils/src/logger.ts
+@@ -1,7 +1,7 @@
+ /**
+  * Centralized logger for omp.
+  *
+- * Default: rotating `~/.omp/logs/omp.<DATE>.<PID>.log`, no console output (writing
++ * Default: rotating `<app>.<DATE>.<PID>.log`, no console output (writing
+  * to stdout/stderr would corrupt the TUI). Long-running headless services
+  * (the auth broker, etc.) call {@link setTransports} to swap in a console
+  * transport so a process supervisor (pm2, journald, k8s) captures the logs.
+@@ -20,7 +20,7 @@ import * as fs from "node:fs";
+ import * as os from "node:os";
+ import * as path from "node:path";
+ import { isPromise } from "node:util/types";
+-import { getLogsDir, localDay } from "./dirs";
++import { APP_NAME, getLogsDir, localDay, PROCESS_LOG_PATTERN } from "./dirs";
+ import { RotatingFileSink } from "./logger/rotating-file";
+ import { isPidAlive } from "./pid";
+ import { setStderrRedirectTarget } from "./stderr-guard";
+@@ -172,7 +172,6 @@ function dispatchToSinks(event: LogEvent): void {
+ 	}
+ }
+ 
+-const PROCESS_LOG_PATTERN = /^omp\.(\d{4}-\d{2}-\d{2})\.(\d+)\.log(?:\.(\d+))?$/;
+ /** Per-process audit files written by earlier releases; current sinks track rotations in memory. */
+ const PROCESS_AUDIT_PATTERN = /^\.omp\.(\d+)-audit\.json$/;
+ /** Shared daily logs (plain, size-rolled, or gzipped) written by the winston-era logger. */
+@@ -442,7 +441,7 @@ function makeFileTransport(dir?: string): RotatingFileSink {
+ 	// The sink opens (and creates) its file on the first batch written.
+ 	return new RotatingFileSink({
+ 		directory: logsDir,
+-		filenamePrefix: "omp",
++		filenamePrefix: APP_NAME,
+ 		filenameSuffix: String(process.pid),
+ 		maxBytes: 10 * 1024 * 1024,
+ 		maxFiles: 5,
+diff --git a/packages/utils/src/worker-host.ts b/packages/utils/src/worker-host.ts
+index 3c6e45a..da49a33 100644
+--- a/packages/utils/src/worker-host.ts
++++ b/packages/utils/src/worker-host.ts
+@@ -3,6 +3,9 @@ import { stripWindowsExtendedLengthPathPrefix } from "./path";
+ /** Prefix reserved for argv selectors dispatched by the shared CLI worker host. */
+ export const WORKER_HOST_SELECTOR_PREFIX = "__omp_worker_";
+ 
++/** Prefix of the selectors CGS owns (P18): the CGS daemon is `__cgs_worker_daemon`. They dispatch through the same host. */
++export const CGS_WORKER_HOST_SELECTOR_PREFIX = "__cgs_worker_";
++
+ /**
+  * Selector of a shell process: `omp __omp_worker_shell_process [options] -- <command>` runs one
+  * command in the embedded shell as a process of its own (a named service, a pty command). The
+@@ -12,7 +15,7 @@ export const SHELL_PROCESS_SELECTOR = "__omp_worker_shell_process";
+ 
+ /** Whether an argv value selects a worker hosted by the shared CLI entrypoint. */
+ export function isWorkerHostSelector(value: string | undefined): value is string {
+-	return value?.startsWith(WORKER_HOST_SELECTOR_PREFIX) ?? false;
++	return (value?.startsWith(WORKER_HOST_SELECTOR_PREFIX) || value?.startsWith(CGS_WORKER_HOST_SELECTOR_PREFIX)) ?? false;
+ }
+ 
+ /**
+diff --git a/packages/utils/test/dirs-python-gateway.test.ts b/packages/utils/test/dirs-python-gateway.test.ts
+index d6caee8..b8c07f2 100644
+--- a/packages/utils/test/dirs-python-gateway.test.ts
++++ b/packages/utils/test/dirs-python-gateway.test.ts
+@@ -39,19 +39,19 @@ describe("python gateway directory", () => {
+ 
+ 		process.env.PI_CONFIG_DIR = `.omp-test-${Snowflake.next()}`;
+ 		process.env.XDG_STATE_HOME = path.join(tempRoot, "state");
+-		await fs.mkdir(path.join(process.env.XDG_STATE_HOME, "omp"), { recursive: true });
++		await fs.mkdir(path.join(process.env.XDG_STATE_HOME, "cgs"), { recursive: true });
+ 
+ 		const defaultAgentDir = path.join(os.homedir(), getConfigDirName(), "agent");
+ 		setAgentDir(defaultAgentDir);
+ 
+-		expect(getPythonGatewayDir()).toBe(path.join(process.env.XDG_STATE_HOME, "omp", "python-gateway"));
++		expect(getPythonGatewayDir()).toBe(path.join(process.env.XDG_STATE_HOME, "cgs", "python-gateway"));
+ 	});
+ 
+ 	it("keeps custom agent profiles isolated from XDG shared state", async () => {
+ 		if (process.platform === "win32") return;
+ 
+ 		process.env.XDG_STATE_HOME = path.join(tempRoot, "state");
+-		await fs.mkdir(path.join(process.env.XDG_STATE_HOME, "omp"), { recursive: true });
++		await fs.mkdir(path.join(process.env.XDG_STATE_HOME, "cgs"), { recursive: true });
+ 		const customAgentDir = path.join(tempRoot, "custom-agent");
+ 
+ 		setAgentDir(customAgentDir);
+diff --git a/packages/utils/test/dirs-xdg.test.ts b/packages/utils/test/dirs-xdg.test.ts
+index b1b0fba..64c072b 100644
+--- a/packages/utils/test/dirs-xdg.test.ts
++++ b/packages/utils/test/dirs-xdg.test.ts
+@@ -66,14 +66,14 @@ describe("XDG-aware runtime paths", () => {
+ 		"routes skill descriptions db and predict state under an initialized $XDG_DATA_HOME/omp",
+ 		async () => {
+ 			const xdgData = path.join(tempRoot, "data");
+-			await fs.mkdir(path.join(xdgData, "omp"), { recursive: true });
++			await fs.mkdir(path.join(xdgData, "cgs"), { recursive: true });
+ 			process.env.XDG_DATA_HOME = xdgData;
+ 			setAgentDir(defaultAgentDir);
+ 
+-			expect(getSkillDescriptionsDbPath()).toBe(path.join(xdgData, "omp", "skill-descriptions.db"));
+-			expect(getPredictStateDir(undefined, "ngram")).toBe(path.join(xdgData, "omp", "predict", "ngram"));
++			expect(getSkillDescriptionsDbPath()).toBe(path.join(xdgData, "cgs", "skill-descriptions.db"));
++			expect(getPredictStateDir(undefined, "ngram")).toBe(path.join(xdgData, "cgs", "predict", "ngram"));
+ 			// The daemon passes its agent dir explicitly; the default dir still resolves to XDG.
+-			expect(getPredictStateDir(defaultAgentDir, "ngram")).toBe(path.join(xdgData, "omp", "predict", "ngram"));
++			expect(getPredictStateDir(defaultAgentDir, "ngram")).toBe(path.join(xdgData, "cgs", "predict", "ngram"));
+ 		},
+ 	);
+ 
+@@ -82,7 +82,7 @@ describe("XDG-aware runtime paths", () => {
+ 		await fs.mkdir(legacy, { recursive: true });
+ 		await Bun.write(path.join(legacy, "cursor.json"), JSON.stringify({ historyId: 42 }));
+ 		const xdgData = path.join(tempRoot, "data");
+-		await fs.mkdir(path.join(xdgData, "omp"), { recursive: true });
++		await fs.mkdir(path.join(xdgData, "cgs"), { recursive: true });
+ 		process.env.XDG_DATA_HOME = xdgData;
+ 		setAgentDir(defaultAgentDir);
+ 
+@@ -97,9 +97,9 @@ describe("XDG-aware runtime paths", () => {
+ 
+ 	it.skipIf(!xdgPlatform)("shares the daemon runtime dir across profiles and custom agent dirs", async () => {
+ 		const xdgState = path.join(tempRoot, "state");
+-		await fs.mkdir(path.join(xdgState, "omp"), { recursive: true });
++		await fs.mkdir(path.join(xdgState, "cgs"), { recursive: true });
+ 		process.env.XDG_STATE_HOME = xdgState;
+-		const shared = path.join(xdgState, "omp", "run", "daemon");
++		const shared = path.join(xdgState, "cgs", "run", "daemon");
+ 
+ 		setAgentDir(defaultAgentDir);
+ 		expect(getDaemonDir()).toBe(shared);
+@@ -114,7 +114,7 @@ describe("XDG-aware runtime paths", () => {
+ 		const custom = path.join(tempRoot, "custom-agent");
+ 		await fs.mkdir(custom, { recursive: true });
+ 		const xdgData = path.join(tempRoot, "data");
+-		await fs.mkdir(path.join(xdgData, "omp"), { recursive: true });
++		await fs.mkdir(path.join(xdgData, "cgs"), { recursive: true });
+ 		process.env.XDG_DATA_HOME = xdgData;
+ 		setAgentDir(custom);
+ 
+diff --git a/packages/utils/test/dirs.test.ts b/packages/utils/test/dirs.test.ts
+index 3273c1e..f2da23e 100644
+--- a/packages/utils/test/dirs.test.ts
++++ b/packages/utils/test/dirs.test.ts
+@@ -110,7 +110,7 @@ describe("dated log path", () => {
+ 		// sink (logger/rotating-file.ts) never creates.
+ 		const date = new Date(2026, 4, 31, 2, 30);
+ 		expect(localDay(date)).toBe("2026-05-31");
+-		expect(path.basename(getLogPath(date, 123))).toBe("omp.2026-05-31.123.log");
++		expect(path.basename(getLogPath(date, 123))).toBe("cgs.2026-05-31.123.log");
+ 	});
+ 
+ 	it("keeps the local-day key under a forced non-UTC timezone", () => {
+diff --git a/packages/utils/test/fetch-retry.test.ts b/packages/utils/test/fetch-retry.test.ts
+index 3835a9e..1a9bf84 100644
+--- a/packages/utils/test/fetch-retry.test.ts
++++ b/packages/utils/test/fetch-retry.test.ts
+@@ -64,6 +64,25 @@ describe("fetchWithRetry", () => {
+ 		expect(attempt).toBe(2);
+ 	});
+ 
++	it("returns a retryable response without backing off when the server opts out", async () => {
++		let calls = 0;
++		const denied = new Response("rebuild the request", { status: 503, headers: { "x-should-retry": " FaLsE " } });
++		const response = await fetchWithRetry("https://example.invalid/no-retry", {
++			fetch: async () => {
++				calls++;
++				return denied;
++			},
++			maxAttempts: 3,
++			defaultDelayMs: () => {
++				throw new Error("unexpected backoff");
++			},
++		});
++
++		expect(calls).toBe(1);
++		expect(response).toBe(denied);
++		expect(await response.text()).toBe("rebuild the request");
++	});
++
+ 	it("lets callers stop retries for deterministic response bodies", async () => {
+ 		let attempt = 0;
+ 		const customFetch = async () => {
+diff --git a/packages/utils/test/fixtures/local-day-probe.ts b/packages/utils/test/fixtures/local-day-probe.ts
+index 611b08e..f656234 100644
+--- a/packages/utils/test/fixtures/local-day-probe.ts
++++ b/packages/utils/test/fixtures/local-day-probe.ts
+@@ -14,7 +14,7 @@ if (date.getTimezoneOffset() === 0 || localDay(date) === date.toISOString().slic
+ 	process.exit(2);
+ }
+ const basename = getLogPath(date, 7).replace(/.*[/\\]/, "");
+-if (basename !== `omp.${localDay(date)}.7.log`) {
++if (basename !== `cgs.${localDay(date)}.7.log`) {
+ 	console.error(`getLogPath used the UTC day key: ${basename}`);
+ 	process.exit(1);
+ }
+diff --git a/packages/utils/test/fixtures/stderr-guard-rotation-probe.ts b/packages/utils/test/fixtures/stderr-guard-rotation-probe.ts
+index ba6d6d2..66156f8 100644
+--- a/packages/utils/test/fixtures/stderr-guard-rotation-probe.ts
++++ b/packages/utils/test/fixtures/stderr-guard-rotation-probe.ts
+@@ -8,7 +8,7 @@
+  */
+ import * as fs from "node:fs";
+ import * as path from "node:path";
+-import { getLogPath } from "../../src/dirs";
++import { APP_NAME, getLogPath } from "../../src/dirs";
+ import { RotatingFileSink } from "../../src/logger/rotating-file";
+ import { restoreTerminalStderr, setStderrRedirectTarget, suppressTerminalStderr } from "../../src/stderr-guard";
+ 
+@@ -18,7 +18,7 @@ const thirdDay = process.argv[4];
+ 
+ const sink = new RotatingFileSink({
+ 	directory,
+-	filenamePrefix: "omp",
++	filenamePrefix: APP_NAME,
+ 	filenameSuffix: String(process.pid),
+ 	maxBytes: 10 * 1024 * 1024,
+ 	maxFiles: 5,
+diff --git a/packages/utils/test/logger-contract.test.ts b/packages/utils/test/logger-contract.test.ts
+index 1fffedf..3cd7305 100644
+--- a/packages/utils/test/logger-contract.test.ts
++++ b/packages/utils/test/logger-contract.test.ts
+@@ -86,7 +86,7 @@ async function runScenario(
+ 
+ async function logFileNames(directory: string): Promise<string[]> {
+ 	return (await fs.readdir(directory))
+-		.filter(name => /^omp\.\d{4}-\d{2}-\d{2}\.\d+\.log(?:\.\d+)?$/.test(name))
++		.filter(name => /^cgs\.\d{4}-\d{2}-\d{2}\.\d+\.log(?:\.\d+)?$/.test(name))
+ 		.sort();
+ }
+ 
+@@ -133,7 +133,7 @@ describe("central logger byte contract", () => {
+ 		expect(result.stdout).toBe("");
+ 		expect(result.stderr).toBe("");
+ 		const log = await readSingleLog(result.primaryDir);
+-		expect(log.name).toBe(`omp.2026-01-01.${result.pid}.log`);
++		expect(log.name).toBe(`cgs.2026-01-01.${result.pid}.log`);
+ 		const expected = [
+ 			expectedLine(result.pid, "error", "level-error", { ordinal: 1 }),
+ 			expectedLine(result.pid, "warn", "level-warn", { ordinal: 2 }),
+@@ -400,7 +400,7 @@ describe("DailyRotateFile option and retention contract", () => {
+ 		const result = await runScenario("date-retention");
+ 		expect(result.stdout).toBe("");
+ 		expect(result.stderr).toBe("");
+-		const expectedNames = [2, 3, 4, 5, 6].map(day => `omp.2026-01-0${day}.${result.pid}.log`);
++		const expectedNames = [2, 3, 4, 5, 6].map(day => `cgs.2026-01-0${day}.${result.pid}.log`);
+ 		expect(await logFileNames(result.primaryDir)).toEqual(expectedNames);
+ 		for (const [offset, name] of expectedNames.entries()) {
+ 			const day = offset + 2;
+@@ -416,7 +416,7 @@ describe("DailyRotateFile option and retention contract", () => {
+ 		const result = await runScenario("size-rotation");
+ 		expect(result.stdout).toBe("");
+ 		expect(result.stderr).toBe("");
+-		const baseName = `omp.2026-01-01.${result.pid}.log`;
++		const baseName = `cgs.2026-01-01.${result.pid}.log`;
+ 		const rotatedName = `${baseName}.1`;
+ 		expect(await logFileNames(result.primaryDir)).toEqual([baseName, rotatedName]);
+ 		const basePath = path.join(result.primaryDir, baseName);
+diff --git a/packages/utils/test/logger-multiprocess.test.ts b/packages/utils/test/logger-multiprocess.test.ts
+index c5a69e5..4f89ebb 100644
+--- a/packages/utils/test/logger-multiprocess.test.ts
++++ b/packages/utils/test/logger-multiprocess.test.ts
+@@ -66,20 +66,21 @@ describe("multiprocess file logging", () => {
+ 		seed.stdin.end();
+ 		expect(await seed.exited).toBe(0);
+ 		const seedLog = (await fs.readdir(logsDir)).find(name => name.endsWith(`.${seed.pid}.log`));
+-		const seedDate = seedLog?.match(/^omp\.(\d{4}-\d{2}-\d{2})\./)?.[1];
++		const seedDate = seedLog?.match(/^cgs\.(\d{4}-\d{2}-\d{2})\./)?.[1];
+ 		if (!seedDate) throw new Error("probe did not create a dated log");
+ 		const baseDate = new Date(`${seedDate}T12:00:00`);
+ 		const localDate = (daysAgo: number): string => localDayBefore(baseDate, daysAgo);
+ 		const retainedNames: string[] = [];
+ 		const expiredNames: string[] = [];
+-		for (const pid of exitedPids) {
++		for (const [index, pid] of exitedPids.entries()) {
++			const prefix = index === 0 ? "cgs" : "omp";
+ 			for (let daysAgo = -1; daysAgo <= 5; daysAgo++) {
+-				const name = `omp.${localDate(daysAgo)}.${pid}.log`;
++				const name = `${prefix}.${localDate(daysAgo)}.${pid}.log`;
+ 				await Bun.write(path.join(logsDir, name), name);
+ 				await fs.utimes(path.join(logsDir, name), 2, 2);
+ 				(daysAgo > 0 && daysAgo < 5 ? retainedNames : expiredNames).push(name);
+ 			}
+-			const rolloverName = `omp.${localDate(0)}.${pid}.log.1`;
++			const rolloverName = `${prefix}.${localDate(0)}.${pid}.log.1`;
+ 			await Bun.write(path.join(logsDir, rolloverName), rolloverName);
+ 			await fs.utimes(path.join(logsDir, rolloverName), 2, 2);
+ 			retainedNames.push(rolloverName);
+diff --git a/packages/utils/test/natives-dir-override.test.ts b/packages/utils/test/natives-dir-override.test.ts
+index b6dd6cd..07c96f4 100644
+--- a/packages/utils/test/natives-dir-override.test.ts
++++ b/packages/utils/test/natives-dir-override.test.ts
+@@ -53,15 +53,15 @@ describe("native directory override", () => {
+ 		const cache = path.join(tempRoot, "cache");
+ 		const data = path.join(tempRoot, "data");
+ 		const shared = path.join(tempRoot, "shared");
+-		await fs.mkdir(path.join(cache, "omp", "profiles", "isolated"), { recursive: true });
+-		await fs.mkdir(path.join(data, "omp", "profiles", "isolated"), { recursive: true });
++		await fs.mkdir(path.join(cache, "cgs", "profiles", "isolated"), { recursive: true });
++		await fs.mkdir(path.join(data, "cgs", "profiles", "isolated"), { recursive: true });
+ 		process.env.XDG_CACHE_HOME = cache;
+ 		process.env.XDG_DATA_HOME = data;
+ 		process.env.PI_CONFIG_DIR = ".alternate";
+ 		process.env.OMP_PROFILE = "isolated";
+ 		__resetDirsFromEnvForTests();
+ 		const defaultNatives = path.join(
+-			xdgPlatform ? path.join(cache, "omp") : path.join(home, ".alternate"),
++			xdgPlatform ? path.join(cache, "cgs") : path.join(home, ".alternate"),
+ 			"profiles",
+ 			"isolated",
+ 			"natives",
+diff --git a/packages/utils/test/profiles.test.ts b/packages/utils/test/profiles.test.ts
+index 5c8b578..43d50d7 100644
+--- a/packages/utils/test/profiles.test.ts
++++ b/packages/utils/test/profiles.test.ts
+@@ -146,16 +146,16 @@ describe("profile directories", () => {
+ 		process.env.XDG_CACHE_HOME = path.join(tempRoot, "cache");
+ 		// Named profiles only adopt XDG when their *own* XDG path already exists,
+ 		// so the profile location stays stable across activations.
+-		await fs.mkdir(path.join(process.env.XDG_DATA_HOME, "omp", "profiles", "work"), { recursive: true });
+-		await fs.mkdir(path.join(process.env.XDG_STATE_HOME, "omp", "profiles", "work"), { recursive: true });
+-		await fs.mkdir(path.join(process.env.XDG_CACHE_HOME, "omp", "profiles", "work"), { recursive: true });
++		await fs.mkdir(path.join(process.env.XDG_DATA_HOME, "cgs", "profiles", "work"), { recursive: true });
++		await fs.mkdir(path.join(process.env.XDG_STATE_HOME, "cgs", "profiles", "work"), { recursive: true });
++		await fs.mkdir(path.join(process.env.XDG_CACHE_HOME, "cgs", "profiles", "work"), { recursive: true });
+ 
+ 		setProfile("work");
+ 
+-		expect(getAgentDbPath()).toBe(path.join(process.env.XDG_DATA_HOME, "omp", "profiles", "work", "agent.db"));
+-		expect(getSessionsDir()).toBe(path.join(process.env.XDG_DATA_HOME, "omp", "profiles", "work", "sessions"));
++		expect(getAgentDbPath()).toBe(path.join(process.env.XDG_DATA_HOME, "cgs", "profiles", "work", "agent.db"));
++		expect(getSessionsDir()).toBe(path.join(process.env.XDG_DATA_HOME, "cgs", "profiles", "work", "sessions"));
+ 		expect(getPythonGatewayDir()).toBe(
+-			path.join(process.env.XDG_STATE_HOME, "omp", "profiles", "work", "python-gateway"),
++			path.join(process.env.XDG_STATE_HOME, "cgs", "profiles", "work", "python-gateway"),
+ 		);
+ 	});
+ 
+@@ -173,12 +173,12 @@ describe("profile directories", () => {
+ 		const firstAgentDir = getAgentDir();
+ 		expect(firstAgentDir).toBe(path.join(os.homedir(), configDir, "profiles", "work", "agent"));
+ 
+-		// Later, the base XDG app dir materializes (e.g. via `omp config init-xdg`
++		// Later, the base XDG app dir materializes (e.g. via `cgs config init-xdg`
+ 		// migrating only the default-profile data). The named profile must stay
+ 		// in its original location until the user explicitly migrates it.
+-		await fs.mkdir(path.join(process.env.XDG_DATA_HOME, "omp"), { recursive: true });
+-		await fs.mkdir(path.join(process.env.XDG_STATE_HOME, "omp"), { recursive: true });
+-		await fs.mkdir(path.join(process.env.XDG_CACHE_HOME, "omp"), { recursive: true });
++		await fs.mkdir(path.join(process.env.XDG_DATA_HOME, "cgs"), { recursive: true });
++		await fs.mkdir(path.join(process.env.XDG_STATE_HOME, "cgs"), { recursive: true });
++		await fs.mkdir(path.join(process.env.XDG_CACHE_HOME, "cgs"), { recursive: true });
+ 
+ 		setProfile(undefined);
+ 		setProfile("work");
+@@ -429,7 +429,7 @@ describe("dirs module import behavior", () => {
+ 			// import time — the exact ordering refreshDirsFromEnv() guards.
+ 			await Bun.write(path.join(agentDir, ".env"), `XDG_STATE_HOME=${xdgStateRoot}\n`);
+ 			// Named profiles only adopt XDG when their own XDG path already exists.
+-			const xdgProfileRoot = path.join(xdgStateRoot, "omp", "profiles", "work");
++			const xdgProfileRoot = path.join(xdgStateRoot, "cgs", "profiles", "work");
+ 			await fs.mkdir(xdgProfileRoot, { recursive: true });
+ 
+ 			const probePath = path.join(root, "probe.ts");
+diff --git a/packages/utils/test/stderr-guard.test.ts b/packages/utils/test/stderr-guard.test.ts
+index 0b121ed..69e9283 100644
+--- a/packages/utils/test/stderr-guard.test.ts
++++ b/packages/utils/test/stderr-guard.test.ts
+@@ -194,9 +194,9 @@ describe("stderr guard", () => {
+ 		const report = JSON.parse(stdout) as RotationReport;
+ 		// 2026-09-22T17:00Z is 2026-09-23 01:00 in Singapore: the sink names
+ 		// the local day, and getLogPath() must name the same file.
+-		expect(report.startupFile).toBe(`omp.2026-09-23.${proc.pid}.log`);
++		expect(report.startupFile).toBe(`cgs.2026-09-23.${proc.pid}.log`);
+ 		expect(report.logPathBasename).toBe(report.startupFile);
+-		expect(report.currentFile).toBe(`omp.2026-09-24.${proc.pid}.log`);
++		expect(report.currentFile).toBe(`cgs.2026-09-24.${proc.pid}.log`);
+ 
+ 		if (report.forced) {
+ 			expect(report.startupBody).toContain("startup-day-marker");
+diff --git a/packages/utils/test/worker-host.test.ts b/packages/utils/test/worker-host.test.ts
+index c2fd449..165b96a 100644
+--- a/packages/utils/test/worker-host.test.ts
++++ b/packages/utils/test/worker-host.test.ts
+@@ -24,6 +24,8 @@ describe("worker-host selectors", () => {
+ 		expect(WORKER_HOST_SELECTOR_PREFIX).toBe("__omp_worker_");
+ 		expect(isWorkerHostSelector("__omp_worker_stats_sync")).toBeTrue();
+ 		expect(isWorkerHostSelector("__omp_worker_computer")).toBeTrue();
++		// P18: a selector that is not recognized would start a full CLI, which spawns the daemon again, without end.
++		expect(isWorkerHostSelector("__cgs_worker_daemon")).toBeTrue();
+ 		expect(isWorkerHostSelector("--version")).toBeFalse();
+ 		expect(isWorkerHostSelector(undefined)).toBeFalse();
+ 	});
+-- 
+2.47.3

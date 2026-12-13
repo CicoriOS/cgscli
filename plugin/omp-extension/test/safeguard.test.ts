@@ -814,7 +814,7 @@ test("local pre-filter gate passes normal omp shell/eval commands and escalates 
     "ls -la /Users/alice/Projects/acme/src/components/auth/oauth_pkce_callback_handler_v2.tsx",
     "git status && git diff --stat",
     "git checkout 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
-    "bun test packages/connect/test/remote/daemon/e2e-cgi-cutover.test.ts",
+    "bun test packages/connect/test/core/profile.test.ts",
     "NODE_ENV=production vite build",
     "/usr/bin/env python3 -c \"print(1 + 2)\"",
   ];

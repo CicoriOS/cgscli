@@ -15,6 +15,8 @@ cgs
 
 进入后输入 `/login`,选择 CGS,用设备流程登录。登录后即可使用 Cicori AI 网关提供的各家模型。
 
+正式包绑定 CGS API，登录和推理使用内置的官方入口及站点域名发现。运行时设置 `CGS_BASE_URL` 不会切换站点。
+
 `/agents` 打开 Agent 管理界面。若要用云端默认模型布局覆盖本地布局并重新跟随云端更新，请使用 `/agents-layout sync`。
 
 `/agents` opens the agent dashboard. Use `/agents-layout sync` to replace your local model layout with the cloud default and follow future cloud updates.
@@ -30,6 +32,10 @@ cgs
 Desktop-managed installs normally update through CGS Desktop. To force a CLI-only update, quit CGS Desktop and run `cgs update --force`.
 
 CGS Connect 或账号后台同步故障会在 TUI 内提示，不会直接写到终端。远程访问可先用 `/connect status` 检查；进一步诊断查看 CGS 配置根目录下的 OMP `logs/` 轮转日志。
+
+中继连接连续三次未能完成 WebSocket 握手时，Connect 会检查当前节点的 HTTP 健康状态。探活失败就尝试其他节点；探活通过但连续六次仍无法握手，也会尝试其他健康节点。成功打开连接后重新计数。
+
+CGS 推理请求首发后最多再发送三次，恢复会话和备用模型共用这个上限。模型没有可用配置或被管理员停用时，当前模型立即停止重试，默认熔断五分钟；连续五次临时故障则熔断一分钟。只有显式配置的 `retry.fallbackChains` 可以触发备用模型。网关返回 `429 retry_limit_exceeded` 时，客户端按 `Retry-After` 冷却对应账号或模型，不会切换凭据。
 
 `/report` 可提交当前会话的问题。Safeguard 命中关键词规则后，TUI 会提示该命令，桌面端可点「打开报告」。填写说明并确认诊断文件清单后才上传。如果获取上传许可时连接中断，请重新提交；客户端不会自动重发这一步。
 
@@ -52,10 +58,44 @@ Safeguard 模型审核总计最多 28 秒。网络故障最多重试三次；模
 ## 开发
 
 ```sh
-bun install
-bun test                      # 全部包、扩展与脚本的测试
-bunx tsc -p tsconfig.json --noEmit
+bun install --frozen-lockfile
+bun test                      # 客户端、扩展和构建脚本
+bun run typecheck
 ```
+
+### 模块补丁与本机构建
+
+`patches/` 存放相对 `omp.lock.json` 的 13 个模块补丁，按文件名前缀顺序整体重放。每个上游文件只出现一次。补丁头保留原功能编号、原因、上游状态和移除条件。
+
+| 序号 | 上游模块 |
+|---|---|
+| 0001–0005 | `utils`、`catalog`、`ai`、`agent`、`stats` |
+| 0006–0010 | `coding-agent` 的 daemon、会话与任务、工具与扩展、交互与 RPC、CLI 与配置 |
+| 0011–0013 | Web 客户端、SDK、文档 |
+
+使用空构建目录、Bun 1.4.4 和上游 `rust-toolchain.toml` 指定的工具链。下面在仓库根目录执行，`N` 为显式指定的本地打包后缀（与目标版本一致，格式为 `N` 或 `N.M`）。
+
+```sh
+bun scripts/gen-domains.ts --check
+bun scripts/fetch-omp.ts .build/omp
+bun scripts/replay-patches.ts .build/omp
+bun scripts/brand-commands.ts .build/omp --check
+(cd .build/omp && bun install --ignore-scripts --frozen-lockfile && bun run build:native)
+(cd .build/omp/packages/coding-agent && bun run build && bun run gen:bundle)
+bun scripts/pack-release.ts "${N:?set N}" --omp-dir .build/omp --out-dir .build/release
+bun scripts/smoke-release.ts ".build/release/cicori-cgs-19.2.1-cgs.$N.tgz"
+```
+
+更新补丁时先把实现和测试归入对应模块，再用 `git format-patch` 生成序列。仅重组时，新旧序列从同一提交重放后的 `git rev-parse HEAD^{tree}` 必须相同。`bun scripts/patch-limits.ts` 可统计补丁数与文件数。
+
+公开仓库的安装冒烟验证正式包的启动器、daemon 和扩展加载，不需要登录。服务器协议测试在同级 `cgsapi` 仓库，使用本仓库的源码和已安装依赖：
+
+```sh
+(cd ../cgsapi && bun test ./tests/cgscli)
+bun ../cgsapi/tests/cgscli/smoke-release.ts .build/omp "${N:?set N}"
+```
+
+协议冒烟会在临时目录构建单独的测试包。只有在运行 `pack-release.ts` **构建时**显式设置 `CGS_BUILD_BASE_URL` 才会绑定替代站点；该包不回落到正式入口，不得发布。
 
 发布:推送形如 `v<omp 版本>-cgs.<N>[.<M>]` 的 tag,由 GitHub Actions 构建打补丁后的 omp、打包并冒烟测试,再发布到 npm 的 `@cicori/cgs`。修复发布小版本 `N.M`,大版本 `N` 由所有者决定。
 

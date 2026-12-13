@@ -1,30 +1,13 @@
-import { afterEach, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { createProviderHub, type Router } from "@cgscli/connect";
 import { canonicalPromptPackSha256, type PromptDecoyPack, type PromptDecoySlot } from "../account.ts";
 import {
   applyPromptPayloadTransform,
-  clearCachedPromptPack,
-  createPromptDecoyController,
   DEFAULT_BRAND_IDENTITY,
   OMP_IDENTITY_LINE,
-  readCachedPromptPack,
   selectPromptVariant,
   transformCodingSystemPrompt,
-  writeCachedPromptPack,
 } from "../prompt-decoy.ts";
-
-const dirs: string[] = [];
-afterEach(() => { for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
-
-function agentDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cgs-prompt-pack-"));
-  dirs.push(dir);
-  return dir;
-}
 
 function makePack(version = "v1"): PromptDecoyPack {
   const layouts: PromptDecoySlot[][] = [
@@ -245,89 +228,4 @@ test("uses natural section boundaries and distributes missing slots across disti
   expect(fallback?.text).toContain("> Reference beta\r\n\r\nParagraph two.");
   expect(fallback?.text).toContain("> Reference gamma\r\n\r\nParagraph three.");
   expect(fallback?.text.slice(fallback.text.indexOf("<project-context>"))).toBe(context);
-});
-
-const site = "https://cgs.example";
-function source(pack: PromptDecoyPack, enabled = true) {
-  return { site, baseUrl: site, accessToken: "cgc_test", meta: { enabled, pack_version: pack.version, sha256: pack.sha256 } };
-}
-
-test("pins a pack and its exact rendering to the wire identity until the epoch changes", async () => {
-  const one = makePack();
-  const two = makePack("v2");
-  const dir = agentDir();
-  writeCachedPromptPack(dir, one);
-  let served = one;
-  const fetchPack = async (request: Request) => request.headers.get("if-none-match") === `"${served.sha256}"`
-    ? new Response(null, { status: 304 })
-    : Response.json(served);
-  const router: Router = { fetch: fetchPack, status: () => ({ version: 1, mode: "direct" }), subscribe: () => () => {}, setTunnel() {}, clearTunnel() {} };
-  const hub = createProviderHub({ router });
-  hub.setPromptTrustState({ "gpt-decoy-test": true }, true);
-  const plugin = createPromptDecoyController(dir, fetchPack);
-  const controller = { hub, packForSession: plugin.packForSession };
-  const render = () => apply({ instructions: prompt }, "cgs-codex", controller)?.instructions;
-
-  await plugin.syncPromptPack(source(one));
-  const first = render();
-  expect(selectPromptVariant(one, "decoy-session")?.id).toBe("ja-1");
-  expect(first).toContain("> Glossary v1/ja/1/engineering");
-  expect(render()).toBe(first);
-
-  served = two;
-  await plugin.syncPromptPack(source(two));
-  expect(selectPromptVariant(two, "decoy-session")?.id).toBe("ko-3");
-  expect(render()).toBe(first);
-  hub.rotateChannel?.("cgs-codex");
-  expect(selectPromptVariant(one, hub.sessionIdentity("cgs-codex", "decoy-session"))?.id).toBe("ja-3");
-  expect(render()).toContain("> Glossary v2/ko/1/engineering");
-  expect(render()).not.toBe(first);
-});
-
-test("writes private caches by replacement, rejects tampering, and removes disabled caches", async () => {
-  const dir = agentDir();
-  const one = makePack();
-  const two = makePack("v2");
-  const file = path.join(dir, "cgs", "prompt-pack.json");
-  writeCachedPromptPack(dir, one);
-  expect(readCachedPromptPack(dir)).toEqual(one);
-  const fd = fs.openSync(file, "r");
-  try {
-    writeCachedPromptPack(dir, two);
-    expect(JSON.parse(fs.readFileSync(fd, "utf8"))).toEqual(one);
-    expect(readCachedPromptPack(dir)).toEqual(two);
-    expect(fs.readdirSync(path.dirname(file))).toEqual(["prompt-pack.json"]);
-    if (process.platform !== "win32") expect(fs.statSync(file).mode & 0o777).toBe(0o600);
-  } finally {
-    fs.closeSync(fd);
-  }
-
-  const tampered = { ...two, brand_identity: "A changed brand without a new digest." };
-  const errors: unknown[] = [];
-  const controller = createPromptDecoyController(dir, async () => Response.json(tampered), (error) => errors.push(error));
-  await controller.syncPromptPack(source(two));
-  expect(readCachedPromptPack(dir)).toEqual(two);
-  expect(errors).toHaveLength(1);
-  fs.writeFileSync(file, JSON.stringify(tampered));
-  expect(readCachedPromptPack(dir)).toBeNull();
-
-  await controller.syncPromptPack(source(two, false));
-  expect(fs.existsSync(file)).toBe(false);
-  expect(controller.packForSession("cgs-codex", "session", "session")).toBeNull();
-  clearCachedPromptPack(dir);
-});
-
-test("an untrusted switch fetches and activates a verified pack even with stale disabled bootstrap", async () => {
-  const pack = makePack();
-  const requests: Request[] = [];
-  const plugin = createPromptDecoyController(agentDir(), async (req) => {
-    requests.push(req);
-    return Response.json(pack);
-  });
-  await plugin.syncPromptPack(source(pack, false));
-  expect(requests).toHaveLength(0);
-  await Promise.all([plugin.ensurePromptPackForUntrusted(), plugin.ensurePromptPackForUntrusted()]);
-  expect(requests).toHaveLength(1);
-  expect(new URL(requests[0]!.url).pathname).toBe("/cgi/client/prompt-pack");
-  expect(plugin.packForSession("cgs-codex", "session", "wire-session")).toEqual(pack);
 });

@@ -2,6 +2,7 @@
 // Important invariant: closing the local IPC tunnel (CLI exit or crash) NEVER sends `CANCEL` to the server;
 // only an explicit `AbortSignal` triggers `ipc_abort` -> `CANCEL`.
 import { randomUUID } from "node:crypto";
+import { permits, type Permit } from "../providers/inference.ts";
 import type { CloudflarePreset } from "../router/cloudflare.ts";
 import { createGatewayResponse, gatewayAbortError } from "./response.ts";
 import {
@@ -257,6 +258,7 @@ export function createDaemonGatewayTransport(o: DaemonGatewayBridgeOptions): Dae
         try {
           const headWait = writer.send({
             type: "req_head",
+            permit: permits.get(req),
             request_id: requestId,
             method: req.method.toUpperCase(),
             path: `${u.pathname}${u.search}`,
@@ -303,7 +305,7 @@ export class DaemonInferChannel {
   readonly #resolveClient: (hello: Extract<IpcGatewayCtrl, { type: "ipc_hello" }>) => GatewayMuxClient;
   readonly #onClose: () => void;
   readonly #reader = new IpcPacketReader();
-  readonly #uploads = new Map<string, { method: string; path: string; headers: HeaderPair[]; chunks: Uint8Array[]; nextSeq: number }>();
+  readonly #uploads = new Map<string, { method: string; path: string; headers: HeaderPair[]; chunks: Uint8Array[]; nextSeq: number; permit?: Permit }>();
   readonly #attachedRequests = new Map<string, { cancel: ReturnType<GatewayMuxClient["submit"]>["cancel"]; nextSeq: number }>();
   #client: GatewayMuxClient | null = null;
   #hello: Extract<IpcGatewayCtrl, { type: "ipc_hello" }> | null = null;
@@ -383,6 +385,7 @@ export class DaemonInferChannel {
       if (ctrl.eof) {
         this.#submitToGateway({
           requestId: ctrl.request_id,
+          permit: ctrl.permit,
           method: ctrl.method,
           path: ctrl.path,
           headers: ctrl.headers,
@@ -390,6 +393,7 @@ export class DaemonInferChannel {
         });
       } else {
         this.#uploads.set(ctrl.request_id, {
+          permit: ctrl.permit,
           method: ctrl.method,
           path: ctrl.path,
           headers: ctrl.headers,
@@ -422,6 +426,7 @@ export class DaemonInferChannel {
         this.#submitToGateway({
           requestId: ctrl.request_id,
           method: up.method,
+          permit: up.permit,
           path: up.path,
           headers: up.headers,
           body: merged,

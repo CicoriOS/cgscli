@@ -1,147 +1,40 @@
-From 8f05df8abd3e6b419749058c946ab00bf5034a88 Mon Sep 17 00:00:00 2001
-From: cgscli <cgscli@localhost>
-Date: Fri, 27 Nov 2026 19:19:02 +0800
-Subject: [PATCH] P19: the CGS desktop's sidecar runs as a module in the omp
- runtime
-MIME-Version: 1.0
-Content-Type: text/plain; charset=UTF-8
-Content-Transfer-Encoding: 8bit
+From 765b2c7de27f7c9011cd93b40ffa375a74349c0b Mon Sep 17 00:00:00 2001
+From: Creeper23456 <Creeper23456@outlook.com>
+Date: Sun, 13 Dec 2026 23:59:04 +0800
+Subject: [PATCH 06/13] coding-agent-daemon
 
-Reason: The desktop's sidecar needs omp's daemon client to reach the shared cgsconnect unit, and that client exists only in omp's runtime (Electron's main process is plain Node). The sidecar ships with cgscli (`packages/connect/src/desktop/sidecar.ts`), so the CLI must host a module it does not bundle: `cgs __cgs_worker_module <absolute path> [args...]` imports the file by URL and awaits its exported `main(host)`. It dispatches as a worker selector (P18 gives the `__cgs_worker_` prefix), so the module runs before the command graph, creates no agent session, and works signed out; `CGS_DAEMON_DIR` keeps its daemon in cgs's own directory.
-Upstream: none (distribution-specific selector)
-Remove-when: CGS Desktop stops hosting a sidecar in the CLI runtime
-
-- cli/worker-selectors.ts: CGS_WORKER_MODULE_ARG.
-- cli.ts: dispatch the selector before the command graph, validate the absolute path and the exported `main`, load the daemon client only for this selector, await `main`, then close the shared daemon connection so the process can exit 0; a rejection or a bad invocation prints `Error: …` to stderr and exits 1.
-- daemon/client.ts: Desktop's shared client guards each authenticated link before use, asking before replacing a different build or a daemon launched with Linux AppImage's temporary Bun. Approval only authorizes shutdown on the prompted link; a successor must pass its own guard. The Desktop probe does not create a token, spawn, upgrade, or redirect requests after the original connection closes. Ordinary CLI policy is unchanged.
-- test: the module receives `{ daemonClient, desktopDaemonClient, probeDaemon, argv }`, bad modules fail, and the real entry exits 0 without starting a daemon or writing configuration. The Desktop daemon tests exercise consent, stale links, reconnect, AppImage Bun and pinned probes.
+Reason: Load Connect and desktop clients under isolated daemon names and expose tunnel lifecycle.
+Upstream: not submitted; distribution integration (P12, P13, P17, P18, P19, P24).
+Remove-when: daemon modules and selectors can be registered without modifying the host.
 ---
- packages/coding-agent/src/cli.ts              |  56 ++++++-
- .../coding-agent/src/cli/worker-selectors.ts  |   2 +
- packages/coding-agent/src/daemon/client.ts    | 161 ++++++++++++++++++--
- .../test/cli-cgs-worker-module.test.ts        | 137 ++++++++++++++++++
- .../test/daemon/desktop-client.test.ts        | 153 ++++++++++++++++++
- 5 files changed, 493 insertions(+), 16 deletions(-)
+ packages/coding-agent/src/daemon/client.ts    | 170 ++++++++++++++++--
+ packages/coding-agent/src/daemon/module.ts    |   1 +
+ .../src/daemon/modules/cgsconnect.ts          |  56 ++++++
+ .../coding-agent/src/daemon/modules/index.ts  |   2 +
+ .../src/daemon/modules/predict.ts             |   2 +-
+ packages/coding-agent/src/daemon/paths.ts     |   4 +-
+ packages/coding-agent/src/daemon/protocol.ts  |   9 +-
+ packages/coding-agent/src/daemon/server.ts    |   7 +-
+ .../test/cli-cgs-worker-module.test.ts        | 137 ++++++++++++++
+ .../test/daemon/cgsconnect-module.test.ts     | 105 +++++++++++
+ .../test/daemon/desktop-client.test.ts        | 153 ++++++++++++++++
+ .../test/daemon/infer-module.test.ts          |   4 +-
+ .../coding-agent/test/daemon/reexec.test.ts   |   2 +-
+ .../test/fixtures/daemon-harness.ts           |   4 +-
+ .../test/fixtures/daemon-proc-harness.ts      |   4 +-
+ .../fixtures/infer-pending-reply-client.ts    |   2 +-
+ .../test/mcp-host/integration-reexec.test.ts  |   2 +-
+ 17 files changed, 631 insertions(+), 33 deletions(-)
+ create mode 100644 packages/coding-agent/src/daemon/modules/cgsconnect.ts
  create mode 100644 packages/coding-agent/test/cli-cgs-worker-module.test.ts
+ create mode 100644 packages/coding-agent/test/daemon/cgsconnect-module.test.ts
  create mode 100644 packages/coding-agent/test/daemon/desktop-client.test.ts
 
-diff --git a/packages/coding-agent/src/cli.ts b/packages/coding-agent/src/cli.ts
---- a/packages/coding-agent/src/cli.ts
-+++ b/packages/coding-agent/src/cli.ts
-@@ -14,6 +14,8 @@ try {
-  * CLI entry point — registers all commands explicitly and delegates to the
-  * lightweight CLI runner from pi-utils.
-  */
-+import * as path from "node:path";
-+import { pathToFileURL } from "node:url";
- import type * as WorkerThreads from "node:worker_threads";
- import type { MessagePort } from "node:worker_threads";
- import type { CliConfig, CommandMetadata } from "@oh-my-pi/pi-utils/cli";
-@@ -40,12 +42,14 @@ import { isNativeShell, runNativeShell } from "./cli/native-shell";
- import { extractProfileFlags } from "./cli/profile-bootstrap";
- import {
- 	AUTO_UPDATE_WORKER_ARG,
-+	CGS_WORKER_MODULE_ARG,
- 	COMPUTER_WORKER_ARG,
- 	PARENT_WATCHDOG_WORKER_ARG,
- 	STATS_ACTIVITY_WORKER_ARG,
- 	SUBAGENT_WORKER_ARG,
- 	TRANSCRIPT_INDEX_WORKER_ARG,
- } from "./cli/worker-selectors";
-+import type { daemonClient, desktopDaemonClient, probeDesktopDaemon } from "./daemon/client";
- import { DAEMON_WORKER_ARG } from "./daemon/protocol";
- import { MNEMOPI_EMBED_WORKER_ARG } from "./mnemopi/embed-protocol";
- import type * as JsProcessEntry from "./eval/js/process-entry";
-@@ -231,7 +235,42 @@ const JS_EVAL_PROCESS_ARG = "__omp_worker_js_eval_process";
- const STT_WORKER_ARG = "__omp_worker_stt";
- const TTS_WORKER_ARG = "__omp_worker_tts";
- 
--async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
-+/** Hosted module daemon access and the module's own argv. */
-+interface CgsWorkerHost {
-+	daemonClient: typeof daemonClient;
-+	desktopDaemonClient: typeof desktopDaemonClient;
-+	probeDaemon: typeof probeDesktopDaemon;
-+	argv: string[];
-+}
-+
-+/**
-+ * Host a module inside this process (P19): `cgs __cgs_worker_module <absolute path> [args...]` imports that file and
-+ * awaits its exported `main(host)`. CGS Desktop's sidecar needs `daemonClient`, which exists only in this runtime
-+ * (Electron's main process is plain Node); no command, agent session or model configuration is involved.
-+ */
-+async function runWorkerModule(args: readonly string[]): Promise<void> {
-+	const file = args[0];
-+	// A relative path would resolve against whoever launched the CLI, not against the module.
-+	if (!file || !path.isAbsolute(file)) throw new Error(`${CGS_WORKER_MODULE_ARG} expects an absolute module path`);
-+	const hosted: unknown = await import(pathToFileURL(file).href);
-+	if (hosted === null || typeof hosted !== "object" || !("main" in hosted) || typeof hosted.main !== "function") {
-+		throw new Error(`${file} does not export main()`);
-+	}
-+	// The module is external code: its entry is validated above, then held as the host contract.
-+	const main = hosted.main as (host: CgsWorkerHost) => unknown;
-+	// Selector boundary: only a hosted module needs the daemon client's graph.
-+	const { closeDaemonClient, daemonClient, desktopDaemonClient, probeDesktopDaemon } =
-+		await import("./daemon/client");
-+	try {
-+		await main({ daemonClient, desktopDaemonClient, probeDaemon: probeDesktopDaemon, argv: args.slice(1) });
-+	} finally {
-+		// Its work is done. A daemon connection would otherwise hold the event loop open (and the units it leases),
-+		// so the process could never reach the exit 0 that says the sidecar finished.
-+		await closeDaemonClient();
-+	}
-+}
-+
-+async function runWorkerEntrypoint(arg: string | undefined, args: readonly string[]): Promise<boolean> {
- 	if (arg === TINY_WORKER_ARG) {
- 		await runTinyWorker();
- 		return true;
-@@ -344,6 +383,16 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
- 		await startDaemonFromEnvironment();
- 		return true;
- 	}
-+	if (arg === CGS_WORKER_MODULE_ARG) {
-+		// CGS Desktop's sidecar (P19): the argv after the path belongs to the module, and no command graph loads.
-+		try {
-+			await runWorkerModule(args);
-+		} catch (error) {
-+			process.stderr.write(`Error: ${error instanceof Error ? error.message : String(error)}\n`);
-+			process.exitCode = 1;
-+		}
-+		return true;
-+	}
- 	if (arg === AUTO_UPDATE_WORKER_ARG) {
- 		// Selector boundary keeps the updater graph out of ordinary startup. The worker
- 		// downloads releases, so it needs the PI_PROXY handling ordinary commands get.
-@@ -542,7 +591,10 @@ export async function runCli(argv: string[]): Promise<void> {
- 	if (isWorker) {
- 		// Invoke dispatch first so its inbox is installed before asynchronous
- 		// process-name setup yields; neither dependency belongs in prepaint.
--		const [dispatched] = await Promise.all([runWorkerEntrypoint(workerSelector), setFullProcessName()]);
-+		const [dispatched] = await Promise.all([
-+			runWorkerEntrypoint(workerSelector, resolvedArgv.slice(1)),
-+			setFullProcessName(),
-+		]);
- 		if (!dispatched) {
- 			process.stderr.write(`Error: unknown worker selector: ${workerSelector}\n`);
- 			process.exitCode = 1;
-diff --git a/packages/coding-agent/src/cli/worker-selectors.ts b/packages/coding-agent/src/cli/worker-selectors.ts
-index e65a68c..aa1aa1c 100644
---- a/packages/coding-agent/src/cli/worker-selectors.ts
-+++ b/packages/coding-agent/src/cli/worker-selectors.ts
-@@ -7,6 +7,8 @@
-  */
- /** Background self-update selector shared by the CLI dispatcher and `cli/auto-update.ts`. */
- export const AUTO_UPDATE_WORKER_ARG = "__omp_worker_auto_update";
-+/** CGS-owned selector (P19): `cgs __cgs_worker_module <absolute path> [args...]` hosts that module in the CLI process. */
-+export const CGS_WORKER_MODULE_ARG = "__cgs_worker_module";
- /** Computer-worker selector shared by the CLI dispatcher and worker launcher. */
- export const COMPUTER_WORKER_ARG = "__omp_worker_computer";
- /** Parent-death watchdog thread selector shared by the CLI dispatcher and `startParentWatchdog`. */
 diff --git a/packages/coding-agent/src/daemon/client.ts b/packages/coding-agent/src/daemon/client.ts
+index 5acf100..3503579 100644
 --- a/packages/coding-agent/src/daemon/client.ts
 +++ b/packages/coding-agent/src/daemon/client.ts
-@@ -103,7 +103,14 @@
+@@ -103,7 +103,14 @@ interface PendingRequest {
   */
  type DialMode = "probe" | "await" | "start";
  
@@ -156,7 +49,42 @@ diff --git a/packages/coding-agent/src/daemon/client.ts b/packages/coding-agent/
  	/** Start the daemon when nothing answers. */
  	spawn: boolean;
  	/** Ask an older daemon to re-exec into this build. */
-@@ -388,6 +395,8 @@
+@@ -216,7 +223,7 @@ function unreachableError(lastError: Error | undefined): Error {
+ 	return new Error(
+ 		`The omp daemon did not answer at ${where} within ${START_TIMEOUT_MS / 1000}s: ` +
+ 			`${lastError?.message ?? "endpoint unavailable"}. Runtime dir: ${daemonDir()}. ` +
+-			"Run `omp --smoke-test` to verify daemon startup, or `omp ps` to inspect it.",
++			"Run `cgs --smoke-test` to verify daemon startup, or `cgs ps` to inspect it.",
+ 	);
+ }
+ 
+@@ -336,6 +343,7 @@ class Tunnel implements DaemonTunnel {
+ 	#onData: ((chunk: Uint8Array) => void) | undefined;
+ 	#onClose: ((reason: string | null) => void) | undefined;
+ 	#ended: { reason: string | null } | undefined;
++	#closing = false;
+ 
+ 	constructor(unit: UnitSnapshot, conn: IpcConnection) {
+ 		this.unit = unit;
+@@ -352,6 +360,9 @@ class Tunnel implements DaemonTunnel {
+ 		this.#ended = { reason };
+ 		this.#onClose?.(reason);
+ 	}
++	get closed(): boolean {
++		return this.#closing || this.#ended !== undefined || this.#conn.closed;
++	}
+ 
+ 	send(data: string | Uint8Array): boolean {
+ 		return this.#conn.send(data);
+@@ -372,6 +383,7 @@ class Tunnel implements DaemonTunnel {
+ 	}
+ 
+ 	close(): void {
++		this.#closing = true;
+ 		this.#conn.end();
+ 	}
+ 
+@@ -388,6 +400,8 @@ class DaemonConnection implements DaemonClient {
  	readonly #options: ConnectOptions;
  	#welcome: DaemonWelcome | undefined;
  	#link: Link | undefined;
@@ -165,7 +93,7 @@ diff --git a/packages/coding-agent/src/daemon/client.ts b/packages/coding-agent/
  	#connecting: Promise<void> | undefined;
  	#connectedOnce = false;
  	#closed = false;
-@@ -429,6 +438,10 @@
+@@ -429,6 +443,10 @@ class DaemonConnection implements DaemonClient {
  		return !this.#closed && this.#link !== undefined && !this.#link.conn.closed;
  	}
  
@@ -176,7 +104,7 @@ diff --git a/packages/coding-agent/src/daemon/client.ts b/packages/coding-agent/
  	/** Establish the first connection; rejects when the daemon cannot be reached. */
  	connect(): Promise<void> {
  		return this.#ensureConnected();
-@@ -438,6 +451,8 @@
+@@ -438,6 +456,8 @@ class DaemonConnection implements DaemonClient {
  		try {
  			return await this.#request(operation, signal);
  		} catch (error) {
@@ -185,7 +113,7 @@ diff --git a/packages/coding-agent/src/daemon/client.ts b/packages/coding-agent/
  			// Another client's `upgrade` (or a shutdown) began: retry once against the successor.
  			if (!(error instanceof DaemonRejectedError) || error.message !== DAEMON_RESTARTING) throw error;
  			const link = this.#link;
-@@ -447,7 +462,7 @@
+@@ -447,7 +467,7 @@ class DaemonConnection implements DaemonClient {
  	}
  
  	async #request<O extends DaemonOp>(operation: O, signal?: AbortSignal): Promise<DaemonResult<O["op"]>> {
@@ -194,7 +122,7 @@ diff --git a/packages/coding-agent/src/daemon/client.ts b/packages/coding-agent/
  		// The connection attempt is shared: an abort stops this request waiting for it, not the attempt.
  		await untilAborted(this.#ensureConnected(), signal, operation.op);
  		const conn = this.#link?.conn;
-@@ -506,10 +521,16 @@
+@@ -506,10 +526,16 @@ class DaemonConnection implements DaemonClient {
  	}
  
  	async attach(unit: UnitRef, channel?: string, signal?: AbortSignal): Promise<DaemonTunnel> {
@@ -213,7 +141,7 @@ diff --git a/packages/coding-agent/src/daemon/client.ts b/packages/coding-agent/
  		const dialing = dial();
  		let conn: IpcConnection;
  		try {
-@@ -573,8 +594,27 @@
+@@ -573,8 +599,27 @@ class DaemonConnection implements DaemonClient {
  				else settle(new Error(`Daemon attach connection closed${reason ? `: ${reason}` : ""}`));
  			},
  		}).then(
@@ -243,7 +171,7 @@ diff --git a/packages/coding-agent/src/daemon/client.ts b/packages/coding-agent/
  			},
  			(error: unknown) => settle(toError(error)),
  		);
-@@ -639,6 +679,7 @@
+@@ -639,6 +684,7 @@ class DaemonConnection implements DaemonClient {
  		this.#reconnectTimer = undefined;
  		clearTimeout(this.#replayTimer);
  		this.#replayTimer = undefined;
@@ -251,7 +179,7 @@ diff --git a/packages/coding-agent/src/daemon/client.ts b/packages/coding-agent/
  		this.#link?.conn.destroy();
  		this.#link = undefined;
  		this.#completionSinks.clear();
-@@ -648,9 +689,15 @@
+@@ -648,9 +694,15 @@ class DaemonConnection implements DaemonClient {
  		this.#rejectPending(new Error("Daemon client closed"));
  	}
  
@@ -268,7 +196,7 @@ diff --git a/packages/coding-agent/src/daemon/client.ts b/packages/coding-agent/
  		if (!this.#connecting) {
  			this.#connecting = this.#connectOnce().finally(() => {
  				this.#connecting = undefined;
-@@ -688,24 +735,30 @@
+@@ -688,24 +740,30 @@ class DaemonConnection implements DaemonClient {
  	 * waited out, then replaced when `mode` is `start`.
  	 */
  	async #establish(token: string, mode: DialMode): Promise<Link> {
@@ -302,7 +230,7 @@ diff --git a/packages/coding-agent/src/daemon/client.ts b/packages/coding-agent/
  				} catch (error) {
  					if (!(error instanceof DaemonTransientError) || mode === "probe") throw error;
  					// The answering daemon was exiting; the next one may need spawning.
-@@ -718,19 +771,68 @@
+@@ -718,21 +776,70 @@ class DaemonConnection implements DaemonClient {
  		}
  	}
  
@@ -339,8 +267,8 @@ diff --git a/packages/coding-agent/src/daemon/client.ts b/packages/coding-agent/
  		this.#welcome = link.welcome;
  		this.#updateRef();
  		return link;
-+	}
-+
+ 	}
+ 
 +	async #acceptDesktopLink(link: Link, confirm: ConfirmDesktopTakeover): Promise<boolean> {
 +		const { conn, welcome } = link;
 +		const { daemon } = welcome;
@@ -370,10 +298,12 @@ diff --git a/packages/coding-agent/src/daemon/client.ts b/packages/coding-agent/
 +			await untilAborted(link.closed, AbortSignal.timeout(START_TIMEOUT_MS), "shutdown");
 +		}
 +		return false;
- 	}
- 
++	}
++
  	/** Ask an older daemon to re-exec into this build, then dial its successor. */
-@@ -861,6 +963,7 @@
+ 	async #upgrade(link: Link, token: string): Promise<Link> {
+ 		logger.debug("Upgrading the omp daemon", { from: link.welcome.daemon.build, to: daemonBuildId() });
+@@ -861,6 +968,7 @@ class DaemonConnection implements DaemonClient {
  	#scheduleReconnect(): void {
  		if (
  			this.#closed ||
@@ -381,7 +311,7 @@ diff --git a/packages/coding-agent/src/daemon/client.ts b/packages/coding-agent/
  			!this.#options.reconnect ||
  			this.#reconnectTimer !== undefined ||
  			(this.#link !== undefined && !this.#link.conn.closed) ||
-@@ -1005,6 +1108,7 @@
+@@ -1005,6 +1113,7 @@ class DaemonConnection implements DaemonClient {
  }
  
  let shared: Promise<DaemonConnection> | undefined;
@@ -389,12 +319,10 @@ diff --git a/packages/coding-agent/src/daemon/client.ts b/packages/coding-agent/
  let cancelExitCleanup: (() => void) | undefined;
  
  /** Process-shared daemon client; spawns the daemon if absent and upgrades an older one. */
-@@ -1021,6 +1125,25 @@
- 		cancelExitCleanup ??= postmortem.register("daemon-client", () => closeDaemonClient());
- 	}
+@@ -1023,6 +1132,25 @@ export function daemonClient(): Promise<DaemonClient> {
  	return shared;
-+}
-+
+ }
+ 
 +/** Desktop's process-shared client is never allowed to adopt or upgrade a conflicting daemon. */
 +export function desktopDaemonClient(confirm: ConfirmDesktopTakeover): Promise<DaemonClient> {
 +	if (desktopShared?.client.takeoverCancelled) {
@@ -412,10 +340,12 @@ diff --git a/packages/coding-agent/src/daemon/client.ts b/packages/coding-agent/
 +		cancelExitCleanup ??= postmortem.register("daemon-client", () => closeDaemonClient());
 +	}
 +	return desktopShared.pending;
- }
- 
++}
++
  /**
-@@ -1146,10 +1269,12 @@
+  * Open (find-or-start) a module unit and attach a tunnel to it. The lease is
+  * given back when the attach fails, so a failed attempt never keeps the unit alive.
+@@ -1146,10 +1274,12 @@ export function registerOnBoard(entry: BoardEntryInit): BoardEntry {
  	return registration;
  }
  
@@ -429,7 +359,7 @@ diff --git a/packages/coding-agent/src/daemon/client.ts b/packages/coding-agent/
  	cancelExitCleanup?.();
  	cancelExitCleanup = undefined;
  	if (!pending) return;
-@@ -1165,8 +1290,16 @@
+@@ -1165,8 +1295,16 @@ export async function closeDaemonClient(): Promise<void> {
   * reconnect, no token creation. Resolves undefined when none answers; the
   * caller closes the client.
   */
@@ -448,8 +378,212 @@ diff --git a/packages/coding-agent/src/daemon/client.ts b/packages/coding-agent/
  	try {
  		await client.connect();
  		return client;
+@@ -1181,7 +1319,7 @@ const SMOKE_DAEMON_EXIT_MS = 10_000;
+ 
+ /**
+  * Point every daemon use of this process at a fresh private runtime dir (and
+- * off any `OMP_DAEMON_TCP`), for the distribution smoke test. The returned
++ * off any `CGS_DAEMON_TCP`), for the distribution smoke test. The returned
+  * cleanup closes the shared client, shuts that daemon down, restores the
+  * environment, and removes the dir.
+  */
+diff --git a/packages/coding-agent/src/daemon/module.ts b/packages/coding-agent/src/daemon/module.ts
+index 5145e83..f7d5afb 100644
+--- a/packages/coding-agent/src/daemon/module.ts
++++ b/packages/coding-agent/src/daemon/module.ts
+@@ -25,6 +25,7 @@ export interface ModuleClient {
+ /** Daemon side of an attached tunnel. */
+ export interface ModuleTunnel {
+ 	readonly client: ModuleClient;
++	readonly closed?: boolean;
+ 	send(data: string | Uint8Array): boolean;
+ 	drained(): Promise<void>;
+ 	/** Call once, synchronously inside `attach`; bytes received earlier are buffered. */
+diff --git a/packages/coding-agent/src/daemon/modules/cgsconnect.ts b/packages/coding-agent/src/daemon/modules/cgsconnect.ts
+new file mode 100644
+index 0000000..9d70bb8
+--- /dev/null
++++ b/packages/coding-agent/src/daemon/modules/cgsconnect.ts
+@@ -0,0 +1,56 @@
++/**
++ * `cgsconnect` daemon module: the loader for the CGS remote-access unit (one per device).
++ *
++ * The unit itself (relay link, sessions, session host) is not part of omp: the client that opens it passes
++ * `params.impl`, the absolute path of a module that exports `open(stateDir, key, params)`, and the daemon imports it on
++ * first open. The unit lives while some omp process holds a lease on it, so remote access works exactly as long as an
++ * omp process runs. Calls are forwarded to the unit's `invoke(method, params)`.
++ */
++import * as fs from "node:fs";
++import * as path from "node:path";
++import { pathToFileURL } from "node:url";
++import { isRecord, logger } from "@oh-my-pi/pi-utils";
++import type { DaemonModule, ModuleUnit } from "../module";
++import type { UnitPolicy } from "../protocol";
++
++/** Unit kind and `caps` key. */
++export const CGSCONNECT_KIND = "cgsconnect";
++/** Bumped on incompatible changes to the loader contract. */
++export const CGSCONNECT_VERSION = 1;
++
++const POLICY: UnitPolicy = { hold: "leases", idleMs: 0, onIdle: "stop", restart: "no", survive: "none" };
++
++/** A module unit that also answers named calls. */
++export interface CgsconnectUnit extends ModuleUnit {
++	invoke(method: string, params: unknown): Promise<unknown>;
++}
++
++interface CgsconnectImpl {
++	open(stateDir: string, key: string, params: unknown, warn: typeof logger.warn): Promise<CgsconnectUnit> | CgsconnectUnit;
++}
++
++async function loadImpl(params: unknown): Promise<CgsconnectImpl> {
++	const file = isRecord(params) ? params.impl : undefined;
++	if (typeof file !== "string" || !path.isAbsolute(file) || !fs.existsSync(file)) {
++		throw new Error("cgsconnect: params.impl must be the absolute path of an existing module");
++	}
++	const impl: unknown = await import(pathToFileURL(file).href);
++	if (!isRecord(impl) || typeof impl.open !== "function") {
++		throw new Error("cgsconnect: the module at params.impl does not export open()");
++	}
++	return impl as unknown as CgsconnectImpl;
++}
++
++export const cgsconnectModule: DaemonModule = {
++	kind: CGSCONNECT_KIND,
++	version: CGSCONNECT_VERSION,
++	policy: () => POLICY,
++	async open(context, request) {
++		const impl = await loadImpl(request.params);
++		return impl.open(context.stateDir, request.key, request.params, logger.warn);
++	},
++	async call(_context, method, params, _client, unit) {
++		if (!unit) throw new Error("cgsconnect: a call must name its unit");
++		return (unit.unit as CgsconnectUnit).invoke(method, params);
++	},
++};
+diff --git a/packages/coding-agent/src/daemon/modules/index.ts b/packages/coding-agent/src/daemon/modules/index.ts
+index 2184980..a8b119e 100644
+--- a/packages/coding-agent/src/daemon/modules/index.ts
++++ b/packages/coding-agent/src/daemon/modules/index.ts
+@@ -2,6 +2,7 @@
+ import type { DaemonModule } from "../module";
+ import { agentsModule } from "./agents";
+ import { blobModule } from "./blob";
++import { cgsconnectModule } from "./cgsconnect";
+ import { disasmModule } from "./disasm";
+ import { inferModule } from "./infer";
+ import { lspModule } from "./lsp";
+@@ -24,4 +25,5 @@ export const DAEMON_MODULES: readonly DaemonModule[] = [
+ 	providerSlotsModule,
+ 	mcpModule,
+ 	transcriptsModule,
++	cgsconnectModule,
+ ];
+diff --git a/packages/coding-agent/src/daemon/modules/predict.ts b/packages/coding-agent/src/daemon/modules/predict.ts
+index 686df35..23aabd9 100644
+--- a/packages/coding-agent/src/daemon/modules/predict.ts
++++ b/packages/coding-agent/src/daemon/modules/predict.ts
+@@ -112,7 +112,7 @@ async function readCursor(stateDir: string): Promise<number | undefined> {
+ class SmolLmWeightsMissingError extends Error {
+ 	constructor() {
+ 		super(
+-			"SmolLM weights are not downloaded yet (the editor fetches them on first use, or run `omp tiny-models download smollm`)",
++			"SmolLM weights are not downloaded yet (the editor fetches them on first use, or run `cgs tiny-models download smollm`)",
+ 		);
+ 	}
+ }
+diff --git a/packages/coding-agent/src/daemon/paths.ts b/packages/coding-agent/src/daemon/paths.ts
+index 00489f3..647fb38 100644
+--- a/packages/coding-agent/src/daemon/paths.ts
++++ b/packages/coding-agent/src/daemon/paths.ts
+@@ -5,7 +5,7 @@ import { ipcEndpoint } from "@oh-my-pi/pi-natives";
+ import { getDaemonDir, hasFsCode, isEacces, isEisdir, isEnoent } from "@oh-my-pi/pi-utils";
+ import { DAEMON_DIR_ENV, DAEMON_TCP_ENV } from "./protocol";
+ 
+-/** Runtime directory of the daemon: `OMP_DAEMON_DIR`, else the profile-independent `run/daemon`. */
++/** Runtime directory of the daemon: `CGS_DAEMON_DIR`, else the profile-independent `run/daemon`. */
+ export function daemonDir(): string {
+ 	return process.env[DAEMON_DIR_ENV] || getDaemonDir();
+ }
+@@ -49,7 +49,7 @@ export function moduleStateDir(kind: string): string {
+ 	return path.join(daemonDir(), "modules", kind);
+ }
+ 
+-/** Loopback TCP address from `OMP_DAEMON_TCP=host:port`; undefined when unset. Throws when malformed. */
++/** Loopback TCP address from `CGS_DAEMON_TCP=host:port`; undefined when unset. Throws when malformed. */
+ export function daemonTcpAddress(): { host: string; port: number } | undefined {
+ 	const raw = process.env[DAEMON_TCP_ENV]?.trim();
+ 	if (!raw) return undefined;
+diff --git a/packages/coding-agent/src/daemon/protocol.ts b/packages/coding-agent/src/daemon/protocol.ts
+index 50e724a..011548c 100644
+--- a/packages/coding-agent/src/daemon/protocol.ts
++++ b/packages/coding-agent/src/daemon/protocol.ts
+@@ -16,13 +16,13 @@ export type { DaemonRestartPolicy, ProcSpec, UnitPolicy, UnitScope, UnitSnapshot
+ /** Bumped only for incompatible control-protocol changes; ops are otherwise additive. */
+ export const DAEMON_PROTOCOL_VERSION = 1;
+ /** Hidden CLI selector that runs the daemon. */
+-export const DAEMON_WORKER_ARG = "__omp_worker_daemon";
++export const DAEMON_WORKER_ARG = "__cgs_worker_daemon";
+ /** `host:port`; makes the daemon listen on, and clients dial, loopback TCP instead of the local IPC endpoint. */
+-export const DAEMON_TCP_ENV = "OMP_DAEMON_TCP";
++export const DAEMON_TCP_ENV = "CGS_DAEMON_TCP";
+ /** Runtime directory override, for smoke tests and isolated consumers. */
+-export const DAEMON_DIR_ENV = "OMP_DAEMON_DIR";
++export const DAEMON_DIR_ENV = "CGS_DAEMON_DIR";
+ /** Set by a re-exec'ing daemon for its successor: path of nothing, presence means "restore from the store". */
+-export const DAEMON_RESUME_ENV = "OMP_DAEMON_RESUME";
++export const DAEMON_RESUME_ENV = "CGS_DAEMON_RESUME";
+ /** Fixed dimensions negotiated with every supervised PTY. */
+ export const DAEMON_PTY_COLUMNS = 120;
+ export const DAEMON_PTY_ROWS = 40;
+@@ -223,6 +223,7 @@ export type DaemonEvent = DaemonUnitEvent | DaemonCompletionEvent | DaemonNotify
+ /** Raw byte stream to one unit, after `attach`. */
+ export interface DaemonTunnel {
+ 	readonly unit: UnitSnapshot;
++	readonly closed?: boolean;
+ 	/** False once more than 1 MiB is unwritten; await {@link drained}. */
+ 	send(data: string | Uint8Array): boolean;
+ 	drained(): Promise<void>;
+diff --git a/packages/coding-agent/src/daemon/server.ts b/packages/coding-agent/src/daemon/server.ts
+index 37660ce..3f04fb9 100644
+--- a/packages/coding-agent/src/daemon/server.ts
++++ b/packages/coding-agent/src/daemon/server.ts
+@@ -1,5 +1,5 @@
+ /**
+- * The single per-user omp daemon process (`__omp_worker_daemon`): one
++ * The single per-user omp daemon process (`__cgs_worker_daemon`): one
+  * listener, hello/token auth, control-op dispatch into the {@link UnitTable},
+  * raw tunnels after `attach`, board/completion fan-out, idle exit, and in-place
+  * re-exec into a newer client's build on `upgrade`.
+@@ -55,6 +55,7 @@ class ConnectionTunnel implements ModuleTunnel {
+ 	#onData: ((chunk: Uint8Array) => void) | undefined;
+ 	#onClose: (() => void) | undefined;
+ 	#closed = false;
++	#closing = false;
+ 
+ 	constructor(client: ModuleClient, connection: IpcConnection) {
+ 		this.client = client;
+@@ -71,6 +72,9 @@ class ConnectionTunnel implements ModuleTunnel {
+ 		this.#closed = true;
+ 		this.#onClose?.();
+ 	}
++	get closed(): boolean {
++		return this.#closing || this.#closed || this.#connection.closed;
++	}
+ 
+ 	send(data: string | Uint8Array): boolean {
+ 		return this.#connection.send(data);
+@@ -91,6 +95,7 @@ class ConnectionTunnel implements ModuleTunnel {
+ 	}
+ 
+ 	close(): void {
++		this.#closing = true;
+ 		this.#connection.end();
+ 		// The peer may keep its write half open; the unit's close handler must not wait for it.
+ 		queueMicrotask(() => this.ended());
 diff --git a/packages/coding-agent/test/cli-cgs-worker-module.test.ts b/packages/coding-agent/test/cli-cgs-worker-module.test.ts
 new file mode 100644
+index 0000000..0aa795a
 --- /dev/null
 +++ b/packages/coding-agent/test/cli-cgs-worker-module.test.ts
 @@ -0,0 +1,137 @@
@@ -590,8 +724,120 @@ new file mode 100644
 +		expect(fs.existsSync(path.join(home, ".cgs", "agent"))).toBe(false);
 +	}, 30_000);
 +});
+diff --git a/packages/coding-agent/test/daemon/cgsconnect-module.test.ts b/packages/coding-agent/test/daemon/cgsconnect-module.test.ts
+new file mode 100644
+index 0000000..d908e72
+--- /dev/null
++++ b/packages/coding-agent/test/daemon/cgsconnect-module.test.ts
+@@ -0,0 +1,105 @@
++import { afterEach, beforeEach, expect, it } from "bun:test";
++import * as fs from "node:fs";
++import * as os from "node:os";
++import * as path from "node:path";
++import type { ModuleClient, ModuleContext, ModuleOpen, ModuleTunnel } from "../../src/daemon/module";
++import { cgsconnectModule, type CgsconnectUnit } from "../../src/daemon/modules/cgsconnect";
++import { DAEMON_MODULES } from "../../src/daemon/modules";
++import { GLOBAL_SCOPE } from "../../src/daemon/protocol";
++
++const CLIENT: ModuleClient = { connectionId: "cgsconnect-test", pid: process.pid, build: "test" };
++
++let root: string;
++beforeEach(() => {
++	root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-cgsconnect-module-"));
++});
++afterEach(() => {
++	fs.rmSync(root, { recursive: true, force: true });
++});
++
++function context(): ModuleContext {
++	return { stateDir: path.join(root, "state") } as ModuleContext;
++}
++
++function openRequest(params: unknown): ModuleOpen {
++	return { unitId: "u1", scope: GLOBAL_SCOPE, key: "device-a", params, client: CLIENT };
++}
++
++function writeImpl(body: string): string {
++	const file = path.join(root, "impl.mjs");
++	fs.writeFileSync(file, body);
++	return file;
++}
++
++const IMPL = `
++export function open(stateDir, key, params, warn) {
++	if (typeof warn !== "function") throw new Error("missing daemon warning sink");
++	const exited = Promise.withResolvers();
++	return {
++		label: "device " + key,
++		ready: Promise.resolve(),
++		exited: exited.promise,
++		pids: () => [],
++		busy: () => false,
++		attach(tunnel, channel) { tunnel.start((data) => tunnel.send(data), () => {}); tunnel.send(channel); },
++		async stop() { exited.resolve({}); },
++		async invoke(method, args) { return { method, args, stateDir, key, seen: params.impl.endsWith("impl.mjs") }; },
++	};
++}`;
++
++it("is registered with the daemon", () => {
++	expect(DAEMON_MODULES.map(module => module.kind)).toContain("cgsconnect");
++});
++
++it("loads the unit from params.impl, keys it, and forwards calls to it", async () => {
++	const unit = (await cgsconnectModule.open(context(), openRequest({ impl: writeImpl(IMPL) }))) as CgsconnectUnit;
++	expect(unit.label).toBe("device device-a");
++	const reply = await cgsconnectModule.call?.(context(), "status", { a: 1 }, CLIENT, {
++		snapshot: {} as never,
++		unit,
++	});
++	expect(reply).toEqual({
++		method: "status",
++		args: { a: 1 },
++		stateDir: path.join(root, "state"),
++		key: "device-a",
++		seen: true,
++	});
++});
++
++it("passes the module's channel and tunnel to the loaded unit", async () => {
++	const unit = await cgsconnectModule.open(context(), openRequest({ impl: writeImpl(IMPL) }));
++	const writes: (string | Uint8Array)[] = [];
++	let receive: ((chunk: Uint8Array) => void) | undefined;
++	const tunnel: ModuleTunnel = {
++		client: CLIENT,
++		send(data) {
++			writes.push(data);
++			return true;
++		},
++		async drained() {},
++		start(onData) {
++			receive = onData;
++		},
++		close() {},
++	};
++	await unit.attach(tunnel, "test-channel");
++	const frame = new TextEncoder().encode('{"type":"get_state"}\n');
++	receive!(frame);
++	expect(writes).toEqual(["test-channel", frame]);
++});
++
++it("refuses an impl that is not an absolute path to a module with open()", async () => {
++	await expect(cgsconnectModule.open(context(), openRequest({}))).rejects.toThrow("params.impl");
++	await expect(cgsconnectModule.open(context(), openRequest({ impl: "relative.mjs" }))).rejects.toThrow("params.impl");
++	await expect(
++		cgsconnectModule.open(context(), openRequest({ impl: path.join(root, "missing.mjs") })),
++	).rejects.toThrow("params.impl");
++	await expect(
++		cgsconnectModule.open(context(), openRequest({ impl: writeImpl("export const x = 1;") })),
++	).rejects.toThrow("does not export open()");
++});
++
++it("holds the unit only while a process leases it", () => {
++	expect(cgsconnectModule.policy({})).toMatchObject({ hold: "leases", idleMs: 0, onIdle: "stop", survive: "none" });
++});
 diff --git a/packages/coding-agent/test/daemon/desktop-client.test.ts b/packages/coding-agent/test/daemon/desktop-client.test.ts
 new file mode 100644
+index 0000000..b2e1c7e
 --- /dev/null
 +++ b/packages/coding-agent/test/daemon/desktop-client.test.ts
 @@ -0,0 +1,153 @@
@@ -748,6 +994,97 @@ new file mode 100644
 +		probe?.close();
 +	}
 +});
+diff --git a/packages/coding-agent/test/daemon/infer-module.test.ts b/packages/coding-agent/test/daemon/infer-module.test.ts
+index 27ee46b..89f49e9 100644
+--- a/packages/coding-agent/test/daemon/infer-module.test.ts
++++ b/packages/coding-agent/test/daemon/infer-module.test.ts
+@@ -261,9 +261,9 @@ describe("daemon infer module", () => {
+ 			const { unitId } = await openInfer(client, "embed:env", params);
+ 			const tunnel = await attach(client, unitId);
+ 			tunnel.send({ type: "env", id: "marker", name: "FAKE_INFER_MARKER" });
+-			tunnel.send({ type: "env", id: "daemon-dir", name: "OMP_DAEMON_DIR" });
++			tunnel.send({ type: "env", id: "daemon-dir", name: "CGS_DAEMON_DIR" });
+ 			expect((await tunnel.final("marker")).value).toBe("from-client");
+-			// The daemon itself runs with OMP_DAEMON_DIR set; it must not leak into the worker.
++			// The daemon itself runs with CGS_DAEMON_DIR set; it must not leak into the worker.
+ 			expect((await tunnel.final("daemon-dir")).value).toBeNull();
+ 		},
+ 		TEST_TIMEOUT_MS,
+diff --git a/packages/coding-agent/test/daemon/reexec.test.ts b/packages/coding-agent/test/daemon/reexec.test.ts
+index e950308..6314eeb 100644
+--- a/packages/coding-agent/test/daemon/reexec.test.ts
++++ b/packages/coding-agent/test/daemon/reexec.test.ts
+@@ -31,7 +31,7 @@ beforeEach(async () => {
+ });
+ 
+ // Past the harness's 10s lock wait: a daemon stuck mid-exec is killed before the next test swaps
+-// `OMP_DAEMON_DIR`, instead of a timed-out teardown restoring the env and removing the dir under it.
++// `CGS_DAEMON_DIR`, instead of a timed-out teardown restoring the env and removing the dir under it.
+ afterEach(async () => {
+ 	await harness.dispose();
+ }, 30_000);
+diff --git a/packages/coding-agent/test/fixtures/daemon-harness.ts b/packages/coding-agent/test/fixtures/daemon-harness.ts
+index df72c58..48c9cd6 100644
+--- a/packages/coding-agent/test/fixtures/daemon-harness.ts
++++ b/packages/coding-agent/test/fixtures/daemon-harness.ts
+@@ -1,8 +1,8 @@
+ /**
+  * Runs a real omp daemon in a private runtime dir for one test.
+  *
+- * `OMP_DAEMON_DIR` is the only seam the client and server share, so it is set
+- * (and `OMP_DAEMON_TCP` cleared) for the duration of one test and restored by
++ * `CGS_DAEMON_DIR` is the only seam the client and server share, so it is set
++ * (and `CGS_DAEMON_TCP` cleared) for the duration of one test and restored by
+  * `dispose()`, which also shuts the daemon down, kills any process the test
+  * tracked, and removes the dir.
+  */
+diff --git a/packages/coding-agent/test/fixtures/daemon-proc-harness.ts b/packages/coding-agent/test/fixtures/daemon-proc-harness.ts
+index 67ccc5b..ae5e71e 100644
+--- a/packages/coding-agent/test/fixtures/daemon-proc-harness.ts
++++ b/packages/coding-agent/test/fixtures/daemon-proc-harness.ts
+@@ -3,7 +3,7 @@
+  * connection to it, for tests of `proc` units, leases and the store.
+  *
+  * Nothing here touches `process.env` or `~/.omp`: the daemon runs as a child
+- * process whose env names the temp dir (`OMP_DAEMON_DIR`), and connections dial
++ * process whose env names the temp dir (`CGS_DAEMON_DIR`), and connections dial
+  * its endpoint and read its token directly. {@link TestDaemon.dispose} stops
+  * every unit it saw (detached ones outlive the daemon), shuts the daemon down,
+  * kills whatever survived, and deletes the dir.
+@@ -198,7 +198,7 @@ export class DaemonConn {
+ export class TestDaemon {
+ 	/** Temp root: `cwd` for units, stderr captures, and the daemon dir below it. */
+ 	readonly root: string;
+-	/** `OMP_DAEMON_DIR` of the daemon. */
++	/** `CGS_DAEMON_DIR` of the daemon. */
+ 	readonly dir: string;
+ 	readonly #env: Record<string, string>;
+ 	readonly #conns = new Set<DaemonConn>();
+diff --git a/packages/coding-agent/test/fixtures/infer-pending-reply-client.ts b/packages/coding-agent/test/fixtures/infer-pending-reply-client.ts
+index 52dcd6d..e160798 100644
+--- a/packages/coding-agent/test/fixtures/infer-pending-reply-client.ts
++++ b/packages/coding-agent/test/fixtures/infer-pending-reply-client.ts
+@@ -4,7 +4,7 @@
+  * worker delays, prints the reply, and never closes anything. The process must
+  * stay alive for the reply, then exit on its own.
+  *
+- * Env: `FAKE_JSONL_WORKER` (worker script path), `OMP_DAEMON_DIR` (isolated daemon).
++ * Env: `FAKE_JSONL_WORKER` (worker script path), `CGS_DAEMON_DIR` (isolated daemon).
+  */
+ import * as path from "node:path";
+ import { InferConnection } from "../../src/daemon/modules/infer";
+diff --git a/packages/coding-agent/test/mcp-host/integration-reexec.test.ts b/packages/coding-agent/test/mcp-host/integration-reexec.test.ts
+index c488866..bc178fe 100644
+--- a/packages/coding-agent/test/mcp-host/integration-reexec.test.ts
++++ b/packages/coding-agent/test/mcp-host/integration-reexec.test.ts
+@@ -71,7 +71,7 @@ describe.skipIf(process.platform === "win32")("MCP across a daemon re-exec", ()
+ 	});
+ 
+ 	// Past the harness's 10s lock wait: a daemon stuck mid-exec is killed before the next test swaps
+-	// `OMP_DAEMON_DIR`, instead of a timed-out teardown restoring the env and removing the dir under it.
++	// `CGS_DAEMON_DIR`, instead of a timed-out teardown restoring the env and removing the dir under it.
+ 	afterEach(async () => {
+ 		if (previousGrace === undefined) delete process.env[DAEMON_RESUME_LEASE_GRACE_ENV];
+ 		else process.env[DAEMON_RESUME_LEASE_GRACE_ENV] = previousGrace;
 -- 
 2.47.3
-
