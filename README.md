@@ -57,6 +57,8 @@ Safeguard 模型审核总计最多 28 秒。网络故障最多重试三次；模
 
 ## 开发
 
+Gemini (`cgs-antigravity`) 收到 `rotate=1` 的失败响应后，仅在允许重试且共享预算未耗尽时，用新会话标识重建一次请求，保留对话和工具结果。
+
 ```sh
 bun install --frozen-lockfile
 bun test                      # 客户端、扩展和构建脚本

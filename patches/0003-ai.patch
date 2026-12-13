@@ -1,4 +1,4 @@
-From 66da77db2d6e76b6004ab924bbfc17d99f614467 Mon Sep 17 00:00:00 2001
+From a2bd0150df618702212e260f0076c1187ec5626a Mon Sep 17 00:00:00 2001
 From: Creeper23456 <Creeper23456@outlook.com>
 Date: Sun, 13 Dec 2026 23:58:59 +0800
 Subject: [PATCH 03/13] ai
@@ -7,29 +7,29 @@ Reason: Preserve CGS provider identities, login order, search usage and request-
 Upstream: not submitted; distribution integration (P6, P7, P8, P10, P9, P17, P26, P30, P33).
 Remove-when: provider extensions can control session identity, terminal usage and retries across all adapters.
 ---
- packages/ai/src/cgs-inference.ts              | 49 ++++++++++++
- packages/ai/src/cgs-session.ts                | 68 +++++++++++++++++
- packages/ai/src/index.ts                      |  1 +
- packages/ai/src/oneshot-retry.ts              |  8 +-
- .../ai/src/prompts/perturbation-pool.json.txt | 16 ++--
- packages/ai/src/providers/anthropic.ts        | 21 ++++++
- .../ai/src/providers/google-gemini-cli.ts     | 24 +++++-
- .../src/providers/openai-codex-responses.ts   | 23 ++++++
- .../ai/src/providers/openai-completions.ts    |  8 ++
- packages/ai/src/registry/oauth/index.ts       |  7 +-
- packages/ai/src/stream.ts                     | 12 ++-
- packages/ai/src/types.ts                      |  3 +
- packages/ai/src/usage.ts                      |  4 +-
- packages/ai/src/utils/block-symbols.ts        |  9 +++
- .../ai/src/utils/empty-completion-retry.ts    |  3 +-
- packages/ai/src/utils/event-stream.ts         | 26 +++++++
- .../auth-storage-oauth-refresh-race.test.ts   | 52 +++++--------
- packages/ai/test/cgs-price-usage.test.ts      | 50 +++++++++++++
- packages/ai/test/cgs-session.test.ts          | 75 +++++++++++++++++++
- packages/ai/test/oauth-cgs-first.test.ts      | 19 +++++
- .../test/vercel-gateway-attribution.test.ts   |  2 +-
- .../mnemopi/test/optional-embeddings.test.ts  |  2 +-
- 22 files changed, 432 insertions(+), 50 deletions(-)
+ packages/ai/src/cgs-inference.ts              |  49 ++++++
+ packages/ai/src/cgs-session.ts                |  68 ++++++++
+ packages/ai/src/index.ts                      |   1 +
+ packages/ai/src/oneshot-retry.ts              |   8 +-
+ .../ai/src/prompts/perturbation-pool.json.txt |  16 +-
+ packages/ai/src/providers/anthropic.ts        |  21 +++
+ .../ai/src/providers/google-gemini-cli.ts     |  72 +++++++--
+ .../src/providers/openai-codex-responses.ts   |  23 +++
+ .../ai/src/providers/openai-completions.ts    |   8 +
+ packages/ai/src/registry/oauth/index.ts       |   7 +-
+ packages/ai/src/stream.ts                     |  28 +++-
+ packages/ai/src/types.ts                      |   3 +
+ packages/ai/src/usage.ts                      |   4 +-
+ packages/ai/src/utils/block-symbols.ts        |   9 ++
+ .../ai/src/utils/empty-completion-retry.ts    |   3 +-
+ packages/ai/src/utils/event-stream.ts         |  26 ++++
+ .../auth-storage-oauth-refresh-race.test.ts   |  52 +++----
+ packages/ai/test/cgs-price-usage.test.ts      |  50 ++++++
+ packages/ai/test/cgs-session.test.ts          | 147 ++++++++++++++++++
+ packages/ai/test/oauth-cgs-first.test.ts      |  19 +++
+ .../test/vercel-gateway-attribution.test.ts   |   2 +-
+ .../mnemopi/test/optional-embeddings.test.ts  |   2 +-
+ 22 files changed, 558 insertions(+), 60 deletions(-)
  create mode 100644 packages/ai/src/cgs-inference.ts
  create mode 100644 packages/ai/src/cgs-session.ts
  create mode 100644 packages/ai/test/cgs-price-usage.test.ts
@@ -309,10 +309,10 @@ index 27c6842..f45bcc6 100644
  					const preserveTransportStatus = transport && AIError.status(streamError) !== undefined;
  					const streamFailure = preserveTransportStatus ? streamError : (localAbortReason ?? streamError);
 diff --git a/packages/ai/src/providers/google-gemini-cli.ts b/packages/ai/src/providers/google-gemini-cli.ts
-index 9ea7615..600eb53 100644
+index 9ea7615..cbc202c 100644
 --- a/packages/ai/src/providers/google-gemini-cli.ts
 +++ b/packages/ai/src/providers/google-gemini-cli.ts
-@@ -7,6 +7,7 @@ import { scheduler } from "node:timers/promises";
+@@ -7,12 +7,14 @@ import { scheduler } from "node:timers/promises";
  import { type } from "@oh-my-pi/omptype";
  import { calculateCost } from "@oh-my-pi/pi-catalog/models";
  import { isReviewedTierVariantWireId } from "@oh-my-pi/pi-catalog/compat/collapse";
@@ -320,7 +320,23 @@ index 9ea7615..600eb53 100644
  import {
  	ensureAntigravityVersion,
  	getAntigravityHeaders,
-@@ -469,6 +470,7 @@ interface CloudCodeAssistResponseChunk {
+ 	getAntigravityModelWireProfile,
+ } from "@oh-my-pi/pi-catalog/wire/gemini-headers";
+ import { extractHttpStatusFromError, fetchWithRetry, readSseJson, type SseEventObserver } from "@oh-my-pi/pi-utils";
++import { cgsReplayForbidden } from "../cgs-inference";
+ import * as AIError from "../error";
+ import { oauthAccountKey } from "../auth/types";
+ import type {
+@@ -242,6 +244,8 @@ function consumePlanningBuffer(text: string, toolNames: Set<string>, isFinal = f
+ }
+ 
+ export interface GoogleGeminiCliOptions extends StreamOptions {
++	/** Resolve the original session under the new CGS epoch and clear its old provider state. */
++	refreshCgsSessionId?: () => string | undefined;
+ 	/**
+ 	 * Tool selection mode. String forms map directly to Gemini
+ 	 * `FunctionCallingConfigMode`. The object form forces a single named tool —
+@@ -469,6 +473,7 @@ interface CloudCodeAssistResponseChunk {
  				}>;
  			};
  			finishReason?: string;
@@ -328,7 +344,7 @@ index 9ea7615..600eb53 100644
  		}>;
  		usageMetadata?: {
  			promptTokenCount?: number;
-@@ -524,7 +526,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
+@@ -524,7 +529,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
  				);
  			}
  
@@ -337,8 +353,21 @@ index 9ea7615..600eb53 100644
  			const parsedCredentials = parseGeminiCliCredentials(apiKeyRaw);
  			const { accessToken, projectId } = parsedCredentials;
  			// AuthStorage already refreshed credentials before threading them
-@@ -607,7 +609,9 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
- 			}
+@@ -600,14 +605,17 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
+ 			const accountKey = isAntigravity
+ 				? oauthAccountKey({ accountId: parsedCredentials.accountId, email: parsedCredentials.email, projectId })
+ 				: undefined;
+-			let requestBody = buildRequest(model, requestContext, projectId, options, isAntigravity, accountKey);
+-			const replacementPayload = await options?.onPayload?.(requestBody, model);
+-			if (replacementPayload !== undefined) {
+-				requestBody = replacementPayload as typeof requestBody;
+-			}
++			const preparePayload = async () => {
++				const body = buildRequest(model, requestContext, projectId, options, isAntigravity, accountKey);
++				const replacement = await options?.onPayload?.(body, model);
++				return replacement === undefined ? body : (replacement as typeof body);
++			};
++			let requestBody = await preparePayload();
  			// The backend gates newer models on the client version; a process that
  			// skipped discovery (fresh model cache) must still send the current one.
 -			if (isAntigravity) await ensureAntigravityVersion(options?.fetch ?? fetch, options?.signal);
@@ -348,7 +377,41 @@ index 9ea7615..600eb53 100644
  			// Antigravity mirrors the native Go client: no `Accept`, gzip only, and
  			// no Claude-thinking beta on Claude 5.x (the compat flag scopes it).
  			const requestHeaders = {
-@@ -813,6 +817,8 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
+@@ -619,7 +627,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
+ 					: {}),
+ 				...options?.headers,
+ 			};
+-			const requestBodyJson = JSON.stringify(requestBody);
++			let requestBodyJson = JSON.stringify(requestBody);
+ 			rawRequestDump = {
+ 				provider: model.provider,
+ 				api: output.api,
+@@ -628,6 +636,24 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
+ 				body: requestBody,
+ 				headers: requestHeaders,
+ 			};
++			const refreshCgsSessionId = options?.refreshCgsSessionId;
++			const isRotation = (response: Response) =>
++				!!refreshCgsSessionId && !response.ok && /(?:^|;)\s*rotate=1\s*(?:;|$)/.test(response.headers.get("x-cgs-upstream") ?? "");
++			let replayedWithNewIdentity = false;
++			const rebuildAfterRotation = async (response: Response) => {
++				if (replayedWithNewIdentity || options?.signal?.aborted || cgsReplayForbidden()) return false;
++				if (response.headers.get("x-should-retry")?.trim().toLowerCase() === "false" ||
++					response.headers.get("x-cgs-retry")?.trim().toLowerCase() === "never") return false;
++				const sessionId = refreshCgsSessionId?.();
++				if (sessionId === undefined || sessionId === options?.sessionId) return false;
++				replayedWithNewIdentity = true;
++				options = { ...options, sessionId };
++				void response.body?.cancel().catch(() => {});
++				requestBody = await preparePayload();
++				if (rawRequestDump) rawRequestDump.body = requestBody;
++				requestBodyJson = JSON.stringify(requestBody);
++				return true;
++			};
+ 
+ 			// The provider owns the first-event watchdog so a silent successful
+ 			// response can fail over to the alternate Antigravity endpoint before
+@@ -813,6 +839,8 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
  						abortSignal: options?.signal,
  					},
  				);
@@ -357,7 +420,7 @@ index 9ea7615..600eb53 100644
  				for await (const chunk of chunks) {
  					if (chunk.error) {
  						const detail =
-@@ -922,6 +928,20 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
+@@ -922,6 +950,20 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
  					if (responseData.usageMetadata) {
  						output.usage = mapGoogleUsage(responseData.usageMetadata);
  						calculateCost(model, output.usage, output.timestamp);
@@ -378,6 +441,48 @@ index 9ea7615..600eb53 100644
  					}
  				}
  
+@@ -941,7 +983,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
+ 						block.type === "thinking" && (block.thinking.trim().length > 0 || Boolean(block.thinkingSignature)),
+ 				);
+ 
+-			for (let i = 0; i < endpoints.length; i++) {
++			endpointLoop: for (let i = 0; i < endpoints.length; i++) {
+ 				const endpoint = endpoints[i];
+ 				const streamUrl = `${endpoint}/v1internal:streamGenerateContent?alt=sse`;
+ 				const isLastEndpoint = i === endpoints.length - 1;
+@@ -963,6 +1005,8 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
+ 							maxAttempts: isLastEndpoint ? MAX_RETRIES + 1 : 1,
+ 							defaultDelayMs: attempt => BASE_DELAY_MS * 2 ** attempt,
+ 							maxDelayMs: options?.maxRetryDelayMs ?? RATE_LIMIT_BUDGET_MS,
++							// A retry of the serialized body would still send the old identity.
++							shouldRetryResponse: refreshCgsSessionId ? response => !isRotation(response) : undefined,
+ 							fetch: options?.fetch,
+ 							timeout: false,
+ 						});
+@@ -971,7 +1015,11 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
+ 					}
+ 
+ 					if (!response.ok) {
+-						if (AIError.isTransientStatus(response.status)) {
++						if (isRotation(response) && (await rebuildAfterRotation(response))) {
++							i--;
++							continue;
++						}
++						if (!isRotation(response) && AIError.isTransientStatus(response.status)) {
+ 							if (!isLastEndpoint) {
+ 								continue;
+ 							}
+@@ -1020,6 +1068,10 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
+ 							});
+ 
+ 							if (!currentResponse.ok) {
++								if (isRotation(currentResponse) && (await rebuildAfterRotation(currentResponse))) {
++									i--;
++									continue endpointLoop;
++								}
+ 								const retryErrorText = await currentResponse.text();
+ 								throw new AIError.GeminiCliApiError(
+ 									`Cloud Code Assist API error (${currentResponse.status}): ${retryErrorText}`,
 diff --git a/packages/ai/src/providers/openai-codex-responses.ts b/packages/ai/src/providers/openai-codex-responses.ts
 index cb691b3..c76afa8 100644
 --- a/packages/ai/src/providers/openai-codex-responses.ts
@@ -506,7 +611,7 @@ index f7da389..38fc88f 100644
  
  /** Provider id that stores `providerId`'s credentials: login aliases (`openai-codex-device`) map to their target (`openai-codex`). */
 diff --git a/packages/ai/src/stream.ts b/packages/ai/src/stream.ts
-index 16662b9..a3caf2c 100644
+index 16662b9..c656ab7 100644
 --- a/packages/ai/src/stream.ts
 +++ b/packages/ai/src/stream.ts
 @@ -18,6 +18,8 @@ import {
@@ -528,16 +633,45 @@ index 16662b9..a3caf2c 100644
  	if (model.resolveHeaders) {
  		return withResolvedModelHeaders(model, options?.signal, resolvedModel => stream(resolvedModel, context, options));
  	}
-@@ -455,7 +460,7 @@ function streamDispatch<TApi extends Api>(
+@@ -453,9 +458,14 @@ function streamDispatch<TApi extends Api>(
+ 	// A provider turned off in its auth rules is never called, even with a key passed in directly.
+ 	context = perturbContext(model, context);
  	assertProviderEnabled(model.provider);
++	let sessionOptions = (options || {}) as StreamOptions;
++	const canRotateCgsGemini = model.provider === "cgs-antigravity" && sessionOptions.sessionId !== undefined;
++	if (canRotateCgsGemini && !sessionOptions.providerSessionState) {
++		sessionOptions = { ...sessionOptions, providerSessionState: new Map() };
++	}
  	const requestOptions = withSupportedSamplingParams(
  		model,
 -		withTransportFetch(model, (options || {}) as StreamOptions),
-+		withTransportFetch(model, withCgsSessionIdentity(model.provider, (options || {}) as StreamOptions)),
++		withTransportFetch(model, withCgsSessionIdentity(model.provider, sessionOptions)),
  	) as OptionsForApi<TApi>;
  	assertExplicitOpenAIResponsesPromptCacheSupport(model, requestOptions);
  
-@@ -786,6 +791,9 @@ export function streamSimple<TApi extends Api>(
+@@ -578,12 +588,19 @@ function streamDispatch<TApi extends Api>(
+ 		case "google-generative-ai":
+ 			return streamGoogle(providerModel as Model<"google-generative-ai">, context, providerOptions);
+ 
+-		case "google-gemini-cli":
++		case "google-gemini-cli": {
++			const geminiOptions = providerOptions as GoogleGeminiCliOptions;
+ 			return streamGoogleGeminiCli(
+ 				providerModel as Model<"google-gemini-cli">,
+ 				context,
+-				providerOptions as GoogleGeminiCliOptions,
++				canRotateCgsGemini
++					? {
++							...geminiOptions,
++							refreshCgsSessionId: () => withCgsSessionIdentity(model.provider, sessionOptions).sessionId,
++						}
++					: geminiOptions,
+ 			);
++		}
+ 
+ 		case "ollama-chat":
+ 			return streamOllama(providerModel as Model<"ollama-chat">, context, providerOptions as OllamaChatOptions);
+@@ -786,6 +803,9 @@ export function streamSimple<TApi extends Api>(
  	context: Context,
  	options?: SimpleStreamOptions,
  ): AssistantMessageEventStream {
@@ -547,7 +681,7 @@ index 16662b9..a3caf2c 100644
  	const sessionOptions = withInferenceSessionId(options);
  	// Requests without an effort keep unknown thinking controls off the wire.
  	const effortRequested =
-@@ -888,6 +896,7 @@ function streamSimpleRequest<TApi extends Api>(
+@@ -888,6 +908,7 @@ function streamSimpleRequest<TApi extends Api>(
  					if (
  						!emittedReplayUnsafeEvent &&
  						event.type === "error" &&
@@ -555,7 +689,7 @@ index 16662b9..a3caf2c 100644
  						isRetryableUpstreamError(
  							model,
  							event.error,
-@@ -916,6 +925,7 @@ function streamSimpleRequest<TApi extends Api>(
+@@ -916,6 +937,7 @@ function streamSimpleRequest<TApi extends Api>(
  			} catch (error) {
  				if (
  					!emittedReplayUnsafeEvent &&
@@ -907,15 +1041,18 @@ index 0000000..8bd7217
 +});
 diff --git a/packages/ai/test/cgs-session.test.ts b/packages/ai/test/cgs-session.test.ts
 new file mode 100644
-index 0000000..c07aa03
+index 0000000..6331e82
 --- /dev/null
 +++ b/packages/ai/test/cgs-session.test.ts
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,147 @@
 +import { afterEach, describe, expect, it } from "bun:test";
++import { buildModel } from "@oh-my-pi/pi-catalog/build";
 +import { withCgsSessionIdentity } from "../src/cgs-session";
 +import { ANTHROPIC_PROVIDER_SESSION_STATE_KEY, anthropicProviderSessionStateKey } from "../src/providers/anthropic-state";
 +import { getAntigravityProviderSessionState } from "../src/providers/google-gemini-cli";
-+import type { ProviderSessionState } from "../src/types";
++import { cgsInference } from "../src/cgs-inference";
++import { stream } from "../src/stream";
++import type { Model, ProviderSessionState } from "../src/types";
 +
 +const HOOK = Symbol.for("cgscli.sessionIdentity");
 +type States = Map<string, ProviderSessionState>;
@@ -936,6 +1073,75 @@ index 0000000..c07aa03
 +}
 +
 +describe("CGS session identity switch (cgscli patch P9)", () => {
++	it.each(["success", "repeat", "never", "inner-stop", "exhausted", "unsafe"])("Gemini rotation: %s", async mode => {
++		const repeated = mode === "repeat";
++		let epoch = 0;
++		const baseIds: string[] = [];
++		Reflect.set(globalThis, HOOK, (_provider: string, base: string) => {
++			baseIds.push(base);
++			return epoch === 0 ? base : `${base}#${epoch}`;
++		});
++		const model: Model<"google-gemini-cli"> = buildModel({
++			id: "gemini-4-hydrogen",
++			name: "Gemini",
++			api: "google-gemini-cli",
++			provider: "cgs-antigravity",
++			baseUrl: "https://relay.example",
++			reasoning: false,
++			input: ["text"],
++			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
++			contextWindow: 100_000,
++			maxTokens: 8_192,
++		});
++		const attempts: Array<{ request: { sessionId: string; labels: Record<string, string>; contents: unknown } }> = [];
++		const mockCredential = JSON.stringify({ token: "synthetic", projectId: "test-project" });
++		const result = await stream(
++			model,
++			{ messages: [{ role: "user", content: "Continue", timestamp: 0 }] },
++			{
++				apiKey: mockCredential,
++				sessionId: "base",
++				fetch: async (_input, init) => {
++					attempts.push(JSON.parse(String(init?.body)));
++					if (attempts.length === 1 || repeated) {
++						epoch++;
++						const state = cgsInference.getStore()!;
++						if (mode === "exhausted") state.sent = state.limit;
++						if (mode === "unsafe") state.unsafe = true;
++						return new Response("temporarily unavailable", {
++							status: 503,
++							headers: { ...(mode === "never" ? { "x-cgs-retry": "never" } : {}), ...(mode === "inner-stop" ? { "x-should-retry": "false" } : {}), "x-cgs-upstream": "v=1; rotate=1; reason=rate_limit", "Retry-After": "0" },
++						});
++					}
++					return new Response(
++						'data: {"response":{"candidates":[{"content":{"parts":[{"text":"continued"}]},"finishReason":"STOP"}]}}\n\n',
++						{ headers: { "Content-Type": "text/event-stream" } },
++					);
++				},
++			},
++		).result();
++		if (mode !== "success" && !repeated) {
++			expect(attempts).toHaveLength(1);
++			expect(baseIds).toEqual(["base"]);
++			expect(result.stopReason).toBe("error");
++			return;
++		}
++		expect(baseIds).toEqual(["base", "base"]);
++		expect(attempts.map(({ request }) => request.labels.request_id.split("-").at(-1))).toEqual(["0", "0"]);
++		const first = attempts[0]!.request;
++		const second = attempts[1]!.request;
++		expect(second.sessionId).not.toBe(first.sessionId);
++		expect(second.labels.trajectory_id).not.toBe(first.labels.trajectory_id);
++		expect(second.contents).toEqual(first.contents);
++		if (repeated) {
++			expect(result.stopReason).toBe("error");
++			expect(result.errorStatus).toBe(503);
++		} else {
++			expect(result.stopReason).toBe("stop");
++			expect(result.content).toContainEqual({ type: "text", text: "continued" });
++		}
++	});
++
 +	it("leaves other providers and a missing resolver alone", () => {
 +		const options = { sessionId: "s1", providerSessionState: new Map() as States };
 +		expect(withCgsSessionIdentity("cgs-claude", options)).toBe(options);
